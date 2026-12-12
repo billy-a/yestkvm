@@ -1,0 +1,120 @@
+export struct WindowEntry {
+    app-name: string,
+    title: string,
+    peer-name: string,
+    uipi-protected: bool,
+}
+
+export component UnifiedOverlay inherits Window {
+    title: "yestkvm Unified Alt+Tab";
+    no-frame: true;
+    always-on-top: true;
+    width: 680px;
+    height: 440px;
+    background: #1c1917;
+
+    in property <string> search-query: "";
+    in property <[WindowEntry]> entries: [];
+    in-out property <int> selected-index: 0;
+
+    callback item-activated(int);
+    callback cancelled();
+
+    VerticalLayout {
+        padding: 16px;
+        spacing: 12px;
+
+        Rectangle {
+            height: 42px;
+            border-radius: 8px;
+            background: #292524;
+            border-width: 1px;
+            border-color: #44403c;
+
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                spacing: 8px;
+                alignment: start;
+
+                Text {
+                    text: "ALT+TAB";
+                    color: #f59e0b;
+                    font-size: 12px;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                }
+
+                Text {
+                    text: root.search-query == "" ? "Type to filter windows across paired PCs..." : root.search-query;
+                    color: root.search-query == "" ? #a8a29e : #fafaf9;
+                    font-size: 14px;
+                    vertical-alignment: center;
+                }
+            }
+        }
+
+        VerticalLayout {
+            spacing: 6px;
+            vertical-stretch: 1;
+
+            for entry[idx] in root.entries: Rectangle {
+                height: 52px;
+                border-radius: 8px;
+                background: idx == root.selected-index ? #78350f : #292524;
+                border-width: 1px;
+                border-color: idx == root.selected-index ? #d97706 : #3f3b37;
+
+                TouchArea {
+                    clicked => {
+                        root.selected-index = idx;
+                        root.item-activated(idx);
+                    }
+                }
+
+                HorizontalLayout {
+                    padding-left: 12px;
+                    padding-right: 12px;
+                    spacing: 10px;
+
+                    VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 1;
+                        spacing: 2px;
+
+                        Text {
+                            text: entry.title;
+                            color: #fafaf9;
+                            font-size: 13px;
+                            font-weight: 600;
+                            overflow: elide;
+                        }
+
+                        Text {
+                            text: entry.app-name + " • " + entry.peer-name;
+                            color: #d6d3d1;
+                            font-size: 11px;
+                            overflow: elide;
+                        }
+                    }
+
+                    if entry.uipi-protected: Rectangle {
+                        width: 56px;
+                        height: 22px;
+                        border-radius: 4px;
+                        background: #7f1d1d;
+
+                        Text {
+                            text: "ADMIN";
+                            color: #fecaca;
+                            font-size: 10px;
+                            font-weight: 700;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

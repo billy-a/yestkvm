@@ -1,0 +1,115 @@
+use serde::{Deserialize, Serialize};
+use std::fmt;
+
+/// Unique 32-byte cryptographic identifier for a paired or local peer.
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Ord, PartialOrd, Serialize, Deserialize)]
+pub struct PeerId(pub [u8; 32]);
+
+impl PeerId {
+    /// Creates a `PeerId` from a raw 32-byte array.
+    pub const fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
+    /// Returns the underlying 32-byte fingerprint.
+    pub const fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+
+    /// Returns a compact 8-character lowercase hex prefix for UI badges and logs.
+    pub fn short_hex(&self) -> String {
+        format!(
+            "{:02x}{:02x}{:02x}{:02x}",
+            self.0[0], self.0[1], self.0[2], self.0[3]
+        )
+    }
+}
+
+impl fmt::Debug for PeerId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "PeerId({})", self.short_hex())
+    }
+}
+
+impl fmt::Display for PeerId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for byte in self.0 {
+            write!(f, "{byte:02x}")?;
+        }
+        Ok(())
+    }
+}
+
+/// Platform-agnostic handle identifier for a window (`HWND` on Windows, `CGWindowID` on macOS).
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd, Serialize, Deserialize)]
+pub struct WindowId(pub u64);
+
+/// Metadata for a single active window participating in Unified Alt+Tab.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct WindowInfo {
+    pub peer_id: PeerId,
+    pub peer_name: String,
+    pub window_id: WindowId,
+    pub app_name: String,
+    pub title: String,
+    /// SHA-256 digest of the normalized RGBA/PNG icon bitmap; pixels are fetched only on cache miss.
+    pub icon_hash: Option<[u8; 32]>,
+    /// True when UIPI (Windows elevated Admin process) blocks standard-privilege focus control.
+    pub is_elevated: bool,
+    /// Monotonic or epoch millisecond timestamp of last activation for cross-PC MRU ordering.
+    pub last_active_ms: u64,
+}
+
+/// Display DPI scaling percentage (100 = 96 DPI / 1.0x, 150 = 1.5x, 200 = 2.0x).
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DpiScale(pub u32);
+
+impl DpiScale {
+    pub const STANDARD: Self = Self(100);
+
+    /// Converts a raw Win32 DPI value (base 96) into the nearest rounded percentage, clamped >= 50%.
+    pub fn from_dpi(dpi: u32) -> Self {
+        let pct = ((dpi.saturating_mul(100)).saturating_add(48)) / 96;
+        Self(pct.max(50))
+    }
+
+    /// Returns the scaling multiplier (e.g., `2.0` for 200%).
+    pub fn factor(self) -> f64 {
+        f64::from(self.0.max(50)) / 100.0
+    }
+}
+
+impl Default for DpiScale {
+    fn default() -> Self {
+        Self::STANDARD
+    }
+}
+
+/// Virtual desktop coordinates and DPI metadata for a physical monitor on a peer.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct MonitorRect {
+    pub id: String,
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+    pub dpi_scale: DpiScale,
+}
+
+/// Cardinal edge of a monitor used for screen-edge transitions.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+pub enum ScreenEdge {
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
+/// High-level state of the local KVM coordinator.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum KvmState {
+    Local,
+    Remote(PeerId),
+    OverlayActive,
+    Pairing(PeerId),
+}

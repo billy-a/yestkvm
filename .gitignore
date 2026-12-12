@@ -1,0 +1,17 @@
+# Rust build outputs
+/target
+**/*.rs.bk
+*.pdb
+
+# Windows installers & signing artifacts
+*.msi
+*.wixobj
+*.wixpdb
+SHA256SUMS.txt
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.log

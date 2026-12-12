@@ -1,0 +1,16 @@
+[package]
+name = "kvm-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "yestkvm-cli"
+path = "src/main.rs"
+
+[dependencies]
+kvm-ipc = { workspace = true }
+
+[lints]
+workspace = true

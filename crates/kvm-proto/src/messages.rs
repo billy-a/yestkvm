@@ -1,0 +1,187 @@
+use kvm_core::{PeerId, WindowId, WindowInfo};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+/// Noise handshake pattern for initial 6-digit TOFU pairing (`X25519 + ChaChaPoly + BLAKE2s`).
+pub const NOISE_PATTERN_PAIRING: &str = "Noise_XX_25519_ChaChaPoly_BLAKE2s";
+
+/// Noise handshake pattern for fast reconnects to already-pinned peers.
+pub const NOISE_PATTERN_SESSION: &str = "Noise_IK_25519_ChaChaPoly_BLAKE2s";
+
+/// Errors during wire framing or datagram decoding.
+#[derive(Debug, Error, Eq, PartialEq)]
+pub enum ProtoError {
+    #[error("invalid fast datagram length: expected {expected} bytes, got {actual}")]
+    InvalidDatagramLength { expected: usize, actual: usize },
+    #[error("protocol serialization error: {0}")]
+    Serialization(String),
+}
+
+/// Unreliable, ultra-low-latency UDP datagram carrying coalesced mouse movement.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct FastDatagram {
+    pub seq: u64,
+    pub dx: i32,
+    pub dy: i32,
+}
+
+impl FastDatagram {
+    pub const WIRE_LEN: usize = 16;
+
+    /// Encodes into a fixed 16-byte big-endian frame with zero heap allocation.
+    #[inline]
+    pub fn encode(self) -> [u8; Self::WIRE_LEN] {
+        let mut out = [0u8; Self::WIRE_LEN];
+        out[0..8].copy_from_slice(&self.seq.to_be_bytes());
+        out[8..12].copy_from_slice(&self.dx.to_be_bytes());
+        out[12..16].copy_from_slice(&self.dy.to_be_bytes());
+        out
+    }
+
+    /// Decodes a 16-byte big-endian fast datagram frame.
+    #[inline]
+    pub fn decode(buf: &[u8]) -> Result<Self, ProtoError> {
+        if buf.len() != Self::WIRE_LEN {
+            return Err(ProtoError::InvalidDatagramLength {
+                expected: Self::WIRE_LEN,
+                actual: buf.len(),
+            });
+        }
+        let seq = u64::from_be_bytes(buf[0..8].try_into().expect("slice length checked"));
+        let dx = i32::from_be_bytes(buf[8..12].try_into().expect("slice length checked"));
+        let dy = i32::from_be_bytes(buf[12..16].try_into().expect("slice length checked"));
+        Ok(Self { seq, dx, dy })
+    }
+}
+
+/// Monotonic sequence filter dropping stale, duplicated, or out-of-order UDP datagrams.
+#[derive(Copy, Clone, Debug, Default)]
+pub struct ReplayGuard {
+    last_seq: Option<u64>,
+}
+
+impl ReplayGuard {
+    pub const fn new() -> Self {
+        Self { last_seq: None }
+    }
+
+    /// Returns `true` if `seq` is strictly newer than any previously accepted sequence number.
+    #[inline]
+    pub fn accept(&mut self, seq: u64) -> bool {
+        match self.last_seq {
+            None => {
+                self.last_seq = Some(seq);
+                true
+            }
+            Some(prev) if seq > prev => {
+                self.last_seq = Some(seq);
+                true
+            }
+            Some(_) => false,
+        }
+    }
+}
+
+/// Scheduling priority class on the reliable TCP control channel to prevent HoL blocking.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub enum ControlPriority {
+    /// Immediate focus switching, discrete keys/clicks, edge enters, and heartbeats.
+    Critical = 0,
+    /// Window list snapshots, deltas, and icon cache miss requests.
+    Normal = 1,
+    /// Chunked icon bitmaps and clipboard payloads; always yields to Critical messages.
+    Bulk = 2,
+}
+
+/// Outcome of a remote window focus escalation request.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum FocusOutcome {
+    Focused,
+    ElevatedDenied,
+    CrossSpacePending,
+    NotFound,
+}
+
+/// Reliable control-plane messages exchanged over encrypted `TCP_NODELAY`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum ControlMessage {
+    WindowListSnapshot {
+        peer_id: PeerId,
+        windows: Vec<WindowInfo>,
+    },
+    WindowDelta {
+        peer_id: PeerId,
+        updated: Vec<WindowInfo>,
+        removed: Vec<WindowId>,
+    },
+    IconRequest {
+        hash: [u8; 32],
+    },
+    IconChunk {
+        hash: [u8; 32],
+        offset: u32,
+        total_len: u32,
+        data: Vec<u8>,
+    },
+    FocusWindowReq {
+        window_id: WindowId,
+        warp_cursor: bool,
+    },
+    FocusWindowResp {
+        window_id: WindowId,
+        outcome: FocusOutcome,
+    },
+    KeyEvent {
+        scan_code: u32,
+        virtual_key: u32,
+        pressed: bool,
+    },
+    MouseButton {
+        button: u8,
+        pressed: bool,
+    },
+    MouseWheel {
+        delta_x: i32,
+        delta_y: i32,
+    },
+    ScreenEdgeEnter {
+        x: i32,
+        y: i32,
+    },
+    ScreenEdgeLeave,
+    ClipboardOffer {
+        offer_id: u64,
+        mime: String,
+        total_len: u32,
+    },
+    ClipboardChunk {
+        offer_id: u64,
+        offset: u32,
+        data: Vec<u8>,
+    },
+    Heartbeat {
+        timestamp_ms: u64,
+    },
+}
+
+impl ControlMessage {
+    /// Assigns control-channel priority so bulk icons/clipboard never stall focus or input.
+    pub const fn priority(&self) -> ControlPriority {
+        match self {
+            Self::FocusWindowReq { .. }
+            | Self::FocusWindowResp { .. }
+            | Self::KeyEvent { .. }
+            | Self::MouseButton { .. }
+            | Self::MouseWheel { .. }
+            | Self::ScreenEdgeEnter { .. }
+            | Self::ScreenEdgeLeave
+            | Self::Heartbeat { .. } => ControlPriority::Critical,
+            Self::WindowListSnapshot { .. }
+            | Self::WindowDelta { .. }
+            | Self::IconRequest { .. } => ControlPriority::Normal,
+            Self::IconChunk { .. } | Self::ClipboardOffer { .. } | Self::ClipboardChunk { .. } => {
+                ControlPriority::Bulk
+            }
+        }
+    }
+}

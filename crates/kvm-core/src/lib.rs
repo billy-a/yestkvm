@@ -1,0 +1,139 @@
+pub mod coalescer;
+pub mod modifiers;
+pub mod mru;
+pub mod topology;
+pub mod types;
+
+pub use coalescer::{CoalescedDelta, LockFreeDeltaCoalescer, NetworkQuality};
+pub use modifiers::{ModifierKey, ModifierState};
+pub use mru::UnifiedWindowAggregator;
+pub use topology::{EdgeTransition, MonitorLink, MonitorTopology, map_edge_coordinates};
+pub use types::{DpiScale, KvmState, MonitorRect, PeerId, ScreenEdge, WindowId, WindowInfo};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn peer(byte: u8) -> PeerId {
+        PeerId::from_bytes([byte; 32])
+    }
+
+    #[test]
+    fn coalescer_sums_8000hz_deltas_without_loss() {
+        let coalescer = LockFreeDeltaCoalescer::new();
+        for i in 0..32 {
+            let step = if i % 2 == 0 { 3 } else { -1 };
+            coalescer.push_delta(step, 2);
+        }
+
+        let drained = coalescer.drain();
+        assert_eq!(drained.dx, 32);
+        assert_eq!(drained.dy, 64);
+        assert_eq!(drained.report_count, 32);
+        assert!(coalescer.drain().is_empty());
+    }
+
+    #[test]
+    fn coalescer_network_reduction_matches_blueprint_math() {
+        let ratio = NetworkQuality::WifiGood.packet_reduction_ratio(8000);
+        assert!((ratio - 0.9375).abs() < 1e-9);
+        assert_eq!(NetworkQuality::Ethernet.target_rate_hz(), 1000);
+        assert_eq!(NetworkQuality::WifiJitter.target_rate_hz(), 250);
+    }
+
+    #[test]
+    fn modifier_state_drains_all_held_keys() {
+        let mut mods = ModifierState::new();
+        mods.set_pressed(ModifierKey::LeftAlt, true);
+        mods.set_pressed(ModifierKey::LeftShift, true);
+        assert!(mods.is_alt_held());
+
+        let released = mods.drain_all_held();
+        assert_eq!(released, vec![ModifierKey::LeftAlt, ModifierKey::LeftShift]);
+        assert!(!mods.any_pressed());
+    }
+
+    #[test]
+    fn topology_maps_mixed_dpi_monitors_proportionally() {
+        let p1 = peer(1);
+        let p2 = peer(2);
+        let mut topo = MonitorTopology::new();
+        topo.set_peer_monitors(
+            p1,
+            vec![MonitorRect {
+                id: "primary".into(),
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                dpi_scale: DpiScale(100),
+            }],
+        );
+        topo.set_peer_monitors(
+            p2,
+            vec![MonitorRect {
+                id: "4k-laptop".into(),
+                x: 0,
+                y: 0,
+                width: 3840,
+                height: 2160,
+                dpi_scale: DpiScale(200),
+            }],
+        );
+        topo.add_link(MonitorLink {
+            source_peer: p1,
+            source_monitor_id: "primary".into(),
+            source_edge: ScreenEdge::Right,
+            target_peer: p2,
+            target_monitor_id: "4k-laptop".into(),
+        });
+
+        let crossed = topo
+            .resolve_edge_crossing(p1, "primary", ScreenEdge::Right, 1919, 540)
+            .expect("link exists");
+        assert_eq!(crossed.target_peer, p2);
+        assert_eq!(crossed.x, 1);
+        assert!((crossed.y - 1080).abs() <= 1);
+    }
+
+    #[test]
+    fn aggregator_orders_mru_and_filters_across_peers() {
+        let p1 = peer(1);
+        let p2 = peer(2);
+        let mut agg = UnifiedWindowAggregator::new();
+        agg.replace_peer_windows(
+            p1,
+            vec![WindowInfo {
+                peer_id: p1,
+                peer_name: "Workstation".into(),
+                window_id: WindowId(10),
+                app_name: "VS Code".into(),
+                title: "coalescer.rs".into(),
+                icon_hash: None,
+                is_elevated: false,
+                last_active_ms: 100,
+            }],
+        );
+        agg.replace_peer_windows(
+            p2,
+            vec![WindowInfo {
+                peer_id: p2,
+                peer_name: "Laptop".into(),
+                window_id: WindowId(20),
+                app_name: "Chrome".into(),
+                title: "Pull Request #42".into(),
+                icon_hash: None,
+                is_elevated: false,
+                last_active_ms: 250,
+            }],
+        );
+
+        let all = agg.query("");
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].window_id, WindowId(20));
+
+        let filtered = agg.query("coal");
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].app_name, "VS Code");
+    }
+}

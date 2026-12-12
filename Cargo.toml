@@ -1,0 +1,50 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/kvm-core",
+    "crates/kvm-proto",
+    "crates/kvm-discovery",
+    "crates/kvm-input-capture",
+    "crates/kvm-input-emulation",
+    "crates/kvm-window-mgr",
+    "crates/kvm-ipc",
+    "crates/kvm-daemon",
+    "crates/kvm-ui",
+    "crates/kvm-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+authors = ["yestkvm contributors"]
+
+[workspace.lints.clippy]
+all = "warn"
+
+[workspace.dependencies]
+kvm-core = { path = "crates/kvm-core" }
+kvm-proto = { path = "crates/kvm-proto" }
+kvm-discovery = { path = "crates/kvm-discovery" }
+kvm-input-capture = { path = "crates/kvm-input-capture" }
+kvm-input-emulation = { path = "crates/kvm-input-emulation" }
+kvm-window-mgr = { path = "crates/kvm-window-mgr" }
+kvm-ipc = { path = "crates/kvm-ipc" }
+
+flume = "0.12.0"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sha2 = "0.11.3"
+slint = { version = "1.19.1", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-software"] }
+slint-build = "1.19.1"
+thiserror = "2.0.21"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+windows = "0.101.0"
+winresource = "0.1.34"
+
+[profile.release]
+codegen-units = 1
+lto = "fat"
+strip = true
+panic = "abort"

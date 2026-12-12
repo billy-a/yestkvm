@@ -1,0 +1,28 @@
+[package]
+name = "kvm-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+build = "build.rs"
+
+[[bin]]
+name = "yestkvm-daemon"
+path = "src/main.rs"
+
+[dependencies]
+kvm-core = { workspace = true }
+kvm-discovery = { workspace = true }
+kvm-input-capture = { workspace = true }
+kvm-input-emulation = { workspace = true }
+kvm-ipc = { workspace = true }
+kvm-proto = { workspace = true }
+kvm-window-mgr = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+[target.'cfg(all(windows, target_env = "msvc"))'.build-dependencies]
+winresource = { workspace = true }
+
+[lints]
+workspace = true

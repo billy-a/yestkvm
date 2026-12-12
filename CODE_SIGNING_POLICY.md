@@ -1,0 +1,24 @@
+# Code Signing Policy (`yestkvm`)
+
+This document describes the build provenance and code-signing policy for `yestkvm`, structured to meet the requirements of the **SignPath Foundation** free code signing program for open-source projects.
+
+## Project Eligibility & Licensing
+
+- **License**: `yestkvm` is licensed purely under **GNU General Public License v3.0 or later (`GPL-3.0-or-later`)** with zero proprietary components and no commercial dual-licensing.
+- **UI Stack Compliance**: The `kvm-ui` crate uses Slint strictly under its open-source **GPL-3.0** license (never Slint Royalty-Free 2.0).
+- **Privacy Compliance**: As documented in [`PRIVACY.md`](./PRIVACY.md), `yestkvm` operates 100% locally on the user's LAN with explicit 6-digit TOFU pairing, zero telemetry, and clean uninstallation.
+
+## Build Provenance & Reproducibility
+
+1. All official release binaries (`.exe`, `.msi`, portable `.zip`) are compiled exclusively on public **GitHub Actions** runners (`windows-latest` targeting `x86_64-pc-windows-msvc`) directly from tagged commits on `main`.
+2. Every release publishes a `SHA256SUMS.txt` checksum manifest alongside the build artifacts and links transparently to the public GitHub Actions workflow run.
+3. Windows PE version resources embedded via `winresource` maintain consistent `ProductName` (`yestkvm`) and `ProductVersion` attributes matching the tagged crate version across all artifacts.
+
+## Signing Workflow & Approver Policy
+
+- **Pre-Signing ($0 Launch Phase)**: Prior to SignPath Foundation onboarding, releases are unsigned and accompanied by transparent Windows SmartScreen guidance, `SHA256SUMS.txt` verification hashes, and CI build logs. In-app auto-updating and Windows `uiAccess="true"` / `NT AUTHORITY\SYSTEM` service installation are intentionally deferred until EV code signing is active.
+- **SignPath Foundation EV Authenticode (Phase 1.5)**:
+  - Free code signing will be provided by SignPath.io, certificate by SignPath Foundation.
+  - Signing requests will be submitted solely by the official release GitHub Actions workflow via `signpath/github-action-submit-signing-request`.
+  - Every release signing request requires **manual approval by a project maintainer** in the SignPath.io portal before signed binaries are published.
+  - Team roles: Maintainers act as Approvers; the GitHub Actions release workflow acts as the sole Submitter.
