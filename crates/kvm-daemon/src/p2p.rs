@@ -8,7 +8,7 @@
 use std::net::{IpAddr, Ipv4Addr};
 
 #[cfg(target_os = "windows")]
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 #[cfg(target_os = "windows")]
 use std::time::{Duration, Instant};
@@ -623,42 +623,95 @@ fn pair_and_connect_wfd(
 }
 
 #[cfg(target_os = "windows")]
+fn start_p2p_publisher_with_retry(
+    cancel_ref: &AtomicBool,
+) -> Result<windows::Devices::WiFiDirect::WiFiDirectAdvertisementPublisher, String> {
+    use windows::Devices::WiFiDirect::{
+        WiFiDirectAdvertisementListenStateDiscoverability, WiFiDirectAdvertisementPublisher,
+        WiFiDirectAdvertisementPublisherStatus, WiFiDirectConfigurationMethod,
+    };
+
+    for attempt in 0..2 {
+        let publisher = WiFiDirectAdvertisementPublisher::new()
+            .map_err(|e| format!("WiFiDirectAdvertisementPublisher::new: {e}"))?;
+        let adv = publisher
+            .Advertisement()
+            .map_err(|e| format!("Advertisement: {e}"))?;
+        // Pure concurrent Wi-Fi Direct GO without legacy SoftAP keeps internet STA intact.
+        adv.SetIsAutonomousGroupOwnerEnabled(true)
+            .map_err(|e| format!("SetIsAutonomousGroupOwnerEnabled: {e}"))?;
+        adv.SetListenStateDiscoverability(
+            WiFiDirectAdvertisementListenStateDiscoverability::Intensive,
+        )
+        .map_err(|e| format!("SetListenStateDiscoverability: {e}"))?;
+        if let Ok(legacy) = adv.LegacySettings() {
+            let _ = legacy.SetIsEnabled(false);
+        }
+        if let Ok(methods) = adv.SupportedConfigurationMethods() {
+            let _ = methods.Clear();
+            let _ = methods.Append(WiFiDirectConfigurationMethod::PushButton);
+            let _ = methods.Append(WiFiDirectConfigurationMethod::ProvidePin);
+            let _ = methods.Append(WiFiDirectConfigurationMethod::DisplayPin);
+        }
+
+        publisher
+            .Start()
+            .map_err(|e| format!("WiFiDirectAdvertisementPublisher::Start: {e}"))?;
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut aborted = false;
+        while !cancel_ref.load(Ordering::Acquire) {
+            match publisher.Status() {
+                Ok(WiFiDirectAdvertisementPublisherStatus::Started) => return Ok(publisher),
+                Ok(WiFiDirectAdvertisementPublisherStatus::Aborted) => {
+                    let _ = publisher.Stop();
+                    aborted = true;
+                    break;
+                }
+                _ if Instant::now() >= deadline => {
+                    let _ = publisher.Stop();
+                    return Err("Timed out waiting for Wi-Fi Direct advertisement start".into());
+                }
+                _ => std::thread::sleep(Duration::from_millis(50)),
+            }
+        }
+        if cancel_ref.load(Ordering::Acquire) {
+            let _ = publisher.Stop();
+            return Err("Wi-Fi Direct host start cancelled".into());
+        }
+        if aborted {
+            if attempt == 0 {
+                tracing::warn!(
+                    "Wi-Fi Direct publisher aborted on first attempt; retrying after 700ms"
+                );
+                std::thread::sleep(Duration::from_millis(700));
+                continue;
+            }
+            return Err(
+                "Wi-Fi Direct publisher aborted (turn off Windows Mobile Hotspot if active)".into(),
+            );
+        }
+    }
+
+    Err("Wi-Fi Direct publisher failed to start".into())
+}
+
+#[cfg(target_os = "windows")]
 fn start_p2p_host_on_worker(
     state: &mut WorkerState,
     pin: String,
 ) -> Result<oneshot::Receiver<Result<DirectP2pEndpoints, String>>, String> {
     use windows::Devices::WiFiDirect::{
-        WiFiDirectAdvertisementListenStateDiscoverability, WiFiDirectAdvertisementPublisher,
-        WiFiDirectAdvertisementPublisherStatus, WiFiDirectConfigurationMethod,
         WiFiDirectConnectionListener, WiFiDirectConnectionRequestedEventArgs,
     };
     use windows::Foundation::TypedEventHandler;
     use windows::core::Ref;
 
-    let publisher = WiFiDirectAdvertisementPublisher::new()
-        .map_err(|e| format!("WiFiDirectAdvertisementPublisher::new: {e}"))?;
-    let adv = publisher
-        .Advertisement()
-        .map_err(|e| format!("Advertisement: {e}"))?;
-    // Pure concurrent Wi-Fi Direct GO without legacy SoftAP keeps internet STA intact.
-    adv.SetIsAutonomousGroupOwnerEnabled(true)
-        .map_err(|e| format!("SetIsAutonomousGroupOwnerEnabled: {e}"))?;
-    adv.SetListenStateDiscoverability(WiFiDirectAdvertisementListenStateDiscoverability::Intensive)
-        .map_err(|e| format!("SetListenStateDiscoverability: {e}"))?;
-    if let Ok(legacy) = adv.LegacySettings() {
-        let _ = legacy.SetIsEnabled(false);
-    }
-    if let Ok(methods) = adv.SupportedConfigurationMethods() {
-        let _ = methods.Clear();
-        let _ = methods.Append(WiFiDirectConfigurationMethod::PushButton);
-        let _ = methods.Append(WiFiDirectConfigurationMethod::ProvidePin);
-        let _ = methods.Append(WiFiDirectConfigurationMethod::DisplayPin);
-    }
-
     let (conn_tx, conn_rx) = oneshot::channel::<Result<DirectP2pEndpoints, String>>();
     let conn_tx = Arc::new(Mutex::new(Some(conn_tx)));
     let devices_ref = Arc::clone(&state.devices);
     let cancel_ref = Arc::clone(&state.cancel_flag);
+    let accept_failures = Arc::new(AtomicU8::new(0));
 
     let listener = WiFiDirectConnectionListener::new()
         .map_err(|e| format!("WiFiDirectConnectionListener::new: {e}"))?;
@@ -679,6 +732,7 @@ fn start_p2p_host_on_worker(
             let tx_ref = Arc::clone(&conn_tx);
             let devs = Arc::clone(&devices_ref);
             let cancelled = Arc::clone(&cancel_ref);
+            let fail_ref = Arc::clone(&accept_failures);
             std::thread::Builder::new()
                 .name("yestkvm-p2p-accept".into())
                 .spawn(move || {
@@ -703,8 +757,23 @@ fn start_p2p_host_on_worker(
                         drop(req);
                         Ok(endpoints)
                     })();
-                    if let Some(tx) = tx_ref.lock().expect("p2p tx").take() {
-                        let _ = tx.send(result);
+                    match result {
+                        Ok(endpoints) => {
+                            if let Some(tx) = tx_ref.lock().expect("p2p tx").take() {
+                                let _ = tx.send(Ok(endpoints));
+                            }
+                        }
+                        Err(err) => {
+                            let prev = fail_ref.fetch_add(1, Ordering::AcqRel);
+                            if prev == 0 && !cancelled.load(Ordering::Acquire) {
+                                tracing::warn!(
+                                    %err,
+                                    "Wi-Fi Direct accept attempt 1 failed; keeping listener open for retry"
+                                );
+                            } else if let Some(tx) = tx_ref.lock().expect("p2p tx").take() {
+                                let _ = tx.send(Err(err));
+                            }
+                        }
                     }
                 })
                 .ok();
@@ -715,31 +784,13 @@ fn start_p2p_host_on_worker(
         .ConnectionRequested(&handler)
         .map_err(|e| format!("ConnectionRequested subscribe: {e}"))?;
 
-    if let Err(e) = publisher.Start() {
-        let _ = listener.RemoveConnectionRequested(token);
-        return Err(format!("WiFiDirectAdvertisementPublisher::Start: {e}"));
-    }
-
-    let deadline = Instant::now() + Duration::from_secs(3);
-    loop {
-        match publisher.Status() {
-            Ok(WiFiDirectAdvertisementPublisherStatus::Started) => break,
-            Ok(WiFiDirectAdvertisementPublisherStatus::Aborted) => {
-                let _ = publisher.Stop();
-                let _ = listener.RemoveConnectionRequested(token);
-                return Err(
-                    "Wi-Fi Direct publisher aborted (turn off Windows Mobile Hotspot if active)"
-                        .into(),
-                );
-            }
-            _ if Instant::now() >= deadline => {
-                let _ = publisher.Stop();
-                let _ = listener.RemoveConnectionRequested(token);
-                return Err("Timed out waiting for Wi-Fi Direct advertisement start".into());
-            }
-            _ => std::thread::sleep(Duration::from_millis(50)),
+    let publisher = match start_p2p_publisher_with_retry(&state.cancel_flag) {
+        Ok(pub_ok) => pub_ok,
+        Err(err) => {
+            let _ = listener.RemoveConnectionRequested(token);
+            return Err(err);
         }
-    }
+    };
 
     state.publisher = Some(publisher);
     state.listener = Some(listener);
@@ -764,48 +815,67 @@ fn connect_p2p_client_blocking(
             .map_err(|e| format!("GetDeviceSelector2: {e}"))?;
 
     let target_lower = host_device_name.trim().to_ascii_lowercase();
-    let (found_tx, found_rx) = flume::bounded::<DeviceInformation>(1);
-    let watcher = DeviceInformation::CreateWatcherAqsFilter(&selector)
-        .map_err(|e| format!("CreateWatcherAqsFilter: {e}"))?;
-
-    let target_for_handler = target_lower.clone();
-    let tx_for_handler = found_tx.clone();
-    let added_handler = TypedEventHandler::<DeviceWatcher, DeviceInformation>::new(
-        move |_sender: Ref<DeviceWatcher>, info: Ref<DeviceInformation>| {
-            if let Some(dev) = info.as_ref()
-                && let Ok(name) = dev.Name()
-            {
-                let name_str = name.to_string_lossy().trim().to_string();
-                let n_lower = name_str.to_ascii_lowercase();
-                tracing::info!(peer = %name_str, "Wi-Fi Direct DeviceWatcher discovered peer");
-                if !target_for_handler.is_empty()
-                    && (n_lower == target_for_handler || n_lower.contains(&target_for_handler))
-                {
-                    let _ = tx_for_handler.try_send(dev.clone());
-                }
-            }
-            Ok(())
-        },
-    );
-    let added_token = watcher
-        .Added(&added_handler)
-        .map_err(|e| format!("DeviceWatcher::Added: {e}"))?;
-    if let Err(e) = watcher.Start() {
-        let _ = watcher.RemoveAdded(added_token);
-        return Err(format!("DeviceWatcher::Start: {e}"));
-    }
-
-    let deadline = Instant::now() + Duration::from_secs(18);
     let mut found_dev: Option<DeviceInformation> = None;
-    while Instant::now() < deadline && !cancelled.load(Ordering::Acquire) {
-        if let Ok(info) = found_rx.recv_timeout(Duration::from_millis(100)) {
-            found_dev = Some(info);
+
+    // Windows AEP discovery actively probes for ~5s per watcher session; run up to 3 waves of 6s.
+    for wave in 0..3 {
+        if cancelled.load(Ordering::Acquire) {
             break;
         }
-    }
+        let (found_tx, found_rx) = flume::bounded::<DeviceInformation>(1);
+        let watcher = DeviceInformation::CreateWatcherAqsFilter(&selector)
+            .map_err(|e| format!("CreateWatcherAqsFilter: {e}"))?;
 
-    let _ = watcher.Stop();
-    let _ = watcher.RemoveAdded(added_token);
+        let target_for_handler = target_lower.clone();
+        let tx_for_handler = found_tx.clone();
+        let added_handler = TypedEventHandler::<DeviceWatcher, DeviceInformation>::new(
+            move |_sender: Ref<DeviceWatcher>, info: Ref<DeviceInformation>| {
+                if let Some(dev) = info.as_ref()
+                    && let Ok(name) = dev.Name()
+                {
+                    let name_str = name.to_string_lossy().trim().to_string();
+                    let n_lower = name_str.to_ascii_lowercase();
+                    tracing::info!(
+                        wave = wave + 1,
+                        peer = %name_str,
+                        "Wi-Fi Direct DeviceWatcher discovered peer"
+                    );
+                    if !target_for_handler.is_empty()
+                        && (n_lower == target_for_handler || n_lower.contains(&target_for_handler))
+                    {
+                        let _ = tx_for_handler.try_send(dev.clone());
+                    }
+                }
+                Ok(())
+            },
+        );
+        let added_token = watcher
+            .Added(&added_handler)
+            .map_err(|e| format!("DeviceWatcher::Added: {e}"))?;
+        if let Err(e) = watcher.Start() {
+            let _ = watcher.RemoveAdded(added_token);
+            return Err(format!("DeviceWatcher::Start: {e}"));
+        }
+
+        let wave_deadline = Instant::now() + Duration::from_secs(6);
+        while Instant::now() < wave_deadline && !cancelled.load(Ordering::Acquire) {
+            if let Ok(info) = found_rx.recv_timeout(Duration::from_millis(100)) {
+                found_dev = Some(info);
+                break;
+            }
+        }
+
+        let _ = watcher.Stop();
+        let _ = watcher.RemoveAdded(added_token);
+        if found_dev.is_some() {
+            break;
+        }
+        tracing::info!(
+            wave = wave + 1,
+            target = %host_device_name,
+            "Wi-Fi Direct watcher wave completed without match"
+        );
+    }
 
     if cancelled.load(Ordering::Acquire) {
         return Err("Wi-Fi Direct client connect cancelled".into());
@@ -815,7 +885,27 @@ fn connect_p2p_client_blocking(
     })?;
 
     let params = build_wfd_connection_params(0, true)?;
-    let endpoints = pair_and_connect_wfd(&dev_info, &params, pin, devices, cancelled)?;
+    let endpoints = match pair_and_connect_wfd(&dev_info, &params, pin, devices, cancelled) {
+        Ok(ep) => ep,
+        Err(first_err) if !cancelled.load(Ordering::Acquire) => {
+            tracing::warn!(
+                %first_err,
+                "Wi-Fi Direct client pairing/connect attempt 1 failed; unpairing if needed and retrying"
+            );
+            std::thread::sleep(Duration::from_millis(800));
+            if cancelled.load(Ordering::Acquire) {
+                return Err("Wi-Fi Direct client connect cancelled".into());
+            }
+            if let Ok(pairing) = dev_info.Pairing()
+                && pairing.IsPaired().unwrap_or(false)
+                && let Ok(op) = pairing.UnpairAsync()
+            {
+                let _ = op.join();
+            }
+            pair_and_connect_wfd(&dev_info, &params, pin, devices, cancelled)?
+        }
+        Err(err) => return Err(err),
+    };
     // Brief settle for NDIS virtual miniport IPv4 route binding.
     std::thread::sleep(Duration::from_millis(250));
     Ok(endpoints)

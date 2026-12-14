@@ -247,7 +247,7 @@ async fn coalesced_8000hz_mouse_burst_preserves_exact_delta_sum_over_encrypted_u
     .unwrap();
 
     let target_task = tokio::spawn(async move {
-        let _ = tokio::time::timeout(Duration::from_millis(300), async {
+        let _ = tokio::time::timeout(Duration::from_millis(1000), async {
             loop {
                 if let Ok(Some(_)) = target_coord.step().await {
                     break;

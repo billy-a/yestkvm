@@ -6,12 +6,12 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::os::windows::io::AsRawHandle;
 use windows::Win32::Foundation::{CloseHandle, GlobalFree, HANDLE, HGLOBAL, HWND, POINT};
 use windows::Win32::Graphics::Dwm::{
-    DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
-    DwmSetWindowAttribute,
+    DWM_BB_ENABLE, DWM_BLURBEHIND, DWMWA_CAPTION_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
+    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmEnableBlurBehindWindow, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
-    CreateBitmap, DeleteObject, GetMonitorInfoW, HGDIOBJ, MONITOR_DEFAULTTONEAREST, MONITORINFO,
-    MonitorFromPoint,
+    CreateBitmap, DeleteObject, GetMonitorInfoW, HGDIOBJ, HRGN, InvalidateRect,
+    MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
 };
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
@@ -28,16 +28,16 @@ use windows::Win32::System::JobObjects::{
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::UI::HiDpi::{
-    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, GetDpiForWindow,
-    MDT_EFFECTIVE_DPI, SetProcessDpiAwarenessContext,
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, MDT_EFFECTIVE_DPI,
+    SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::Shell::{ITaskbarList, TaskbarList};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateIconIndirect, GWL_EXSTYLE, GetCursorPos, GetWindowLongPtrW, HWND_TOPMOST, ICON_BIG,
-    ICON_SMALL, ICONINFO, SW_HIDE, SW_RESTORE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageW, SetForegroundWindow, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, WM_SETICON, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST,
+    CreateIconIndirect, GWL_EXSTYLE, GetCursorPos, GetForegroundWindow, GetWindowLongPtrW,
+    HWND_TOPMOST, ICON_BIG, ICON_SMALL, ICONINFO, IsWindowVisible, SW_HIDE, SW_RESTORE,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+    SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_SETICON,
+    WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
 use windows::core::BOOL;
 
@@ -70,6 +70,21 @@ pub fn extract_hwnd(window: &slint::Window) -> Option<HWND> {
     }
 }
 
+/// Requests light title bar chrome (`DWMWA_USE_IMMERSIVE_DARK_MODE = FALSE`) on Windows 10/11.
+#[allow(dead_code)]
+pub fn apply_light_titlebar(hwnd: HWND) {
+    let dark = BOOL(0);
+    // SAFETY: Writes 4-byte BOOL into `DwmSetWindowAttribute` for our own window.
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            (&raw const dark).cast(),
+            std::mem::size_of_val(&dark) as u32,
+        );
+    }
+}
+
 /// Requests dark title bar chrome (`DWMWA_USE_IMMERSIVE_DARK_MODE`) on Windows 10/11.
 pub fn apply_dark_titlebar(hwnd: HWND) {
     let dark = BOOL(1);
@@ -81,6 +96,36 @@ pub fn apply_dark_titlebar(hwnd: HWND) {
             (&raw const dark).cast(),
             std::mem::size_of_val(&dark) as u32,
         );
+    }
+}
+
+/// Applies the signature dark abyssal teal titlebar (`#112226`) matching the command header.
+pub fn apply_brand_titlebar(hwnd: HWND) {
+    apply_dark_titlebar(hwnd);
+    let caption_bgr: u32 = 0x0026_2211;
+    // SAFETY: Writes 4-byte COLORREF into `DWMWA_CAPTION_COLOR`; harmlessly ignored on Windows 10.
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_CAPTION_COLOR,
+            (&raw const caption_bgr).cast(),
+            std::mem::size_of_val(&caption_bgr) as u32,
+        );
+    }
+}
+
+/// Disables winit's default `with_transparent(true)` DWM blur-behind glass effect so the
+/// software-rendered overlay surface is always composited opaquely.
+pub fn disable_dwm_transparency(hwnd: HWND) {
+    let bb = DWM_BLURBEHIND {
+        dwFlags: DWM_BB_ENABLE,
+        fEnable: BOOL(0),
+        hRgnBlur: HRGN::default(),
+        fTransitionOnMaximized: BOOL(0),
+    };
+    // SAFETY: Disables DWM glass blur-behind on our own overlay HWND.
+    unsafe {
+        let _ = DwmEnableBlurBehindWindow(hwnd, &raw const bb);
     }
 }
 
@@ -135,6 +180,7 @@ pub fn configure_non_activating_overlay(hwnd: HWND) {
             (&raw const corner).cast(),
             std::mem::size_of_val(&corner) as u32,
         );
+        disable_dwm_transparency(hwnd);
         let _ = SetWindowPos(
             hwnd,
             None,
@@ -207,16 +253,11 @@ pub fn set_window_icon_rgba(hwnd: HWND, rgba: &[u8], width: u32, height: u32) {
     }
 }
 
-/// Displays the pre-warmed overlay centered and DPI-scaled on the cursor's active monitor and returns QPC ms.
-pub fn show_overlay_on_active_monitor(hwnd: HWND, width_logical: i32, height_logical: i32) -> f64 {
-    let mut freq = 0i64;
-    let mut start = 0i64;
-    // SAFETY: Queries monotonic high-resolution performance counter.
-    unsafe {
-        let _ = QueryPerformanceFrequency(&mut freq);
-        let _ = QueryPerformanceCounter(&mut start);
-    }
-
+/// Computes centered physical `(x, y, width, height)` for the overlay on the cursor's monitor.
+pub fn compute_overlay_rect_on_active_monitor(
+    width_logical: i32,
+    height_logical: i32,
+) -> (i32, i32, i32, i32) {
     let mut pt = POINT::default();
     // SAFETY: Reads active cursor coordinate to pick the target monitor.
     unsafe {
@@ -238,13 +279,11 @@ pub fn show_overlay_on_active_monitor(hwnd: HWND, width_logical: i32, height_log
         {
             (dx, dy)
         } else {
-            // SAFETY: Fallback to window DPI.
-            let win_dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
-            (win_dpi, win_dpi)
+            (96, 96)
         }
     };
 
-    let (x, y, phys_w, phys_h) = if unsafe { GetMonitorInfoW(hmon, &mut mon_info) }.as_bool() {
+    if unsafe { GetMonitorInfoW(hmon, &mut mon_info) }.as_bool() {
         let work = mon_info.rcWork;
         let work_w = work.right - work.left;
         let work_h = work.bottom - work.top;
@@ -257,10 +296,24 @@ pub fn show_overlay_on_active_monitor(hwnd: HWND, width_logical: i32, height_log
         let (pw, ph) =
             scale_logical_to_physical(width_logical, height_logical, dpi_x, dpi_y, 1920, 1080);
         (200, 160, pw, ph)
-    };
+    }
+}
 
-    // SAFETY: Shows pre-warmed window topmost without stealing activation (`SWP_NOACTIVATE`)
-    // and ensures non-activating / tool-window styles did not drift across Slint `show()`.
+/// Displays the pre-warmed overlay centered and DPI-scaled on the cursor's active monitor and returns QPC ms.
+pub fn show_overlay_on_active_monitor(hwnd: HWND, width_logical: i32, height_logical: i32) -> f64 {
+    let mut freq = 0i64;
+    let mut start = 0i64;
+    // SAFETY: Queries monotonic high-resolution performance counter.
+    unsafe {
+        let _ = QueryPerformanceFrequency(&mut freq);
+        let _ = QueryPerformanceCounter(&mut start);
+    }
+
+    let (x, y, phys_w, phys_h) =
+        compute_overlay_rect_on_active_monitor(width_logical, height_logical);
+
+    // SAFETY: Shows pre-warmed window topmost without stealing activation (`SWP_NOACTIVATE`),
+    // ensures non-activating / tool-window styles did not drift, and invalidates for full repaint.
     unsafe {
         let current = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
         let required = (WS_EX_NOACTIVATE.0 as isize)
@@ -270,17 +323,16 @@ pub fn show_overlay_on_active_monitor(hwnd: HWND, width_logical: i32, height_log
             let _ = ShowWindow(hwnd, SW_HIDE);
             let updated = (current & !(WS_EX_APPWINDOW.0 as isize)) | required;
             let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, updated);
-            let _ = SetWindowPos(
+            let corner = DWMWCP_ROUND;
+            let _ = DwmSetWindowAttribute(
                 hwnd,
-                None,
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                (&raw const corner).cast(),
+                std::mem::size_of_val(&corner) as u32,
             );
             remove_from_taskbar(hwnd);
         }
+        disable_dwm_transparency(hwnd);
         let _ = SetWindowPos(
             hwnd,
             Some(HWND_TOPMOST),
@@ -288,8 +340,9 @@ pub fn show_overlay_on_active_monitor(hwnd: HWND, width_logical: i32, height_log
             y,
             phys_w,
             phys_h,
-            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_FRAMECHANGED,
         );
+        let _ = InvalidateRect(Some(hwnd), None, false);
     }
 
     let mut end = 0i64;
@@ -304,14 +357,17 @@ pub fn show_overlay_on_active_monitor(hwnd: HWND, width_logical: i32, height_log
     }
 }
 
-/// Checks that an already-realized overlay `HWND` retains `WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST`
-/// without `WS_EX_APPWINDOW`, re-applying configuration & `ITaskbarList::DeleteTab` if styles drifted.
+/// Checks that an already-realized hidden overlay `HWND` stays hidden and retains
+/// `WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST` without `WS_EX_APPWINDOW`,
+/// re-applying configuration & `ITaskbarList::DeleteTab` if styles or visibility drifted.
 pub fn ensure_overlay_excluded_from_taskbar(hwnd: HWND) {
-    // SAFETY: Queries Win32 `GWL_EXSTYLE` of our own overlay window.
+    // SAFETY: Queries Win32 `IsWindowVisible` and `GWL_EXSTYLE` of our own overlay window.
+    let visible = unsafe { IsWindowVisible(hwnd) }.as_bool();
     let current = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
     let required =
         (WS_EX_NOACTIVATE.0 as isize) | (WS_EX_TOOLWINDOW.0 as isize) | (WS_EX_TOPMOST.0 as isize);
-    if (current & required) != required || (current & (WS_EX_APPWINDOW.0 as isize)) != 0 {
+    if visible || (current & required) != required || (current & (WS_EX_APPWINDOW.0 as isize)) != 0
+    {
         configure_non_activating_overlay(hwnd);
     }
 }
@@ -323,6 +379,21 @@ pub fn hide_overlay(hwnd: HWND) {
         let _ = ShowWindow(hwnd, SW_HIDE);
     }
     ensure_overlay_excluded_from_taskbar(hwnd);
+}
+
+/// Returns the current Win32 foreground window if valid.
+pub fn current_foreground_window() -> Option<HWND> {
+    // SAFETY: Queries current desktop foreground HWND.
+    let hwnd = unsafe { GetForegroundWindow() };
+    if hwnd.is_invalid() { None } else { Some(hwnd) }
+}
+
+/// Restores focus to a previously active foreground HWND (best-effort).
+pub fn restore_foreground_window(hwnd: HWND) {
+    // SAFETY: Restores foreground focus after one-time hidden overlay pre-warm.
+    unsafe {
+        let _ = SetForegroundWindow(hwnd);
+    }
 }
 
 /// Restores and brings an existing `yestkvm-ui` window to the foreground cleanly.

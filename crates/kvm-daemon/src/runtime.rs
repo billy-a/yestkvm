@@ -1336,7 +1336,7 @@ fn spawn_local_ipc_server(
                                     dpi_scaling_enabled,
                                     sensitivity_pct,
                                 }) => {
-                                    let clamped = sensitivity_pct.clamp(25, 300);
+                                    let clamped = sensitivity_pct.clamp(25, 400);
                                     let (cmd_tx, cfg) = {
                                         let mut guard =
                                             state_ref.lock().expect("ipc snapshot mutex");
@@ -1832,7 +1832,7 @@ async fn async_main(args: DaemonArgs, shutdown_flag: Arc<AtomicBool>, shutdown: 
         unified_alt_tab: effective_unified,
         network_profile: format!("{profile:?}"),
         dpi_scaling_enabled: prefs.dpi_scaling_enabled,
-        mouse_sensitivity_pct: prefs.mouse_sensitivity_pct.clamp(25, 300),
+        mouse_sensitivity_pct: prefs.mouse_sensitivity_pct.clamp(25, 400),
         p2p_enabled: false,
         p2p_active: false,
     };
@@ -2280,7 +2280,7 @@ async fn async_main(args: DaemonArgs, shutdown_flag: Arc<AtomicBool>, shutdown: 
                         }
                         let next_res: Result<HybridSession, String> = if is_client {
                             let udp_bind = SocketAddr::new(IpAddr::V4(local_ip), 0);
-                            let deadline = Instant::now() + Duration::from_secs(9);
+                            let deadline = Instant::now() + Duration::from_secs(12);
                             loop {
                                 let last_err = match tokio::time::timeout(
                                     Duration::from_secs(3),
@@ -2330,7 +2330,7 @@ async fn async_main(args: DaemonArgs, shutdown_flag: Arc<AtomicBool>, shutdown: 
                                 .unwrap_or(false)
                             }));
                             match tokio::time::timeout(
-                                Duration::from_secs(11),
+                                Duration::from_secs(14),
                                 listener.accept(pinned_policy),
                             )
                             .await
@@ -2761,6 +2761,23 @@ async fn run_active_session(
             step_res = coordinator.step() => {
                 match step_res {
                     Ok(Some(reason)) => {
+                        if let Some(ep) = p2p_host_ep {
+                            tracing::info!(
+                                %reason,
+                                local_ip = %ep.local_ip,
+                                remote_ip = %ep.remote_ip,
+                                "LAN closed after Wi-Fi Direct linked; completing P2P handoff"
+                            );
+                            exit_reason = SessionExitReason::SwitchToDirectP2p {
+                                local_ip: ep.local_ip,
+                                remote_addr: SocketAddr::new(
+                                    IpAddr::V4(ep.remote_ip),
+                                    args.listen_port,
+                                ),
+                                is_client: false,
+                            };
+                            break;
+                        }
                         tracing::info!(%reason, "session ended cleanly");
                         break;
                     }
@@ -2775,6 +2792,23 @@ async fn run_active_session(
                         }
                     }
                     Err(err) => {
+                        if let Some(ep) = p2p_host_ep {
+                            tracing::info!(
+                                %err,
+                                local_ip = %ep.local_ip,
+                                remote_ip = %ep.remote_ip,
+                                "LAN closed after Wi-Fi Direct linked; completing P2P handoff"
+                            );
+                            exit_reason = SessionExitReason::SwitchToDirectP2p {
+                                local_ip: ep.local_ip,
+                                remote_addr: SocketAddr::new(
+                                    IpAddr::V4(ep.remote_ip),
+                                    args.listen_port,
+                                ),
+                                is_client: false,
+                            };
+                            break;
+                        }
                         tracing::error!(%err, "session terminated with error");
                         let mut guard = ipc_state.lock().expect("ipc snapshot mutex");
                         guard.last_error = Some(format!("Session error: {err}"));
@@ -2964,7 +2998,7 @@ async fn run_active_session(
                             remote_p2p_ip: Some(ep.remote_ip.to_string()),
                             error: None,
                         });
-                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        tokio::time::sleep(Duration::from_millis(250)).await;
                         coordinator.close_session();
                         exit_reason = SessionExitReason::SwitchToDirectP2p {
                             local_ip: ep.local_ip,
@@ -3068,7 +3102,7 @@ async fn run_active_session(
                             };
                             let _ = coordinator
                                 .send_control_message(ControlMessage::DirectLinkTeardown);
-                            tokio::time::sleep(Duration::from_millis(50)).await;
+                            tokio::time::sleep(Duration::from_millis(250)).await;
                             coordinator.close_session();
                             if let Some(lan) = lan_addr {
                                 exit_reason = SessionExitReason::SwitchToLan {

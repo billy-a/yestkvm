@@ -1,3 +1,23 @@
+import { Theme } from "theme.slint";
+import {
+    IconBrandKvm,
+    IconLink,
+    IconDevices,
+    IconSliders,
+    IconActivity,
+    IconSwitcher,
+    IconRefresh,
+    IconTray,
+    IconCopy,
+    IconSearch,
+    IconShield,
+    IconWifi,
+    IconPointer,
+    IconClipboard,
+    IconAlert,
+    IconClose,
+} from "icons.slint";
+
 export struct DiscoveredPeerRow {
     name: string,
     endpoint: string,
@@ -9,11 +29,249 @@ export struct PairedPeerRow {
     connected: bool,
 }
 
+component WorkspaceTab inherits Rectangle {
+    in property <string> label;
+    in property <string> icon-kind: "link";
+    in property <string> badge: "";
+    in property <bool> badge-gold: false;
+    in property <bool> active: false;
+    callback clicked();
+
+    height: 34px;
+    border-radius: 7px;
+    background: root.active ? Theme.teal-soft : (tab-ta.has-hover ? Theme.bg-surface-hover : transparent);
+    border-width: 1px;
+    border-color: root.active ? Theme.teal-border : transparent;
+
+    tab-ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 6px;
+
+        if root.icon-kind == "link": IconLink {
+            y: (parent.height - self.height) / 2;
+            size: 14px;
+            color: root.active ? Theme.teal-ink : Theme.ink-secondary;
+        }
+        if root.icon-kind == "devices": IconDevices {
+            y: (parent.height - self.height) / 2;
+            size: 14px;
+            color: root.active ? Theme.teal-ink : Theme.ink-secondary;
+        }
+        if root.icon-kind == "sliders": IconSliders {
+            y: (parent.height - self.height) / 2;
+            size: 14px;
+            color: root.active ? Theme.teal-ink : Theme.ink-secondary;
+        }
+        if root.icon-kind == "activity": IconActivity {
+            y: (parent.height - self.height) / 2;
+            size: 14px;
+            color: root.active ? Theme.teal-ink : Theme.ink-secondary;
+        }
+
+        Text {
+            text: root.label;
+            color: root.active ? Theme.teal-ink : Theme.ink-secondary;
+            font-size: 12px;
+            font-weight: root.active ? 700 : 600;
+            vertical-alignment: center;
+        }
+
+        if root.badge != "": Rectangle {
+            height: 18px;
+            min-width: 22px;
+            y: (parent.height - self.height) / 2;
+            border-radius: 9px;
+            background: root.badge-gold ? Theme.gold-soft : (root.active ? Theme.teal : Theme.bg-surface-hover);
+            border-width: 1px;
+            border-color: root.badge-gold ? Theme.gold-border : (root.active ? Theme.teal : Theme.border-subtle);
+
+            HorizontalLayout {
+                padding-left: 6px;
+                padding-right: 6px;
+                Text {
+                    text: root.badge;
+                    color: root.badge-gold ? Theme.gold-ink : (root.active ? Theme.ink-on-dark : Theme.ink-secondary);
+                    font-size: 10px;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                }
+            }
+        }
+    }
+
+    if root.active: Rectangle {
+        x: 10px;
+        y: parent.height - 3px;
+        width: parent.width - 20px;
+        height: 2px;
+        border-radius: 1px;
+        background: Theme.teal;
+    }
+}
+
+component CommandButton inherits Rectangle {
+    in property <string> label;
+    in property <string> icon-kind: "";
+    in property <bool> gold: false;
+    in property <bool> muted: false;
+    callback clicked();
+
+    height: 32px;
+    border-radius: 6px;
+    background: root.gold
+        ? (cmd-ta.has-hover ? Theme.gold-hover : Theme.gold)
+        : (cmd-ta.has-hover ? Theme.bg-header-chip-hover : Theme.bg-header-chip);
+    border-width: root.gold ? 0px : 1px;
+    border-color: Theme.border-header;
+
+    cmd-ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 6px;
+        alignment: center;
+
+        if root.icon-kind == "switcher": IconSwitcher {
+            y: (parent.height - self.height) / 2;
+            size: 14px;
+            color: root.gold ? Theme.on-gold : Theme.ink-on-dark;
+        }
+        if root.icon-kind == "refresh": IconRefresh {
+            y: (parent.height - self.height) / 2;
+            size: 14px;
+            color: root.gold ? Theme.on-gold : Theme.ink-on-dark;
+        }
+        if root.icon-kind == "tray": IconTray {
+            y: (parent.height - self.height) / 2;
+            size: 14px;
+            color: root.gold ? Theme.on-gold : (root.muted ? Theme.ink-on-dark-muted : Theme.ink-on-dark);
+        }
+
+        Text {
+            text: root.label;
+            color: root.gold ? Theme.on-gold : (root.muted ? Theme.ink-on-dark-muted : Theme.ink-on-dark);
+            font-size: 12px;
+            font-weight: root.gold ? 700 : 600;
+            vertical-alignment: center;
+        }
+    }
+}
+
+component ActionButton inherits Rectangle {
+    in property <string> label;
+    in property <string> icon-kind: "";
+    in property <bool> primary: false;
+    in property <bool> gold: false;
+    in property <bool> danger: false;
+    in property <bool> disabled: false;
+    callback clicked();
+
+    height: 32px;
+    min-width: 72px;
+    border-radius: 6px;
+    background: root.disabled ? Theme.bg-surface-hover : (
+        root.danger ? (btn-ta.has-hover ? #a62626 : Theme.danger) : (
+            root.gold ? (btn-ta.has-hover ? Theme.gold-hover : Theme.gold) : (
+                root.primary ? (btn-ta.has-hover ? Theme.teal-hover : Theme.teal) : (
+                    btn-ta.has-hover ? Theme.bg-surface-hover : Theme.bg-surface
+                )
+            )
+        )
+    );
+    border-width: (root.primary || root.gold || root.danger) && !root.disabled ? 0px : 1px;
+    border-color: root.disabled ? Theme.border-subtle : Theme.border-strong;
+
+    btn-ta := TouchArea {
+        enabled: !root.disabled;
+        mouse-cursor: root.disabled ? default : pointer;
+        clicked => { root.clicked(); }
+    }
+
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        spacing: 6px;
+        alignment: center;
+
+        if root.icon-kind == "copy": IconCopy {
+            y: (parent.height - self.height) / 2;
+            size: 14px;
+            color: root.disabled ? Theme.ink-muted : (root.gold ? Theme.on-gold : ((root.primary || root.danger) ? Theme.ink-on-dark : Theme.ink-primary));
+        }
+        if root.icon-kind == "refresh": IconRefresh {
+            y: (parent.height - self.height) / 2;
+            size: 14px;
+            color: root.disabled ? Theme.ink-muted : (root.gold ? Theme.on-gold : ((root.primary || root.danger) ? Theme.ink-on-dark : Theme.ink-primary));
+        }
+        if root.icon-kind == "switcher": IconSwitcher {
+            y: (parent.height - self.height) / 2;
+            size: 14px;
+            color: root.disabled ? Theme.ink-muted : (root.gold ? Theme.on-gold : ((root.primary || root.danger) ? Theme.ink-on-dark : Theme.ink-primary));
+        }
+        if root.icon-kind == "alert": IconAlert {
+            y: (parent.height - self.height) / 2;
+            size: 14px;
+            color: root.disabled ? Theme.ink-muted : (root.gold ? Theme.on-gold : ((root.primary || root.danger) ? Theme.ink-on-dark : Theme.ink-primary));
+        }
+
+        Text {
+            text: root.label;
+            color: root.disabled ? Theme.ink-muted : (
+                root.gold ? Theme.on-gold : ((root.primary || root.danger) ? Theme.ink-on-dark : Theme.ink-primary)
+            );
+            font-size: 12px;
+            font-weight: (root.gold || root.primary) ? 700 : 600;
+            vertical-alignment: center;
+        }
+    }
+}
+
+component SwitchPill inherits Rectangle {
+    in property <bool> checked: false;
+    in property <bool> enabled: true;
+    in property <string> label-on: "ON";
+    in property <string> label-off: "OFF";
+    in property <color> active-color: Theme.teal;
+    callback toggled();
+
+    width: 82px;
+    height: 28px;
+    border-radius: 14px;
+    background: !root.enabled ? Theme.bg-surface-hover : (root.checked ? root.active-color : Theme.bg-surface);
+    border-width: 1px;
+    border-color: !root.enabled ? Theme.border-subtle : (root.checked ? root.active-color : Theme.border-strong);
+
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { root.toggled(); }
+    }
+
+    Text {
+        text: root.checked ? root.label-on : root.label-off;
+        color: !root.enabled ? Theme.ink-muted : (root.checked ? Theme.ink-on-dark : Theme.ink-secondary);
+        font-size: 11px;
+        font-weight: 700;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
 export component SettingsWindow inherits Window {
-    title: "yestkvm — Setup & Control Center";
-    width: 780px;
-    height: 785px;
-    background: #0f1115;
+    title: "yestkvm — Control Center";
+    width: 960px;
+    height: 680px;
+    background: Theme.bg-canvas;
 
     in property <string> version-text: "yestkvm 0.1.0";
     in property <string> status-text: "Starting yestkvm daemon...";
@@ -25,6 +283,7 @@ export component SettingsWindow inherits Window {
     in-out property <bool> unified-alt-tab: true;
     in-out property <bool> dpi-scaling-enabled: false;
     in-out property <int> mouse-sensitivity-pct: 100;
+    in-out property <string> sensitivity-input-text: "100";
     in property <bool> p2p-local-supported: false;
     in property <bool> p2p-remote-supported: false;
     in-out property <bool> p2p-enabled: false;
@@ -32,6 +291,7 @@ export component SettingsWindow inherits Window {
     in property <bool> p2p-connecting: false;
     in property <string> p2p-status-text: "Scanning Wi-Fi Direct hardware...";
     in-out property <int> active-tab: 0;
+    in-out property <string> device-filter: "";
 
     in property <bool> has-connected-peer: false;
     in property <bool> has-pending-pairing: false;
@@ -64,6 +324,7 @@ export component SettingsWindow inherits Window {
     callback toggle-clipboard(bool);
     callback toggle-unified-alt-tab(bool);
     callback set-mouse-scale(bool, int);
+    callback set-mouse-scale-text(bool, string);
     callback toggle-direct-p2p(bool);
     callback scan-direct-link();
     callback connect-peer(string);
@@ -78,1246 +339,1706 @@ export component SettingsWindow inherits Window {
     callback probe-latency();
     callback panic-reclaim();
     callback minimize-to-tray();
+    callback device-filter-changed(string);
 
     VerticalLayout {
-        padding: 18px;
-        spacing: 12px;
-
-        // Top Brand & Status Bar
-        HorizontalLayout {
-            spacing: 12px;
-            alignment: space-between;
-
-            HorizontalLayout {
-                spacing: 10px;
-
-                Rectangle {
-                    width: 36px;
-                    height: 36px;
-                    border-radius: 8px;
-                    background: #78350f;
-                    border-width: 1px;
-                    border-color: #d97706;
-
-                    Text {
-                        text: "K";
-                        color: #fef3c7;
-                        font-size: 16px;
-                        font-weight: 700;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
-                    }
-                }
-
-                VerticalLayout {
-                    alignment: center;
-                    spacing: 2px;
-                    HorizontalLayout {
-                        spacing: 8px;
-                        Text {
-                            text: "yestkvm";
-                            color: #f8fafc;
-                            font-size: 17px;
-                            font-weight: 700;
-                        }
-                        Text {
-                            text: root.version-text;
-                            color: #64748b;
-                            font-size: 11px;
-                            vertical-alignment: center;
-                        }
-                    }
-                    Text {
-                        text: (root.has-connected-peer ? "● " : "○ ") + root.status-text;
-                        color: root.has-connected-peer ? #34d399 : #f59e0b;
-                        font-size: 12px;
-                        font-weight: 600;
-                    }
-                }
-            }
-
-            HorizontalLayout {
-                spacing: 8px;
-
-                Rectangle {
-                    width: 76px;
-                    height: 32px;
-                    border-radius: 6px;
-                    background: #161920;
-                    border-width: 1px;
-                    border-color: #262b36;
-                    TouchArea {
-                        clicked => { root.minimize-to-tray(); }
-                    }
-                    Text {
-                        text: "To Tray";
-                        color: #cbd5e1;
-                        font-size: 12px;
-                        font-weight: 600;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
-                    }
-                }
-
-                Rectangle {
-                    width: 78px;
-                    height: 32px;
-                    border-radius: 6px;
-                    background: #161920;
-                    border-width: 1px;
-                    border-color: #262b36;
-                    TouchArea {
-                        clicked => { root.refresh-requested(); }
-                    }
-                    Text {
-                        text: "Refresh";
-                        color: #e2e8f0;
-                        font-size: 12px;
-                        font-weight: 600;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
-                    }
-                }
-
-                Rectangle {
-                    width: 132px;
-                    height: 32px;
-                    border-radius: 6px;
-                    background: #78350f;
-                    border-width: 1px;
-                    border-color: #d97706;
-                    TouchArea {
-                        clicked => { root.open-overlay-requested(); }
-                    }
-                    Text {
-                        text: "Alt+Tab Switcher";
-                        color: #fef3c7;
-                        font-size: 12px;
-                        font-weight: 600;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
-                    }
-                }
-            }
-        }
-
-        // Top Navigation Tabs (Setup & Control | Monitor & Diagnostics)
-        HorizontalLayout {
-            spacing: 8px;
-
-            Rectangle {
-                horizontal-stretch: 1;
-                height: 32px;
-                border-radius: 7px;
-                background: root.active-tab == 0 ? #1f2937 : #161920;
-                border-width: 1px;
-                border-color: root.active-tab == 0 ? #d97706 : #262b36;
-                TouchArea {
-                    clicked => { root.active-tab = 0; }
-                }
-                Text {
-                    text: "Setup & Control";
-                    color: root.active-tab == 0 ? #fbbf24 : #94a3b8;
-                    font-size: 12px;
-                    font-weight: 700;
-                    horizontal-alignment: center;
-                    vertical-alignment: center;
-                }
-            }
-
-            Rectangle {
-                horizontal-stretch: 1;
-                height: 32px;
-                border-radius: 7px;
-                background: root.active-tab == 1 ? #1f2937 : #161920;
-                border-width: 1px;
-                border-color: root.active-tab == 1 ? #38bdf8 : #262b36;
-                TouchArea {
-                    clicked => {
-                        root.active-tab = 1;
-                        root.refresh-requested();
-                    }
-                }
-                Text {
-                    text: "Monitor & Diagnostics • " + (root.has-connected-peer ? root.diag-rtt-text : "Standby");
-                    color: root.active-tab == 1 ? #7dd3fc : #94a3b8;
-                    font-size: 12px;
-                    font-weight: 700;
-                    horizontal-alignment: center;
-                    vertical-alignment: center;
-                }
-            }
-        }
-
-        // TAB 0: Setup & Control
-        if root.active-tab == 0: VerticalLayout {
-            vertical-stretch: 1;
-            spacing: 10px;
-
-        // Local Identity & Network Summary Card
+        // =========================================================================
+        // TOP BRAND COMMAND HEADER (Deep Abyssal Teal #112226 + Gold Rule #C9A05A)
+        // =========================================================================
         Rectangle {
-            border-radius: 9px;
-            background: #161920;
-            border-width: 1px;
-            border-color: #262b36;
+            height: 58px;
+            background: Theme.bg-header;
 
             VerticalLayout {
-                padding: 12px;
-                spacing: 6px;
-
                 HorizontalLayout {
+                    vertical-stretch: 1;
+                    padding-left: 18px;
+                    padding-right: 16px;
                     spacing: 10px;
-                    alignment: space-between;
 
-                    HorizontalLayout {
-                        spacing: 8px;
-                        Text {
-                            text: "This PC: " + root.local-address-text;
-                            color: #f8fafc;
-                            font-size: 13px;
-                            font-weight: 700;
-                            vertical-alignment: center;
+                    // Gold Vector KVM Emblem Tile
+                    Rectangle {
+                        width: 34px;
+                        height: 34px;
+                        y: (parent.height - self.height) / 2;
+                        border-radius: 8px;
+                        background: Theme.gold;
+
+                        IconBrandKvm {
+                            x: (parent.width - self.width) / 2;
+                            y: (parent.height - self.height) / 2;
+                            size: 22px;
+                            color: Theme.on-gold;
+                            stroke-w: 2px;
                         }
-                        Rectangle {
-                            width: 64px;
-                            height: 22px;
-                            border-radius: 4px;
-                            background: #1f2430;
-                            border-width: 1px;
-                            border-color: #333b4d;
-                            TouchArea {
-                                clicked => { root.copy-local-address(); }
-                            }
+                    }
+
+                    Text {
+                        text: "yestkvm";
+                        color: Theme.ink-on-dark;
+                        font-size: 16px;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                    }
+
+                    // Version Pill
+                    Rectangle {
+                        height: 24px;
+                        y: (parent.height - self.height) / 2;
+                        border-radius: 12px;
+                        background: Theme.bg-header-chip;
+                        border-width: 1px;
+                        border-color: Theme.border-header;
+
+                        HorizontalLayout {
+                            padding-left: 9px;
+                            padding-right: 9px;
                             Text {
-                                text: "Copy IP";
-                                color: #cbd5e1;
-                                font-size: 10px;
+                                text: root.version-text;
+                                color: Theme.teal-dark-bright;
+                                font-size: 11px;
                                 font-weight: 600;
-                                horizontal-alignment: center;
                                 vertical-alignment: center;
                             }
                         }
                     }
 
+                    // Net Profile Badge
                     Rectangle {
-                        height: 22px;
-                        min-width: 112px;
-                        border-radius: 4px;
-                        background: root.network-profile == "Public" ? #451a1a : #064e3b;
+                        height: 24px;
+                        y: (parent.height - self.height) / 2;
+                        border-radius: 12px;
+                        background: root.network-profile == "Public" ? Theme.gold-dark-soft : Theme.bg-header-chip;
                         border-width: 1px;
-                        border-color: root.network-profile == "Public" ? #dc2626 : #059669;
+                        border-color: root.network-profile == "Public" ? Theme.gold-dark-border : Theme.border-header;
 
                         HorizontalLayout {
-                            padding-left: 8px;
-                            padding-right: 8px;
+                            padding-left: 10px;
+                            padding-right: 10px;
                             Text {
-                                text: "Network: " + root.network-profile;
-                                color: root.network-profile == "Public" ? #fecaca : #6ee7b7;
+                                text: "Net: " + root.network-profile;
+                                color: root.network-profile == "Public" ? Theme.gold-dark-ink : Theme.teal-bright;
                                 font-size: 11px;
                                 font-weight: 700;
-                                horizontal-alignment: center;
                                 vertical-alignment: center;
                             }
                         }
+                    }
+
+                    Rectangle { horizontal-stretch: 1; }
+
+                    // Right Utility Controls with Vector Icons
+                    CommandButton {
+                        width: 146px;
+                        y: (parent.height - self.height) / 2;
+                        icon-kind: "switcher";
+                        label: "Alt+Tab Switcher";
+                        gold: true;
+                        clicked => { root.open-overlay-requested(); }
+                    }
+
+                    CommandButton {
+                        width: 92px;
+                        y: (parent.height - self.height) / 2;
+                        icon-kind: "refresh";
+                        label: "Refresh";
+                        clicked => { root.refresh-requested(); }
+                    }
+
+                    CommandButton {
+                        width: 108px;
+                        y: (parent.height - self.height) / 2;
+                        icon-kind: "tray";
+                        label: "Hide to Tray";
+                        muted: true;
+                        clicked => { root.minimize-to-tray(); }
                     }
                 }
 
-                HorizontalLayout {
-                    alignment: space-between;
-                    Text {
-                        text: root.ports-text + " • Noise XX/IK + ChaCha20-Poly1305";
-                        color: #94a3b8;
-                        font-size: 11px;
-                    }
-                    Text {
-                        text: "Local LAN Only • GPL-3.0";
-                        color: #64748b;
-                        font-size: 11px;
-                    }
+                // Signature Gold Bottom Accent Rule
+                Rectangle {
+                    height: 2px;
+                    background: Theme.gold;
                 }
             }
         }
 
-        // Public Firewall Notice
-        if root.network-profile == "Public": Rectangle {
-            height: 40px;
-            border-radius: 8px;
-            background: #3a1518;
-            border-width: 1px;
-            border-color: #b91c1c;
+        // =========================================================================
+        // HORIZONTAL WORKSPACE TAB BAR (Vector Icons + Signature Teal Selection)
+        // =========================================================================
+        Rectangle {
+            height: 46px;
+            background: Theme.bg-surface;
 
-            HorizontalLayout {
-                padding-left: 12px;
-                padding-right: 10px;
-                spacing: 10px;
-                alignment: space-between;
+            VerticalLayout {
+                HorizontalLayout {
+                    vertical-stretch: 1;
+                    padding-left: 18px;
+                    padding-right: 16px;
+                    spacing: 6px;
+
+                    WorkspaceTab {
+                        width: 122px;
+                        y: (parent.height - self.height) / 2;
+                        icon-kind: "link";
+                        label: "Link & Desk";
+                        active: root.active-tab == 0;
+                        clicked => { root.active-tab = 0; }
+                    }
+
+                    WorkspaceTab {
+                        width: 126px;
+                        y: (parent.height - self.height) / 2;
+                        icon-kind: "devices";
+                        label: "Devices";
+                        badge: (root.discovered-peers.length + root.paired-peers.length) > 0
+                            ? "" + (root.discovered-peers.length + root.paired-peers.length)
+                            : "";
+                        active: root.active-tab == 1;
+                        clicked => { root.active-tab = 1; }
+                    }
+
+                    WorkspaceTab {
+                        width: 140px;
+                        y: (parent.height - self.height) / 2;
+                        icon-kind: "sliders";
+                        label: "Pointer & P2P";
+                        active: root.active-tab == 2;
+                        clicked => { root.active-tab = 2; }
+                    }
+
+                    WorkspaceTab {
+                        width: 152px;
+                        y: (parent.height - self.height) / 2;
+                        icon-kind: "activity";
+                        label: "Diagnostics";
+                        badge: root.has-connected-peer ? root.diag-rtt-text : "";
+                        badge-gold: true;
+                        active: root.active-tab == 3;
+                        clicked => {
+                            root.active-tab = 3;
+                            root.refresh-requested();
+                        }
+                    }
+
+                    Rectangle { horizontal-stretch: 1; }
+
+                    Rectangle {
+                        height: 26px;
+                        y: (parent.height - self.height) / 2;
+                        border-radius: 13px;
+                        background: Theme.bg-surface-subtle;
+                        border-width: 1px;
+                        border-color: Theme.border-subtle;
+
+                        HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 10px;
+                            spacing: 6px;
+
+                            IconShield {
+                                y: (parent.height - self.height) / 2;
+                                size: 13px;
+                                color: Theme.teal;
+                            }
+
+                            Text {
+                                text: "Local LAN Only • Noise XX/IK";
+                                color: Theme.ink-muted;
+                                font-size: 11px;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                }
+
+                Rectangle {
+                    height: 1px;
+                    background: Theme.border-subtle;
+                }
+            }
+        }
+
+        // =========================================================================
+        // MAIN WORKSPACE CANVAS
+        // =========================================================================
+        VerticalLayout {
+            vertical-stretch: 1;
+            padding: 16px;
+            spacing: 12px;
+
+            // Public Firewall Warning Banner
+            if root.network-profile == "Public": Rectangle {
+                height: 44px;
+                border-radius: 8px;
+                background: Theme.gold-soft;
+                border-width: 1px;
+                border-color: Theme.gold-border;
+
+                HorizontalLayout {
+                    padding-left: 12px;
+                    padding-right: 10px;
+                    spacing: 10px;
+
+                    IconAlert {
+                        y: (parent.height - self.height) / 2;
+                        size: 15px;
+                        color: Theme.gold-ink;
+                    }
+
+                    Text {
+                        horizontal-stretch: 1;
+                        text: "Windows Firewall profile is Public. Set network to Private or allow yestkvm.exe for LAN pairing.";
+                        color: Theme.gold-ink;
+                        font-size: 11px;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+
+                    ActionButton {
+                        y: (parent.height - self.height) / 2;
+                        label: "Network Settings";
+                        clicked => { root.open-network-settings(); }
+                    }
+                }
+            }
+
+            // Live 6-Digit TOFU Pairing Confirmation Banner
+            if root.has-pending-pairing: Rectangle {
+                height: 68px;
+                border-radius: 10px;
+                background: Theme.gold-soft;
+                border-width: 2px;
+                border-color: Theme.gold;
+
+                HorizontalLayout {
+                    padding-left: 14px;
+                    padding-right: 14px;
+                    spacing: 12px;
+
+                    VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 1;
+                        spacing: 2px;
+                        Text {
+                            text: root.pending-pairing-title;
+                            color: Theme.ink-primary;
+                            font-size: 13px;
+                            font-weight: 700;
+                        }
+                        Text {
+                            text: "Verify this 6-digit code matches on both screens:";
+                            color: Theme.ink-secondary;
+                            font-size: 11px;
+                        }
+                    }
+
+                    Text {
+                        text: root.pending-tofu-code;
+                        color: Theme.gold-ink;
+                        font-size: 24px;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                    }
+
+                    if root.pending-pairing-incoming: HorizontalLayout {
+                        spacing: 8px;
+                        ActionButton {
+                            y: (parent.height - self.height) / 2;
+                            label: "Approve";
+                            primary: true;
+                            clicked => { root.approve-pairing(true); }
+                        }
+                        ActionButton {
+                            y: (parent.height - self.height) / 2;
+                            label: "Reject";
+                            danger: true;
+                            clicked => { root.approve-pairing(false); }
+                        }
+                    }
+                }
+            }
+
+            // Transient Feedback Banner
+            if root.banner-message != "": Rectangle {
+                height: 32px;
+                border-radius: 7px;
+                background: root.banner-is-error ? Theme.danger-soft : Theme.teal-soft;
+                border-width: 1px;
+                border-color: root.banner-is-error ? Theme.danger-border : Theme.teal-border;
 
                 Text {
-                    horizontal-stretch: 1;
-                    text: "Firewall profile is Public — set Wi-Fi/Ethernet to Private or allow yestkvm.exe so PCs can pair.";
-                    color: #fecaca;
+                    x: 12px;
+                    width: parent.width - 24px;
+                    text: root.banner-message;
+                    color: root.banner-is-error ? Theme.danger : Theme.teal-ink;
                     font-size: 11px;
+                    font-weight: 600;
                     vertical-alignment: center;
                     overflow: elide;
                 }
-
-                Rectangle {
-                    width: 146px;
-                    height: 26px;
-                    y: (parent.height - self.height) / 2;
-                    border-radius: 5px;
-                    background: #dc2626;
-                    TouchArea {
-                        clicked => { root.open-network-settings(); }
-                    }
-                    Text {
-                        text: "Open Network Settings";
-                        color: #ffffff;
-                        font-size: 11px;
-                        font-weight: 700;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
-                    }
-                }
             }
-        }
 
-        // Live 6-Digit TOFU Pairing Verification Card
-        if root.has-pending-pairing: Rectangle {
-            height: 70px;
-            border-radius: 9px;
-            background: #3b2207;
-            border-width: 2px;
-            border-color: #f59e0b;
-
-            HorizontalLayout {
-                padding-left: 14px;
-                padding-right: 14px;
+            // =========================================================================
+            // TAB 0: Link & Desk (Workstation & Desk Edge Bar + Asymmetric 2-Column)
+            // =========================================================================
+            if root.active-tab == 0: VerticalLayout {
+                vertical-stretch: 1;
                 spacing: 12px;
-                alignment: space-between;
 
-                VerticalLayout {
-                    alignment: center;
-                    horizontal-stretch: 1;
-                    spacing: 2px;
-                    Text {
-                        text: root.pending-pairing-title;
-                        color: #fef3c7;
-                        font-size: 12px;
-                        font-weight: 700;
-                    }
-                    Text {
-                        text: "Confirm this 6-digit code matches on both screens:";
-                        color: #fcd34d;
-                        font-size: 11px;
-                    }
-                }
-
-                Text {
-                    text: root.pending-tofu-code;
-                    color: #ffffff;
-                    font-size: 24px;
-                    font-weight: 700;
-                    vertical-alignment: center;
-                }
-
-                if root.pending-pairing-incoming: HorizontalLayout {
-                    spacing: 8px;
-                    Rectangle {
-                        width: 112px;
-                        height: 34px;
-                        y: (parent.height - self.height) / 2;
-                        border-radius: 6px;
-                        background: #059669;
-                        TouchArea {
-                            clicked => { root.approve-pairing(true); }
-                        }
-                        Text {
-                            text: "Approve & Pair";
-                            color: #ffffff;
-                            font-size: 12px;
-                            font-weight: 700;
-                            horizontal-alignment: center;
-                            vertical-alignment: center;
-                        }
-                    }
-                    Rectangle {
-                        width: 68px;
-                        height: 34px;
-                        y: (parent.height - self.height) / 2;
-                        border-radius: 6px;
-                        background: #991b1b;
-                        TouchArea {
-                            clicked => { root.approve-pairing(false); }
-                        }
-                        Text {
-                            text: "Reject";
-                            color: #fecaca;
-                            font-size: 12px;
-                            font-weight: 700;
-                            horizontal-alignment: center;
-                            vertical-alignment: center;
-                        }
-                    }
-                }
-            }
-        }
-
-        // Step 1: Connect / Pair Two Columns (top-aligned)
-        HorizontalLayout {
-            spacing: 12px;
-            vertical-stretch: 1;
-
-            // Left Column: Auto-Discovered LAN PCs
-            Rectangle {
-                horizontal-stretch: 1;
-                border-radius: 9px;
-                background: #161920;
-                border-width: 1px;
-                border-color: #262b36;
-
-                VerticalLayout {
-                    alignment: start;
-                    padding: 12px;
-                    spacing: 8px;
-
-                    Text {
-                        text: "1. Nearby PCs (Auto-Discovered)";
-                        color: #f59e0b;
-                        font-size: 12px;
-                        font-weight: 700;
-                    }
-
-                    if root.discovered-peers.length == 0: Rectangle {
-                        height: 54px;
-                        border-radius: 6px;
-                        background: #0f1115;
-                        border-width: 1px;
-                        border-color: #222732;
-                        Text {
-                            x: 10px;
-                            width: parent.width - 20px;
-                            text: "Searching LAN via mDNS... Open yestkvm.exe on your other PC, or type its IP on the right.";
-                            color: #94a3b8;
-                            font-size: 11px;
-                            vertical-alignment: center;
-                            wrap: word-wrap;
-                        }
-                    }
-
-                    for row in root.discovered-peers: Rectangle {
-                        height: 44px;
-                        border-radius: 6px;
-                        background: #0f1115;
-                        border-width: 1px;
-                        border-color: #222732;
-
-                        HorizontalLayout {
-                            padding-left: 10px;
-                            padding-right: 8px;
-                            spacing: 8px;
-
-                            Rectangle {
-                                width: 8px;
-                                height: 8px;
-                                y: (parent.height - self.height) / 2;
-                                border-radius: 4px;
-                                background: #34d399;
-                            }
-
-                            VerticalLayout {
-                                alignment: center;
-                                horizontal-stretch: 1;
-                                spacing: 1px;
-                                Text {
-                                    text: row.name;
-                                    color: #f8fafc;
-                                    font-size: 12px;
-                                    font-weight: 600;
-                                    overflow: elide;
-                                }
-                                Text {
-                                    text: row.endpoint;
-                                    color: #94a3b8;
-                                    font-size: 10px;
-                                    overflow: elide;
-                                }
-                            }
-
-                            Rectangle {
-                                width: 74px;
-                                height: 26px;
-                                y: (parent.height - self.height) / 2;
-                                border-radius: 5px;
-                                background: root.has-connected-peer ? #262b36 : #d97706;
-                                TouchArea {
-                                    clicked => { root.connect-peer(row.endpoint); }
-                                }
-                                Text {
-                                    text: "Connect";
-                                    color: root.has-connected-peer ? #64748b : #0f1115;
-                                    font-size: 11px;
-                                    font-weight: 700;
-                                    horizontal-alignment: center;
-                                    vertical-alignment: center;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Right Column: Manual IP Connect & Paired Devices
-            Rectangle {
-                horizontal-stretch: 1;
-                border-radius: 9px;
-                background: #161920;
-                border-width: 1px;
-                border-color: #262b36;
-
-                VerticalLayout {
-                    alignment: start;
-                    padding: 12px;
-                    spacing: 8px;
-
-                    Text {
-                        text: "Connect by IP & Paired Devices";
-                        color: #f59e0b;
-                        font-size: 12px;
-                        font-weight: 700;
-                    }
+                // Workstation & Desk Edge Bar (with 4px Left Teal Signature Stripe)
+                Rectangle {
+                    border-radius: 10px;
+                    background: Theme.bg-surface;
+                    border-width: 1px;
+                    border-color: Theme.border-subtle;
+                    clip: true;
 
                     HorizontalLayout {
-                        spacing: 6px;
                         Rectangle {
-                            horizontal-stretch: 1;
-                            height: 32px;
-                            border-radius: 6px;
-                            background: #0f1115;
-                            border-width: 1px;
-                            border-color: ip-input.has-focus ? #d97706 : #333b4d;
-
-                            if root.manual-endpoint == "": Text {
-                                x: 9px;
-                                width: parent.width - 18px;
-                                text: "Enter IP (e.g. 192.168.0.137)";
-                                color: #64748b;
-                                font-size: 12px;
-                                vertical-alignment: center;
-                            }
-
-                            ip-input := TextInput {
-                                x: 9px;
-                                width: parent.width - 18px;
-                                height: 100%;
-                                text <=> root.manual-endpoint;
-                                color: #f8fafc;
-                                font-size: 12px;
-                                vertical-alignment: center;
-                                single-line: true;
-                                accepted => {
-                                    if !root.has-connected-peer {
-                                        root.connect-peer(root.manual-endpoint);
-                                    }
-                                }
-                            }
+                            width: 4px;
+                            background: Theme.teal;
                         }
-
-                        Rectangle {
-                            width: 84px;
-                            height: 32px;
-                            border-radius: 6px;
-                            background: root.has-connected-peer ? #7f1d1d : #d97706;
-                            TouchArea {
-                                clicked => {
-                                    if root.has-connected-peer {
-                                        root.disconnect-peer();
-                                    } else {
-                                        root.connect-peer(root.manual-endpoint);
-                                    }
-                                }
-                            }
-                            Text {
-                                text: root.has-connected-peer ? "Disconnect" : "Connect";
-                                color: root.has-connected-peer ? #fecaca : #0f1115;
-                                font-size: 11px;
-                                font-weight: 700;
-                                horizontal-alignment: center;
-                                vertical-alignment: center;
-                            }
-                        }
-                    }
-
-                    if root.paired-peers.length == 0: Rectangle {
-                        height: 44px;
-                        border-radius: 6px;
-                        background: #0f1115;
-                        border-width: 1px;
-                        border-color: #222732;
-                        Text {
-                            x: 10px;
-                            width: parent.width - 20px;
-                            text: "No paired PCs yet. Click a nearby PC or enter its IP above.";
-                            color: #94a3b8;
-                            font-size: 11px;
-                            vertical-alignment: center;
-                            wrap: word-wrap;
-                        }
-                    }
-
-                    for p in root.paired-peers: Rectangle {
-                        height: 44px;
-                        border-radius: 6px;
-                        background: #0f1115;
-                        border-width: 1px;
-                        border-color: p.connected ? #059669 : #222732;
 
                         HorizontalLayout {
-                            padding-left: 10px;
-                            padding-right: 8px;
-                            spacing: 8px;
+                            horizontal-stretch: 1;
+                            padding: 14px;
+                            spacing: 16px;
+
+                            // Left: This Workstation Info + Copy IP
+                            HorizontalLayout {
+                                horizontal-stretch: 1;
+                                spacing: 12px;
+
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    alignment: center;
+                                    spacing: 2px;
+
+                                    Text {
+                                        text: "This Workstation";
+                                        color: Theme.ink-muted;
+                                        font-size: 11px;
+                                        font-weight: 600;
+                                    }
+
+                                    Text {
+                                        text: root.local-address-text;
+                                        color: Theme.ink-primary;
+                                        font-size: 14px;
+                                        font-weight: 700;
+                                        overflow: elide;
+                                    }
+
+                                    Text {
+                                        text: root.ports-text;
+                                        color: Theme.ink-muted;
+                                        font-size: 11px;
+                                    }
+                                }
+
+                                ActionButton {
+                                    y: (parent.height - self.height) / 2;
+                                    icon-kind: "copy";
+                                    label: "Copy IP";
+                                    clicked => { root.copy-local-address(); }
+                                }
+                            }
 
                             Rectangle {
-                                width: 8px;
-                                height: 8px;
-                                y: (parent.height - self.height) / 2;
-                                border-radius: 4px;
-                                background: p.connected ? #34d399 : #64748b;
+                                width: 1px;
+                                background: Theme.border-subtle;
+                            }
+
+                            // Right: Desk Edge Instant Selector
+                            VerticalLayout {
+                                alignment: center;
+                                spacing: 6px;
+
+                                HorizontalLayout {
+                                    alignment: space-between;
+                                    Text {
+                                        text: "Desk Edge";
+                                        color: Theme.ink-primary;
+                                        font-size: 12px;
+                                        font-weight: 700;
+                                    }
+                                    Text {
+                                        text: "Auto-syncs return edge";
+                                        color: Theme.ink-muted;
+                                        font-size: 10px;
+                                    }
+                                }
+
+                                HorizontalLayout {
+                                    spacing: 5px;
+                                    for edge in ["Left", "Right", "Top", "Bottom"]: Rectangle {
+                                        width: 60px;
+                                        height: 30px;
+                                        border-radius: 6px;
+                                        background: root.active-edge == edge ? Theme.teal : Theme.bg-surface-subtle;
+                                        border-width: 1px;
+                                        border-color: root.active-edge == edge ? Theme.teal : Theme.border-strong;
+                                        TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => { root.set-quick-edge(edge); }
+                                        }
+                                        Text {
+                                            text: edge;
+                                            color: root.active-edge == edge ? Theme.ink-on-dark : Theme.ink-primary;
+                                            font-size: 11px;
+                                            font-weight: 700;
+                                            horizontal-alignment: center;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Asymmetric 2-Column Desk Layout
+                HorizontalLayout {
+                    vertical-stretch: 1;
+                    spacing: 12px;
+
+                    // Left Column (~58%): Nearby & Active PCs
+                    Rectangle {
+                        horizontal-stretch: 1.15;
+                        border-radius: 10px;
+                        background: Theme.bg-surface;
+                        border-width: 1px;
+                        border-color: Theme.border-subtle;
+
+                        VerticalLayout {
+                            padding: 16px;
+                            spacing: 10px;
+                            alignment: start;
+
+                            HorizontalLayout {
+                                alignment: space-between;
+                                Text {
+                                    text: "Nearby & Active PCs";
+                                    color: Theme.ink-primary;
+                                    font-size: 14px;
+                                    font-weight: 700;
+                                    vertical-alignment: center;
+                                }
+                                ActionButton {
+                                    height: 26px;
+                                    label: "All Devices";
+                                    clicked => { root.active-tab = 1; }
+                                }
+                            }
+
+                            for p in root.paired-peers: VerticalLayout {
+                                if p.connected: Rectangle {
+                                    height: 48px;
+                                    border-radius: 8px;
+                                    background: Theme.teal-soft;
+                                    border-width: 1px;
+                                    border-color: Theme.teal-border;
+
+                                    HorizontalLayout {
+                                        padding-left: 12px;
+                                        padding-right: 10px;
+                                        spacing: 10px;
+
+                                        Rectangle {
+                                            width: 8px;
+                                            height: 8px;
+                                            y: (parent.height - self.height) / 2;
+                                            border-radius: 4px;
+                                            background: Theme.teal;
+                                        }
+
+                                        VerticalLayout {
+                                            alignment: center;
+                                            horizontal-stretch: 1;
+                                            Text {
+                                                text: p.name + " • ACTIVE LINK";
+                                                color: Theme.teal-ink;
+                                                font-size: 12px;
+                                                font-weight: 700;
+                                                overflow: elide;
+                                            }
+                                            Text {
+                                                text: "Peer ID: " + p.peer-hex;
+                                                color: Theme.ink-secondary;
+                                                font-size: 10px;
+                                            }
+                                        }
+
+                                        ActionButton {
+                                            height: 28px;
+                                            y: (parent.height - self.height) / 2;
+                                            label: "Disconnect";
+                                            danger: true;
+                                            clicked => { root.disconnect-peer(); }
+                                        }
+                                    }
+                                }
+                            }
+
+                            if root.discovered-peers.length == 0: Rectangle {
+                                height: 68px;
+                                border-radius: 8px;
+                                background: Theme.bg-surface-subtle;
+                                border-width: 1px;
+                                border-color: Theme.border-subtle;
+
+                                Text {
+                                    x: 12px;
+                                    width: parent.width - 24px;
+                                    text: "Scanning local LAN via mDNS. Launch yestkvm.exe on your other PC or type its LAN IP on the right.";
+                                    color: Theme.ink-muted;
+                                    font-size: 11px;
+                                    vertical-alignment: center;
+                                    wrap: word-wrap;
+                                }
+                            }
+
+                            for row in root.discovered-peers: Rectangle {
+                                height: 48px;
+                                border-radius: 8px;
+                                background: Theme.bg-surface-subtle;
+                                border-width: 1px;
+                                border-color: Theme.border-subtle;
+
+                                HorizontalLayout {
+                                    padding-left: 12px;
+                                    padding-right: 10px;
+                                    spacing: 10px;
+
+                                    Rectangle {
+                                        width: 8px;
+                                        height: 8px;
+                                        y: (parent.height - self.height) / 2;
+                                        border-radius: 4px;
+                                        background: Theme.success;
+                                    }
+
+                                    VerticalLayout {
+                                        alignment: center;
+                                        horizontal-stretch: 1;
+                                        Text {
+                                            text: row.name;
+                                            color: Theme.ink-primary;
+                                            font-size: 12px;
+                                            font-weight: 700;
+                                            overflow: elide;
+                                        }
+                                        Text {
+                                            text: row.endpoint;
+                                            color: Theme.ink-muted;
+                                            font-size: 10px;
+                                            overflow: elide;
+                                        }
+                                    }
+
+                                    ActionButton {
+                                        height: 28px;
+                                        y: (parent.height - self.height) / 2;
+                                        label: "Connect";
+                                        primary: !root.has-connected-peer;
+                                        disabled: root.has-connected-peer;
+                                        clicked => { root.connect-peer(row.endpoint); }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Right Column (~42%): Direct Connect & Quick Toggles
+                    Rectangle {
+                        horizontal-stretch: 0.85;
+                        border-radius: 10px;
+                        background: Theme.bg-surface;
+                        border-width: 1px;
+                        border-color: Theme.border-subtle;
+
+                        VerticalLayout {
+                            padding: 16px;
+                            spacing: 12px;
+                            alignment: start;
+
+                            Text {
+                                text: "Direct Connect & Quick Toggles";
+                                color: Theme.ink-primary;
+                                font-size: 14px;
+                                font-weight: 700;
                             }
 
                             VerticalLayout {
-                                alignment: center;
-                                horizontal-stretch: 1;
-                                spacing: 1px;
+                                spacing: 6px;
                                 Text {
-                                    text: p.name + (p.connected ? " • CONNECTED" : "");
-                                    color: p.connected ? #34d399 : #e2e8f0;
+                                    text: "Connect by LAN IP";
+                                    color: Theme.ink-secondary;
                                     font-size: 11px;
                                     font-weight: 600;
-                                    overflow: elide;
                                 }
-                                Text {
-                                    text: "ID: " + p.peer-hex;
-                                    color: #64748b;
-                                    font-size: 10px;
-                                    overflow: elide;
+
+                                Rectangle {
+                                    height: 36px;
+                                    border-radius: 7px;
+                                    background: Theme.bg-surface-subtle;
+                                    border-width: 1px;
+                                    border-color: card-ip-input.has-focus ? Theme.teal : Theme.border-strong;
+
+                                    if root.manual-endpoint == "": Text {
+                                        x: 10px;
+                                        width: parent.width - 20px;
+                                        text: "Enter peer IP (e.g. 192.168.0.137)";
+                                        color: Theme.ink-muted;
+                                        font-size: 12px;
+                                        vertical-alignment: center;
+                                    }
+
+                                    card-ip-input := TextInput {
+                                        x: 10px;
+                                        width: parent.width - 20px;
+                                        height: 100%;
+                                        text <=> root.manual-endpoint;
+                                        color: Theme.ink-primary;
+                                        font-size: 12px;
+                                        vertical-alignment: center;
+                                        single-line: true;
+                                        accepted => {
+                                            if !root.has-connected-peer {
+                                                root.connect-peer(root.manual-endpoint);
+                                            }
+                                        }
+                                    }
                                 }
                             }
 
-                            if p.connected: Rectangle {
-                                width: 52px;
-                                height: 24px;
-                                y: (parent.height - self.height) / 2;
-                                border-radius: 4px;
-                                background: #7f1d1d;
-                                TouchArea {
+                            HorizontalLayout {
+                                spacing: 10px;
+                                if !root.has-connected-peer: ActionButton {
+                                    label: "Connect";
+                                    primary: true;
+                                    clicked => { root.connect-peer(root.manual-endpoint); }
+                                }
+                                if root.has-connected-peer: ActionButton {
+                                    label: "Disconnect";
+                                    danger: true;
                                     clicked => { root.disconnect-peer(); }
                                 }
                                 Text {
-                                    text: "Drop";
-                                    color: #fecaca;
-                                    font-size: 10px;
-                                    font-weight: 700;
-                                    horizontal-alignment: center;
+                                    horizontal-stretch: 1;
+                                    text: root.has-connected-peer ? "Encrypted session running" : "Noise XX/IK • UDP 24801";
+                                    color: root.has-connected-peer ? Theme.teal-ink : Theme.ink-muted;
+                                    font-size: 11px;
+                                    font-weight: root.has-connected-peer ? 600 : 400;
                                     vertical-alignment: center;
+                                    overflow: elide;
                                 }
                             }
 
                             Rectangle {
-                                width: 52px;
-                                height: 24px;
-                                y: (parent.height - self.height) / 2;
-                                border-radius: 4px;
-                                background: #262b36;
-                                TouchArea {
-                                    clicked => { root.unpair-peer(p.peer-hex); }
+                                height: 1px;
+                                background: Theme.border-subtle;
+                            }
+
+                            // Direct Wi-Fi P2P Row
+                            HorizontalLayout {
+                                spacing: 8px;
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: 1px;
+                                    Text {
+                                        text: "Direct Wi-Fi P2P";
+                                        color: Theme.ink-primary;
+                                        font-size: 12px;
+                                        font-weight: 600;
+                                    }
+                                    Text {
+                                        text: root.p2p-status-text;
+                                        color: root.p2p-active ? Theme.teal-ink : Theme.ink-muted;
+                                        font-size: 10px;
+                                        overflow: elide;
+                                    }
                                 }
-                                Text {
-                                    text: "Unpair";
-                                    color: #cbd5e1;
-                                    font-size: 10px;
-                                    font-weight: 600;
-                                    horizontal-alignment: center;
-                                    vertical-alignment: center;
+                                SwitchPill {
+                                    y: (parent.height - self.height) / 2;
+                                    enabled: root.has-connected-peer && root.p2p-local-supported && root.p2p-remote-supported && !root.p2p-connecting;
+                                    checked: root.p2p-active || root.p2p-enabled;
+                                    active-color: Theme.teal;
+                                    label-on: root.p2p-connecting ? "LINKING..." : "P2P ON";
+                                    label-off: (!root.p2p-local-supported || (root.has-connected-peer && !root.p2p-remote-supported)) ? "UNSUPP" : (!root.has-connected-peer ? "OFFLINE" : (root.p2p-connecting ? "LINKING..." : "OFF"));
+                                    toggled => {
+                                        root.p2p-enabled = !root.p2p-enabled;
+                                        root.toggle-direct-p2p(root.p2p-enabled);
+                                    }
+                                }
+                            }
+
+                            // Cursor Speed Summary Row
+                            HorizontalLayout {
+                                spacing: 8px;
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: 1px;
+                                    Text {
+                                        text: "Cursor Speed";
+                                        color: Theme.ink-primary;
+                                        font-size: 12px;
+                                        font-weight: 600;
+                                    }
+                                    Text {
+                                        text: root.mouse-sensitivity-pct + "% • " + (root.dpi-scaling-enabled ? "Auto DPI ON" : "Native 1:1");
+                                        color: Theme.ink-secondary;
+                                        font-size: 11px;
+                                    }
+                                }
+                                ActionButton {
+                                    height: 28px;
+                                    y: (parent.height - self.height) / 2;
+                                    label: "Adjust";
+                                    clicked => { root.active-tab = 2; }
                                 }
                             }
                         }
                     }
                 }
             }
-        }
 
-        // Step 2: Screen Edge & Everyday Controls
-        Rectangle {
-            border-radius: 9px;
-            background: #161920;
-            border-width: 1px;
-            border-color: #262b36;
+            // =========================================================================
+            // TAB 1: Devices (Searchable Directory + Nearby & Paired Groups)
+            // =========================================================================
+            if root.active-tab == 1: VerticalLayout {
+                vertical-stretch: 1;
+                spacing: 12px;
 
-            VerticalLayout {
-                padding: 12px;
-                spacing: 8px;
-
+                // Filter Toolbar
                 HorizontalLayout {
-                    spacing: 8px;
-                    alignment: space-between;
-
-                    Text {
-                        text: "2. Screen Edge Link (auto-syncs opposite return edge to other PC)";
-                        color: #e2e8f0;
-                        font-size: 12px;
-                        font-weight: 600;
-                        vertical-alignment: center;
-                    }
-
-                    HorizontalLayout {
-                        spacing: 4px;
-                        for edge in ["Left", "Right", "Top", "Bottom"]: Rectangle {
-                            width: 58px;
-                            height: 26px;
-                            border-radius: 5px;
-                            background: root.active-edge == edge ? #d97706 : #0f1115;
-                            border-width: 1px;
-                            border-color: root.active-edge == edge ? #fbbf24 : #2d3444;
-                            TouchArea {
-                                clicked => { root.set-quick-edge(edge); }
-                            }
-                            Text {
-                                text: edge;
-                                color: root.active-edge == edge ? #0f1115 : #cbd5e1;
-                                font-size: 11px;
-                                font-weight: 700;
-                                horizontal-alignment: center;
-                                vertical-alignment: center;
-                            }
-                        }
-                    }
-                }
-
-                HorizontalLayout {
-                    alignment: space-between;
-                    Text {
-                        text: "Shared Clipboard (Text & PNG <= 8 MiB) • " + root.monitors.length + " display(s) synced";
-                        color: #94a3b8;
-                        font-size: 11px;
-                        vertical-alignment: center;
-                    }
+                    spacing: 10px;
 
                     Rectangle {
-                        width: 72px;
-                        height: 24px;
-                        border-radius: 12px;
-                        background: root.clipboard-enabled ? #065f46 : #262b36;
+                        horizontal-stretch: 1;
+                        height: 36px;
+                        border-radius: 8px;
+                        background: Theme.bg-surface;
                         border-width: 1px;
-                        border-color: root.clipboard-enabled ? #34d399 : #475569;
-                        TouchArea {
-                            clicked => {
-                                root.clipboard-enabled = !root.clipboard-enabled;
-                                root.toggle-clipboard(root.clipboard-enabled);
-                            }
+                        border-color: filter-input.has-focus ? Theme.teal : Theme.border-strong;
+
+                        IconSearch {
+                            x: 11px;
+                            y: (parent.height - self.height) / 2;
+                            size: 15px;
+                            color: filter-input.has-focus ? Theme.teal : Theme.ink-muted;
                         }
-                        Text {
-                            text: root.clipboard-enabled ? "ON" : "OFF";
-                            color: #f8fafc;
-                            font-size: 10px;
-                            font-weight: 700;
-                            horizontal-alignment: center;
+
+                        if root.device-filter == "": Text {
+                            x: 34px;
+                            width: parent.width - 64px;
+                            text: "Filter devices by name, IP, or ID...";
+                            color: Theme.ink-muted;
+                            font-size: 12px;
                             vertical-alignment: center;
                         }
-                    }
-                }
 
-                HorizontalLayout {
-                    spacing: 8px;
-                    alignment: space-between;
-
-                    Text {
-                        text: "Unified Cross-PC Alt+Tab (ON = Windows-style cross-PC cards & previews • OFF = Windows default)";
-                        color: #e2e8f0;
-                        font-size: 11px;
-                        font-weight: 600;
-                        vertical-alignment: center;
-                        overflow: elide;
-                    }
-
-                    Rectangle {
-                        width: 72px;
-                        height: 24px;
-                        border-radius: 12px;
-                        background: root.unified-alt-tab ? #b45309 : #262b36;
-                        border-width: 1px;
-                        border-color: root.unified-alt-tab ? #fbbf24 : #475569;
-                        TouchArea {
-                            clicked => {
-                                root.unified-alt-tab = !root.unified-alt-tab;
-                                root.toggle-unified-alt-tab(root.unified-alt-tab);
-                            }
-                        }
-                        Text {
-                            text: root.unified-alt-tab ? "ON" : "OFF";
-                            color: #f8fafc;
-                            font-size: 10px;
-                            font-weight: 700;
-                            horizontal-alignment: center;
+                        filter-input := TextInput {
+                            x: 34px;
+                            width: parent.width - 64px;
+                            height: 100%;
+                            text <=> root.device-filter;
+                            color: Theme.ink-primary;
+                            font-size: 12px;
                             vertical-alignment: center;
+                            single-line: true;
+                            edited => { root.device-filter-changed(self.text); }
                         }
-                    }
-                }
 
-                HorizontalLayout {
-                    spacing: 8px;
-                    alignment: space-between;
-
-                    Text {
-                        text: "Cursor Speed (OFF = 1:1 native • Auto DPI scales across mismatched screens)";
-                        color: #cbd5e1;
-                        font-size: 11px;
-                        vertical-alignment: center;
-                        overflow: elide;
-                    }
-
-                    HorizontalLayout {
-                        spacing: 6px;
-
-                        for pct in [75, 100, 125]: Rectangle {
-                            width: 44px;
+                        if root.device-filter != "": Rectangle {
+                            x: parent.width - 30px;
+                            y: 6px;
+                            width: 24px;
                             height: 24px;
-                            border-radius: 5px;
-                            background: root.mouse-sensitivity-pct == pct ? #d97706 : #0f1115;
-                            border-width: 1px;
-                            border-color: root.mouse-sensitivity-pct == pct ? #fbbf24 : #2d3444;
+                            border-radius: 4px;
+                            background: Theme.bg-surface-hover;
                             TouchArea {
+                                mouse-cursor: pointer;
                                 clicked => {
-                                    root.mouse-sensitivity-pct = pct;
-                                    root.set-mouse-scale(root.dpi-scaling-enabled, pct);
+                                    root.device-filter = "";
+                                    root.device-filter-changed("");
                                 }
                             }
+                            IconClose {
+                                x: (parent.width - self.width) / 2;
+                                y: (parent.height - self.height) / 2;
+                                size: 12px;
+                                color: Theme.ink-secondary;
+                            }
+                        }
+                    }
+
+                    ActionButton {
+                        height: 36px;
+                        icon-kind: "refresh";
+                        label: "Scan LAN";
+                        clicked => { root.refresh-requested(); }
+                    }
+                }
+
+                // Directory Panel
+                Rectangle {
+                    vertical-stretch: 1;
+                    border-radius: 10px;
+                    background: Theme.bg-surface;
+                    border-width: 1px;
+                    border-color: Theme.border-subtle;
+
+                    VerticalLayout {
+                        padding: 16px;
+                        spacing: 10px;
+                        alignment: start;
+
+                        Text {
+                            text: "Nearby PCs (Auto-Discovered)";
+                            color: Theme.ink-secondary;
+                            font-size: 11px;
+                            font-weight: 700;
+                        }
+
+                        if root.discovered-peers.length == 0: Rectangle {
+                            height: 48px;
+                            border-radius: 7px;
+                            background: Theme.bg-surface-subtle;
+                            border-width: 1px;
+                            border-color: Theme.border-subtle;
                             Text {
-                                text: pct + "%";
-                                color: root.mouse-sensitivity-pct == pct ? #0f1115 : #cbd5e1;
-                                font-size: 10px;
-                                font-weight: 700;
-                                horizontal-alignment: center;
+                                x: 12px;
+                                width: parent.width - 24px;
+                                text: root.device-filter == ""
+                                    ? "No auto-discovered LAN peers visible right now. Open yestkvm on your other PC or connect by IP."
+                                    : "No discovered peers match '" + root.device-filter + "'.";
+                                color: Theme.ink-muted;
+                                font-size: 11px;
                                 vertical-alignment: center;
+                                overflow: elide;
+                            }
+                        }
+
+                        for row in root.discovered-peers: Rectangle {
+                            height: 48px;
+                            border-radius: 7px;
+                            background: Theme.bg-surface-subtle;
+                            border-width: 1px;
+                            border-color: Theme.border-subtle;
+
+                            HorizontalLayout {
+                                padding-left: 12px;
+                                padding-right: 10px;
+                                spacing: 10px;
+
+                                Rectangle {
+                                    width: 8px;
+                                    height: 8px;
+                                    y: (parent.height - self.height) / 2;
+                                    border-radius: 4px;
+                                    background: Theme.success;
+                                }
+
+                                VerticalLayout {
+                                    alignment: center;
+                                    horizontal-stretch: 1;
+                                    Text {
+                                        text: row.name;
+                                        color: Theme.ink-primary;
+                                        font-size: 12px;
+                                        font-weight: 700;
+                                    }
+                                    Text {
+                                        text: row.endpoint;
+                                        color: Theme.ink-muted;
+                                        font-size: 10px;
+                                    }
+                                }
+
+                                ActionButton {
+                                    height: 28px;
+                                    y: (parent.height - self.height) / 2;
+                                    label: "Connect";
+                                    primary: !root.has-connected-peer;
+                                    disabled: root.has-connected-peer;
+                                    clicked => { root.connect-peer(row.endpoint); }
+                                }
                             }
                         }
 
                         Rectangle {
-                            width: 96px;
-                            height: 24px;
-                            border-radius: 12px;
-                            background: root.dpi-scaling-enabled ? #1d4ed8 : #262b36;
+                            height: 1px;
+                            background: Theme.border-subtle;
+                        }
+
+                        Text {
+                            text: "Paired Devices";
+                            color: Theme.ink-secondary;
+                            font-size: 11px;
+                            font-weight: 700;
+                        }
+
+                        if root.paired-peers.length == 0: Rectangle {
+                            height: 48px;
+                            border-radius: 7px;
+                            background: Theme.bg-surface-subtle;
                             border-width: 1px;
-                            border-color: root.dpi-scaling-enabled ? #60a5fa : #475569;
-                            TouchArea {
-                                clicked => {
+                            border-color: Theme.border-subtle;
+                            Text {
+                                x: 12px;
+                                width: parent.width - 24px;
+                                text: root.device-filter == ""
+                                    ? "No paired PCs yet. Connect to a PC once to pin its cryptographic identity."
+                                    : "No paired devices match '" + root.device-filter + "'.";
+                                color: Theme.ink-muted;
+                                font-size: 11px;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                        }
+
+                        for p in root.paired-peers: Rectangle {
+                            height: 48px;
+                            border-radius: 7px;
+                            background: p.connected ? Theme.teal-soft : Theme.bg-surface-subtle;
+                            border-width: 1px;
+                            border-color: p.connected ? Theme.teal-border : Theme.border-subtle;
+
+                            HorizontalLayout {
+                                padding-left: 12px;
+                                padding-right: 10px;
+                                spacing: 10px;
+
+                                Rectangle {
+                                    width: 8px;
+                                    height: 8px;
+                                    y: (parent.height - self.height) / 2;
+                                    border-radius: 4px;
+                                    background: p.connected ? Theme.teal : Theme.ink-muted;
+                                }
+
+                                VerticalLayout {
+                                    alignment: center;
+                                    horizontal-stretch: 1;
+                                    Text {
+                                        text: p.name + (p.connected ? " • CONNECTED" : "");
+                                        color: p.connected ? Theme.teal-ink : Theme.ink-primary;
+                                        font-size: 12px;
+                                        font-weight: 700;
+                                    }
+                                    Text {
+                                        text: "Peer ID: " + p.peer-hex;
+                                        color: Theme.ink-muted;
+                                        font-size: 10px;
+                                    }
+                                }
+
+                                if p.connected: ActionButton {
+                                    height: 28px;
+                                    y: (parent.height - self.height) / 2;
+                                    label: "Disconnect";
+                                    danger: true;
+                                    clicked => { root.disconnect-peer(); }
+                                }
+
+                                ActionButton {
+                                    height: 28px;
+                                    y: (parent.height - self.height) / 2;
+                                    label: "Unpair";
+                                    clicked => { root.unpair-peer(p.peer-hex); }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // =========================================================================
+            // TAB 2: Pointer & P2P (Edge, Cursor Speed 150% + Manual, Direct P2P)
+            // =========================================================================
+            if root.active-tab == 2: VerticalLayout {
+                vertical-stretch: 1;
+                spacing: 12px;
+
+                // Screen Edge & Display Layout Card
+                Rectangle {
+                    border-radius: 10px;
+                    background: Theme.bg-surface;
+                    border-width: 1px;
+                    border-color: Theme.border-subtle;
+
+                    HorizontalLayout {
+                        padding: 16px;
+                        spacing: 12px;
+
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 4px;
+
+                            HorizontalLayout {
+                                alignment: start;
+                                spacing: 8px;
+                                Text {
+                                    horizontal-stretch: 0;
+                                    text: "Screen Edge Link";
+                                    color: Theme.ink-primary;
+                                    font-size: 13px;
+                                    font-weight: 700;
+                                    vertical-alignment: center;
+                                }
+                                Rectangle {
+                                    horizontal-stretch: 0;
+                                    height: 20px;
+                                    y: (parent.height - self.height) / 2;
+                                    border-radius: 10px;
+                                    background: Theme.gold-soft;
+                                    border-width: 1px;
+                                    border-color: Theme.gold-border;
+                                    HorizontalLayout {
+                                        padding-left: 8px;
+                                        padding-right: 8px;
+                                        Text {
+                                            text: root.monitors.length + " display(s) synced";
+                                            color: Theme.gold-ink;
+                                            font-size: 10px;
+                                            font-weight: 700;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                }
+                            }
+
+                            Text {
+                                text: "Crossing a side smoothly transitions mouse and keyboard; opposite return edge auto-syncs.";
+                                color: Theme.ink-secondary;
+                                font-size: 11px;
+                            }
+                        }
+
+                        HorizontalLayout {
+                            spacing: 6px;
+                            for edge in ["Left", "Right", "Top", "Bottom"]: Rectangle {
+                                width: 64px;
+                                height: 30px;
+                                y: (parent.height - self.height) / 2;
+                                border-radius: 6px;
+                                background: root.active-edge == edge ? Theme.teal : Theme.bg-surface-subtle;
+                                border-width: 1px;
+                                border-color: root.active-edge == edge ? Theme.teal : Theme.border-strong;
+                                TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.set-quick-edge(edge); }
+                                }
+                                Text {
+                                    text: edge;
+                                    color: root.active-edge == edge ? Theme.ink-on-dark : Theme.ink-primary;
+                                    font-size: 11px;
+                                    font-weight: 700;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Cursor Speed (Presets + Manual Typed 25..400% + Gold Apply + Auto DPI)
+                Rectangle {
+                    border-radius: 10px;
+                    background: Theme.bg-surface;
+                    border-width: 1px;
+                    border-color: Theme.border-subtle;
+
+                    VerticalLayout {
+                        padding: 16px;
+                        spacing: 12px;
+
+                        HorizontalLayout {
+                            spacing: 10px;
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                spacing: 2px;
+                                HorizontalLayout {
+                                    spacing: 7px;
+                                    IconPointer {
+                                        y: (parent.height - self.height) / 2;
+                                        size: 15px;
+                                        color: Theme.teal;
+                                    }
+                                    Text {
+                                        text: "Cursor Speed & Multi-DPI Scaling";
+                                        color: Theme.ink-primary;
+                                        font-size: 13px;
+                                        font-weight: 700;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                                Text {
+                                    text: "Pick a preset or type any percentage from 25% to 400%. Auto DPI balances mismatched displays.";
+                                    color: Theme.ink-secondary;
+                                    font-size: 11px;
+                                }
+                            }
+
+                            SwitchPill {
+                                width: 112px;
+                                y: (parent.height - self.height) / 2;
+                                checked: root.dpi-scaling-enabled;
+                                active-color: Theme.teal;
+                                label-on: "Auto DPI: ON";
+                                label-off: "Auto DPI: OFF";
+                                toggled => {
                                     root.dpi-scaling-enabled = !root.dpi-scaling-enabled;
                                     root.set-mouse-scale(root.dpi-scaling-enabled, root.mouse-sensitivity-pct);
                                 }
                             }
+                        }
+
+                        HorizontalLayout {
+                            spacing: 8px;
+
+                            for pct in [75, 100, 125, 150, 200]: Rectangle {
+                                width: 52px;
+                                height: 30px;
+                                border-radius: 6px;
+                                background: root.mouse-sensitivity-pct == pct ? Theme.teal : Theme.bg-surface-subtle;
+                                border-width: 1px;
+                                border-color: root.mouse-sensitivity-pct == pct ? Theme.teal : Theme.border-strong;
+                                TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => {
+                                        root.mouse-sensitivity-pct = pct;
+                                        root.sensitivity-input-text = "" + pct;
+                                        root.set-mouse-scale(root.dpi-scaling-enabled, pct);
+                                    }
+                                }
+                                Text {
+                                    text: pct + "%";
+                                    color: root.mouse-sensitivity-pct == pct ? Theme.ink-on-dark : Theme.ink-primary;
+                                    font-size: 11px;
+                                    font-weight: 700;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                            }
+
+                            Rectangle { horizontal-stretch: 1; }
+
                             Text {
-                                text: root.dpi-scaling-enabled ? "Auto DPI: ON" : "Auto DPI: OFF";
-                                color: #f8fafc;
-                                font-size: 10px;
-                                font-weight: 700;
-                                horizontal-alignment: center;
+                                text: "Custom %:";
+                                color: Theme.ink-secondary;
+                                font-size: 11px;
+                                font-weight: 600;
                                 vertical-alignment: center;
+                            }
+
+                            Rectangle {
+                                width: 64px;
+                                height: 30px;
+                                border-radius: 6px;
+                                background: Theme.bg-surface-subtle;
+                                border-width: 1px;
+                                border-color: speed-input.has-focus ? Theme.teal : Theme.border-strong;
+
+                                speed-input := TextInput {
+                                    x: 8px;
+                                    width: parent.width - 16px;
+                                    height: 100%;
+                                    text <=> root.sensitivity-input-text;
+                                    color: Theme.ink-primary;
+                                    font-size: 12px;
+                                    font-weight: 600;
+                                    vertical-alignment: center;
+                                    single-line: true;
+                                    accepted => {
+                                        root.set-mouse-scale-text(root.dpi-scaling-enabled, self.text);
+                                    }
+                                }
+                            }
+
+                            ActionButton {
+                                height: 30px;
+                                label: "Apply";
+                                gold: true;
+                                clicked => {
+                                    root.set-mouse-scale-text(root.dpi-scaling-enabled, root.sensitivity-input-text);
+                                }
                             }
                         }
                     }
                 }
 
-                HorizontalLayout {
-                    spacing: 8px;
-                    alignment: space-between;
-
-                    VerticalLayout {
-                        horizontal-stretch: 1;
-                        spacing: 1px;
-                        Text {
-                            text: "Direct P2P Link (Private Wi-Fi Direct — keeps Wi-Fi internet)";
-                            color: #e2e8f0;
-                            font-size: 11px;
-                            font-weight: 600;
-                            overflow: elide;
-                        }
-                        Text {
-                            text: root.p2p-status-text;
-                            color: root.p2p-active ? #34d399 : (root.p2p-connecting ? #fbbf24 : ((root.has-connected-peer && (!root.p2p-local-supported || !root.p2p-remote-supported)) ? #fca5a5 : #94a3b8));
-                            font-size: 10px;
-                            overflow: elide;
-                        }
-                    }
+                // Direct Wi-Fi P2P Transport Card
+                Rectangle {
+                    border-radius: 10px;
+                    background: Theme.bg-surface;
+                    border-width: 1px;
+                    border-color: Theme.border-subtle;
 
                     HorizontalLayout {
-                        spacing: 6px;
+                        padding: 16px;
+                        spacing: 12px;
 
-                        Rectangle {
-                            width: 52px;
-                            height: 24px;
-                            y: (parent.height - self.height) / 2;
-                            border-radius: 5px;
-                            background: #1f2430;
-                            border-width: 1px;
-                            border-color: #333b4d;
-                            TouchArea {
-                                clicked => { root.scan-direct-link(); }
-                            }
-                            Text {
-                                text: "Scan";
-                                color: #cbd5e1;
-                                font-size: 10px;
-                                font-weight: 600;
-                                horizontal-alignment: center;
-                                vertical-alignment: center;
-                            }
-                        }
-
-                        Rectangle {
-                            width: 108px;
-                            height: 24px;
-                            y: (parent.height - self.height) / 2;
-                            border-radius: 12px;
-                            background: !(root.has-connected-peer && root.p2p-local-supported && root.p2p-remote-supported) ? #181c24 : (root.p2p-connecting ? #92400e : ((root.p2p-active || root.p2p-enabled) ? #0e7490 : #262b36));
-                            border-width: 1px;
-                            border-color: !(root.has-connected-peer && root.p2p-local-supported && root.p2p-remote-supported) ? #272e3a : (root.p2p-connecting ? #fbbf24 : ((root.p2p-active || root.p2p-enabled) ? #22d3ee : #475569));
-                            TouchArea {
-                                enabled: root.has-connected-peer && root.p2p-local-supported && root.p2p-remote-supported && !root.p2p-connecting;
-                                clicked => {
-                                    root.p2p-enabled = !root.p2p-enabled;
-                                    root.toggle-direct-p2p(root.p2p-enabled);
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 2px;
+                            HorizontalLayout {
+                                spacing: 7px;
+                                IconWifi {
+                                    y: (parent.height - self.height) / 2;
+                                    size: 15px;
+                                    color: Theme.teal;
+                                }
+                                Text {
+                                    text: "Direct P2P Link (Private Wi-Fi Direct)";
+                                    color: Theme.ink-primary;
+                                    font-size: 13px;
+                                    font-weight: 700;
+                                    vertical-alignment: center;
                                 }
                             }
                             Text {
-                                text: (!root.p2p-local-supported || (root.has-connected-peer && !root.p2p-remote-supported)) ? "UNSUPPORTED" : (!root.has-connected-peer ? "OFFLINE" : (root.p2p-connecting ? "LINKING..." : ((root.p2p-active || root.p2p-enabled) ? "P2P ON" : "OFF")));
-                                color: !(root.has-connected-peer && root.p2p-local-supported && root.p2p-remote-supported) ? #64748b : #f8fafc;
-                                font-size: 10px;
-                                font-weight: 700;
-                                horizontal-alignment: center;
-                                vertical-alignment: center;
+                                text: root.p2p-status-text;
+                                color: root.p2p-active ? Theme.teal-ink : (root.p2p-connecting ? Theme.gold-ink : ((root.has-connected-peer && (!root.p2p-local-supported || !root.p2p-remote-supported)) ? Theme.danger : Theme.ink-secondary));
+                                font-size: 11px;
+                                overflow: elide;
+                            }
+                        }
+
+                        ActionButton {
+                            height: 30px;
+                            y: (parent.height - self.height) / 2;
+                            icon-kind: "refresh";
+                            label: "Scan";
+                            clicked => { root.scan-direct-link(); }
+                        }
+
+                        SwitchPill {
+                            width: 112px;
+                            y: (parent.height - self.height) / 2;
+                            enabled: root.has-connected-peer && root.p2p-local-supported && root.p2p-remote-supported && !root.p2p-connecting;
+                            checked: root.p2p-active || root.p2p-enabled;
+                            active-color: Theme.teal;
+                            label-on: root.p2p-connecting ? "LINKING..." : "P2P ON";
+                            label-off: (!root.p2p-local-supported || (root.has-connected-peer && !root.p2p-remote-supported)) ? "UNSUPPORTED" : (!root.has-connected-peer ? "OFFLINE" : (root.p2p-connecting ? "LINKING..." : "OFF"));
+                            toggled => {
+                                root.p2p-enabled = !root.p2p-enabled;
+                                root.toggle-direct-p2p(root.p2p-enabled);
                             }
                         }
                     }
                 }
+
+                // Clipboard & Unified Alt+Tab Card
+                Rectangle {
+                    border-radius: 10px;
+                    background: Theme.bg-surface;
+                    border-width: 1px;
+                    border-color: Theme.border-subtle;
+
+                    VerticalLayout {
+                        padding: 16px;
+                        spacing: 12px;
+
+                        HorizontalLayout {
+                            spacing: 12px;
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                spacing: 1px;
+                                HorizontalLayout {
+                                    spacing: 7px;
+                                    IconClipboard {
+                                        y: (parent.height - self.height) / 2;
+                                        size: 15px;
+                                        color: Theme.teal;
+                                    }
+                                    Text {
+                                        text: "Shared Clipboard";
+                                        color: Theme.ink-primary;
+                                        font-size: 13px;
+                                        font-weight: 700;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                                Text {
+                                    text: "Bidirectional text and PNG images up to 8 MiB across connected PCs";
+                                    color: Theme.ink-secondary;
+                                    font-size: 11px;
+                                }
+                            }
+                            SwitchPill {
+                                y: (parent.height - self.height) / 2;
+                                checked: root.clipboard-enabled;
+                                active-color: Theme.success;
+                                toggled => {
+                                    root.clipboard-enabled = !root.clipboard-enabled;
+                                    root.toggle-clipboard(root.clipboard-enabled);
+                                }
+                            }
+                        }
+
+                        Rectangle {
+                            height: 1px;
+                            background: Theme.border-subtle;
+                        }
+
+                        HorizontalLayout {
+                            spacing: 12px;
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                spacing: 1px;
+                                HorizontalLayout {
+                                    spacing: 7px;
+                                    IconSwitcher {
+                                        y: (parent.height - self.height) / 2;
+                                        size: 15px;
+                                        color: Theme.teal;
+                                    }
+                                    Text {
+                                        text: "Unified Cross-PC Alt+Tab Switcher";
+                                        color: Theme.ink-primary;
+                                        font-size: 13px;
+                                        font-weight: 700;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                                Text {
+                                    text: "ON shows cross-PC cards and previews; OFF leaves standard OS Alt+Tab active";
+                                    color: Theme.ink-secondary;
+                                    font-size: 11px;
+                                }
+                            }
+                            SwitchPill {
+                                y: (parent.height - self.height) / 2;
+                                checked: root.unified-alt-tab;
+                                active-color: Theme.teal;
+                                toggled => {
+                                    root.unified-alt-tab = !root.unified-alt-tab;
+                                    root.toggle-unified-alt-tab(root.unified-alt-tab);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Rectangle {
+                    vertical-stretch: 1;
+                }
             }
-        }
-        } // end TAB 0
 
-        // TAB 1: Monitor & Diagnostics
-        if root.active-tab == 1: VerticalLayout {
-            vertical-stretch: 1;
-            spacing: 10px;
+            // =========================================================================
+            // TAB 3: Diagnostics
+            // =========================================================================
+            if root.active-tab == 3: VerticalLayout {
+                vertical-stretch: 1;
+                spacing: 12px;
 
-            // KPI Summary Row
-            HorizontalLayout {
-                spacing: 10px;
+                // KPI Cards
+                HorizontalLayout {
+                    spacing: 10px;
 
-                Rectangle {
-                    horizontal-stretch: 1;
-                    height: 68px;
-                    border-radius: 9px;
-                    background: #161920;
-                    border-width: 1px;
-                    border-color: root.diag-rtt-level == 0 ? #059669 : (root.diag-rtt-level == 1 ? #d97706 : (root.diag-rtt-level == 2 ? #dc2626 : #262b36));
+                    Rectangle {
+                        horizontal-stretch: 1;
+                        height: 74px;
+                        border-radius: 9px;
+                        background: Theme.bg-surface;
+                        border-width: 1px;
+                        border-color: root.diag-rtt-level == 0 ? Theme.success : (root.diag-rtt-level == 1 ? Theme.gold : (root.diag-rtt-level == 2 ? Theme.danger : Theme.border-subtle));
 
-                    VerticalLayout {
-                        alignment: center;
-                        padding: 10px;
-                        spacing: 3px;
-                        Text {
-                            text: "PING (RTT)";
-                            color: #94a3b8;
-                            font-size: 10px;
-                            font-weight: 700;
+                        VerticalLayout {
+                            alignment: center;
+                            padding: 12px;
+                            spacing: 4px;
+                            Text {
+                                text: "PING (RTT)";
+                                color: Theme.ink-muted;
+                                font-size: 10px;
+                                font-weight: 700;
+                            }
+                            Text {
+                                text: root.diag-rtt-text;
+                                color: root.diag-rtt-level == 0 ? Theme.success : (root.diag-rtt-level == 1 ? Theme.gold-ink : (root.diag-rtt-level == 2 ? Theme.danger : Theme.ink-primary));
+                                font-size: 18px;
+                                font-weight: 700;
+                            }
                         }
-                        Text {
-                            text: root.diag-rtt-text;
-                            color: root.diag-rtt-level == 0 ? #34d399 : (root.diag-rtt-level == 1 ? #fbbf24 : (root.diag-rtt-level == 2 ? #f87171 : #cbd5e1));
-                            font-size: 16px;
-                            font-weight: 700;
+                    }
+
+                    Rectangle {
+                        horizontal-stretch: 1;
+                        height: 74px;
+                        border-radius: 9px;
+                        background: Theme.bg-surface;
+                        border-width: 1px;
+                        border-color: Theme.border-subtle;
+
+                        VerticalLayout {
+                            alignment: center;
+                            padding: 12px;
+                            spacing: 4px;
+                            Text {
+                                text: "JITTER";
+                                color: Theme.ink-muted;
+                                font-size: 10px;
+                                font-weight: 700;
+                            }
+                            Text {
+                                text: root.diag-jitter-text;
+                                color: Theme.ink-primary;
+                                font-size: 15px;
+                                font-weight: 700;
+                                overflow: elide;
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        horizontal-stretch: 1;
+                        height: 74px;
+                        border-radius: 9px;
+                        background: Theme.bg-surface;
+                        border-width: 1px;
+                        border-color: Theme.border-subtle;
+
+                        VerticalLayout {
+                            alignment: center;
+                            padding: 12px;
+                            spacing: 4px;
+                            Text {
+                                text: "INPUT FOCUS";
+                                color: Theme.ink-muted;
+                                font-size: 10px;
+                                font-weight: 700;
+                            }
+                            Text {
+                                text: root.diag-input-state;
+                                color: Theme.teal-ink;
+                                font-size: 13px;
+                                font-weight: 700;
+                                overflow: elide;
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        horizontal-stretch: 1;
+                        height: 74px;
+                        border-radius: 9px;
+                        background: Theme.bg-surface;
+                        border-width: 1px;
+                        border-color: Theme.border-subtle;
+
+                        VerticalLayout {
+                            alignment: center;
+                            padding: 12px;
+                            spacing: 4px;
+                            Text {
+                                text: "MOUSE RATE";
+                                color: Theme.ink-muted;
+                                font-size: 10px;
+                                font-weight: 700;
+                            }
+                            Text {
+                                text: root.diag-net-quality;
+                                color: Theme.ink-primary;
+                                font-size: 12px;
+                                font-weight: 700;
+                                overflow: elide;
+                            }
                         }
                     }
                 }
 
+                // Transport Telemetry Card
                 Rectangle {
-                    horizontal-stretch: 1;
-                    height: 68px;
-                    border-radius: 9px;
-                    background: #161920;
+                    border-radius: 10px;
+                    background: Theme.bg-surface;
                     border-width: 1px;
-                    border-color: #262b36;
+                    border-color: Theme.border-subtle;
 
                     VerticalLayout {
-                        alignment: center;
-                        padding: 10px;
-                        spacing: 3px;
-                        Text {
-                            text: "JITTER";
-                            color: #94a3b8;
-                            font-size: 10px;
-                            font-weight: 700;
-                        }
-                        Text {
-                            text: root.diag-jitter-text;
-                            color: #e2e8f0;
-                            font-size: 16px;
-                            font-weight: 700;
-                        }
-                    }
-                }
+                        padding: 14px;
+                        spacing: 6px;
 
-                Rectangle {
-                    horizontal-stretch: 1;
-                    height: 68px;
-                    border-radius: 9px;
-                    background: #161920;
-                    border-width: 1px;
-                    border-color: #262b36;
-
-                    VerticalLayout {
-                        alignment: center;
-                        padding: 10px;
-                        spacing: 3px;
                         Text {
-                            text: "INPUT FOCUS";
-                            color: #94a3b8;
-                            font-size: 10px;
-                            font-weight: 700;
-                        }
-                        Text {
-                            text: root.diag-input-state;
-                            color: #7dd3fc;
+                            text: "Transport & Packet Telemetry";
+                            color: Theme.ink-primary;
                             font-size: 13px;
                             font-weight: 700;
-                            overflow: elide;
+                        }
+
+                        HorizontalLayout {
+                            alignment: space-between;
+                            Text {
+                                text: "Remote Peer UDP: " + root.diag-remote-endpoint;
+                                color: Theme.ink-secondary;
+                                font-size: 11px;
+                            }
+                            Text {
+                                text: "Uptime: " + root.diag-uptime-text;
+                                color: Theme.ink-muted;
+                                font-size: 11px;
+                            }
+                        }
+
+                        HorizontalLayout {
+                            alignment: space-between;
+                            Text {
+                                text: "Fast Path (UDP ChaCha20): " + root.diag-udp-stats;
+                                color: Theme.ink-primary;
+                                font-size: 12px;
+                                font-weight: 600;
+                            }
+                            Text {
+                                text: "TCP Control: " + root.diag-tcp-stats;
+                                color: Theme.ink-secondary;
+                                font-size: 11px;
+                            }
                         }
                     }
                 }
 
+                // Sync & Displays Card
                 Rectangle {
-                    horizontal-stretch: 1;
-                    height: 68px;
-                    border-radius: 9px;
-                    background: #161920;
+                    vertical-stretch: 1;
+                    border-radius: 10px;
+                    background: Theme.bg-surface;
                     border-width: 1px;
-                    border-color: #262b36;
+                    border-color: Theme.border-subtle;
 
                     VerticalLayout {
-                        alignment: center;
-                        padding: 10px;
-                        spacing: 3px;
+                        alignment: start;
+                        padding: 14px;
+                        spacing: 6px;
+
                         Text {
-                            text: "MOUSE RATE";
-                            color: #94a3b8;
-                            font-size: 10px;
+                            text: "Clipboard, Window Previews & Displays";
+                            color: Theme.ink-primary;
+                            font-size: 13px;
                             font-weight: 700;
                         }
+
+                        HorizontalLayout {
+                            alignment: space-between;
+                            Text {
+                                text: "Shared Clipboard: " + root.diag-clipboard-stats;
+                                color: Theme.ink-secondary;
+                                font-size: 11px;
+                            }
+                            Text {
+                                text: "Last: " + root.diag-clipboard-last;
+                                color: Theme.ink-muted;
+                                font-size: 11px;
+                                overflow: elide;
+                            }
+                        }
+
                         Text {
-                            text: root.diag-net-quality;
-                            color: #e2e8f0;
-                            font-size: 12px;
-                            font-weight: 700;
-                            overflow: elide;
+                            text: "Switcher Cache: " + root.diag-window-stats;
+                            color: Theme.ink-secondary;
+                            font-size: 11px;
+                        }
+
+                        for m in root.monitors: Rectangle {
+                            height: 26px;
+                            border-radius: 5px;
+                            background: Theme.bg-surface-subtle;
+                            border-width: 1px;
+                            border-color: Theme.border-subtle;
+                            Text {
+                                x: 10px;
+                                width: parent.width - 20px;
+                                text: m;
+                                color: Theme.ink-primary;
+                                font-size: 11px;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
                         }
                     }
                 }
-            }
 
-            // Transport & Packet Telemetry Card
-            Rectangle {
-                border-radius: 9px;
-                background: #161920;
-                border-width: 1px;
-                border-color: #262b36;
+                // Diagnostic Action Row (Destructive Panic Reclaim isolated on right)
+                HorizontalLayout {
+                    spacing: 10px;
 
-                VerticalLayout {
-                    padding: 12px;
-                    spacing: 6px;
-
-                    Text {
-                        text: "Transport & Packet Telemetry";
-                        color: #38bdf8;
-                        font-size: 12px;
-                        font-weight: 700;
-                    }
-
-                    HorizontalLayout {
-                        alignment: space-between;
-                        Text {
-                            text: "Remote Peer UDP: " + root.diag-remote-endpoint;
-                            color: #cbd5e1;
-                            font-size: 11px;
-                        }
-                        Text {
-                            text: "Uptime: " + root.diag-uptime-text;
-                            color: #94a3b8;
-                            font-size: 11px;
-                        }
-                    }
-
-                    HorizontalLayout {
-                        alignment: space-between;
-                        Text {
-                            text: "Fast Path (UDP ChaCha20): " + root.diag-udp-stats;
-                            color: #e2e8f0;
-                            font-size: 12px;
-                            font-weight: 600;
-                        }
-                        Text {
-                            text: "TCP Control: " + root.diag-tcp-stats;
-                            color: #cbd5e1;
-                            font-size: 11px;
-                        }
-                    }
-                }
-            }
-
-            // Sync Health & Displays Card
-            Rectangle {
-                vertical-stretch: 1;
-                border-radius: 9px;
-                background: #161920;
-                border-width: 1px;
-                border-color: #262b36;
-
-                VerticalLayout {
-                    alignment: start;
-                    padding: 12px;
-                    spacing: 6px;
-
-                    Text {
-                        text: "Clipboard, Window Previews & Displays";
-                        color: #f59e0b;
-                        font-size: 12px;
-                        font-weight: 700;
-                    }
-
-                    HorizontalLayout {
-                        alignment: space-between;
-                        Text {
-                            text: "Shared Clipboard: " + root.diag-clipboard-stats;
-                            color: #e2e8f0;
-                            font-size: 11px;
-                        }
-                        Text {
-                            text: "Last: " + root.diag-clipboard-last;
-                            color: #94a3b8;
-                            font-size: 11px;
-                            overflow: elide;
-                        }
-                    }
-
-                    Text {
-                        text: "Switcher Cache: " + root.diag-window-stats;
-                        color: #cbd5e1;
-                        font-size: 11px;
-                    }
-
-                    for m in root.monitors: Rectangle {
-                        height: 24px;
-                        border-radius: 5px;
-                        background: #0f1115;
-                        border-width: 1px;
-                        border-color: #222732;
-                        Text {
-                            x: 8px;
-                            width: parent.width - 16px;
-                            text: m;
-                            color: #cbd5e1;
-                            font-size: 11px;
-                            vertical-alignment: center;
-                            overflow: elide;
-                        }
-                    }
-                }
-            }
-
-            // Diagnostic Actions Row
-            HorizontalLayout {
-                spacing: 8px;
-
-                Rectangle {
-                    horizontal-stretch: 1;
-                    height: 32px;
-                    border-radius: 6px;
-                    background: #0369a1;
-                    TouchArea {
+                    ActionButton {
+                        label: "Ping Now";
+                        primary: true;
                         clicked => {
                             root.probe-latency();
                             root.refresh-requested();
                         }
                     }
-                    Text {
-                        text: "Ping Now";
-                        color: #f8fafc;
-                        font-size: 12px;
-                        font-weight: 700;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
-                    }
-                }
 
-                Rectangle {
-                    horizontal-stretch: 1;
-                    height: 32px;
-                    border-radius: 6px;
-                    background: #7f1d1d;
-                    TouchArea {
-                        clicked => { root.panic-reclaim(); }
-                    }
-                    Text {
-                        text: "Panic Reclaim";
-                        color: #fecaca;
-                        font-size: 12px;
-                        font-weight: 700;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
-                    }
-                }
-
-                Rectangle {
-                    horizontal-stretch: 1;
-                    height: 32px;
-                    border-radius: 6px;
-                    background: #78350f;
-                    TouchArea {
+                    ActionButton {
+                        icon-kind: "switcher";
+                        label: "Preview Alt+Tab";
+                        gold: true;
                         clicked => { root.open-overlay-requested(); }
                     }
-                    Text {
-                        text: "Preview Alt+Tab";
-                        color: #fef3c7;
-                        font-size: 12px;
-                        font-weight: 700;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
+
+                    Rectangle { horizontal-stretch: 1; }
+
+                    ActionButton {
+                        icon-kind: "alert";
+                        label: "Panic Reclaim";
+                        danger: true;
+                        clicked => { root.panic-reclaim(); }
                     }
                 }
             }
         }
 
-        // Transient Toast Feedback Banner
-        if root.banner-message != "": Rectangle {
-            height: 28px;
-            border-radius: 6px;
-            background: root.banner-is-error ? #451a1a : #064e3b;
-            border-width: 1px;
-            border-color: root.banner-is-error ? #b91c1c : #059669;
-            Text {
-                x: 10px;
-                width: parent.width - 20px;
-                text: root.banner-message;
-                color: root.banner-is-error ? #fecaca : #a7f3d0;
-                font-size: 11px;
-                vertical-alignment: center;
-                overflow: elide;
-            }
-        }
+        // =========================================================================
+        // BOTTOM STATUS FOOTER
+        // =========================================================================
+        Rectangle {
+            height: 32px;
+            background: Theme.bg-surface;
 
-        Text {
-            text: "Close [X] hides to taskbar tray • Ctrl+Alt+Backspace or 2x Scroll Lock = Panic Reclaim";
-            color: #64748b;
-            font-size: 11px;
-            horizontal-alignment: center;
+            VerticalLayout {
+                Rectangle {
+                    height: 1px;
+                    background: Theme.border-subtle;
+                }
+
+                HorizontalLayout {
+                    vertical-stretch: 1;
+                    padding-left: 18px;
+                    padding-right: 18px;
+                    spacing: 8px;
+
+                    Rectangle {
+                        width: 8px;
+                        height: 8px;
+                        y: (parent.height - self.height) / 2;
+                        border-radius: 4px;
+                        background: root.has-connected-peer ? Theme.success : (root.p2p-connecting ? Theme.gold : Theme.teal);
+                    }
+
+                    Text {
+                        horizontal-stretch: 1;
+                        text: root.status-text;
+                        color: Theme.ink-secondary;
+                        font-size: 11px;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+
+                    Text {
+                        text: "Close [X] hides to tray • Panic Reclaim: Ctrl+Alt+Backspace or 2x Scroll Lock";
+                        color: Theme.ink-muted;
+                        font-size: 10px;
+                        vertical-alignment: center;
+                    }
+                }
+            }
         }
     }
 }

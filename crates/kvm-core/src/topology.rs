@@ -341,7 +341,7 @@ impl DpiDeltaScaler {
     }
 
     pub fn set_sensitivity_pct(&mut self, pct: u16) {
-        let clamped = pct.clamp(25, 300);
+        let clamped = pct.clamp(25, 400);
         if self.sensitivity_pct != clamped {
             self.sensitivity_pct = clamped;
             self.reset_remainder();

@@ -1,0 +1,84 @@
+component VectorIcon inherits Path {
+    in property <color> color: #112226;
+    in property <length> size: 16px;
+    in property <length> stroke-w: 1.9px;
+
+    width: root.size;
+    height: root.size;
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    viewbox-x: 0;
+    viewbox-y: 0;
+    viewbox-width: 24;
+    viewbox-height: 24;
+    fill: transparent;
+    stroke: root.color;
+    stroke-width: root.stroke-w;
+    stroke-line-cap: round;
+    stroke-line-join: round;
+    anti-alias: true;
+}
+
+export component IconBrandKvm inherits VectorIcon {
+    commands: "M 2 5 L 9 5 L 9 15 L 2 15 Z M 15 5 L 22 5 L 22 15 L 15 15 Z M 4 19 L 7 19 M 17 19 L 20 19 M 9 10 L 15 10 M 13 8 L 15 10 L 13 12";
+}
+
+export component IconLink inherits VectorIcon {
+    commands: "M 9 17 L 7 17 C 4.24 17 2 14.76 2 12 C 2 9.24 4.24 7 7 7 L 9 7 M 15 7 L 17 7 C 19.76 7 22 9.24 22 12 C 22 14.76 19.76 17 17 17 L 15 17 M 8 12 L 16 12";
+}
+
+export component IconDevices inherits VectorIcon {
+    commands: "M 3 4 L 21 4 C 21.55 4 22 4.45 22 5 L 22 15 C 22 15.55 21.55 16 21 16 L 3 16 C 2.45 16 2 15.55 2 15 L 2 5 C 2 4.45 2.45 4 3 4 Z M 8 20 L 16 20 M 12 16 L 12 20";
+}
+
+export component IconSliders inherits VectorIcon {
+    commands: "M 3 6 L 8 6 M 12 6 L 21 6 M 10 3.5 L 10 8.5 M 3 12 L 14 12 M 18 12 L 21 12 M 16 9.5 L 16 14.5 M 3 18 L 7 18 M 11 18 L 21 18 M 9 15.5 L 9 20.5";
+}
+
+export component IconActivity inherits VectorIcon {
+    commands: "M 2 12 L 6 12 L 9 4 L 15 20 L 18 12 L 22 12";
+}
+
+export component IconSwitcher inherits VectorIcon {
+    commands: "M 3 4 L 14 4 L 14 13 L 3 13 Z M 10 10 L 21 10 L 21 19 L 10 19 Z";
+}
+
+export component IconRefresh inherits VectorIcon {
+    commands: "M 20 10 C 19.2 6.2 15.9 3.5 12 3.5 C 8.6 3.5 5.6 5.5 4.3 8.5 M 4 4 L 4 8.5 L 8.5 8.5 M 4 14 C 4.8 17.8 8.1 20.5 12 20.5 C 15.4 20.5 18.4 18.5 19.7 15.5 M 20 20 L 20 15.5 L 15.5 15.5";
+}
+
+export component IconTray inherits VectorIcon {
+    commands: "M 4 15 L 4 19 L 20 19 L 20 15 M 12 4 L 12 14 M 8 10 L 12 14 L 16 10";
+}
+
+export component IconCopy inherits VectorIcon {
+    commands: "M 9 9 L 20 9 L 20 20 L 9 20 Z M 5 15 L 4 15 L 4 4 L 15 4 L 15 5";
+}
+
+export component IconSearch inherits VectorIcon {
+    commands: "M 11 4 C 14.87 4 18 7.13 18 11 C 18 14.87 14.87 18 11 18 C 7.13 18 4 14.87 4 11 C 4 7.13 7.13 4 11 4 Z M 16.2 16.2 L 21 21";
+}
+
+export component IconShield inherits VectorIcon {
+    commands: "M 12 2 L 20 5.5 L 20 11.5 C 20 16.4 16.6 20.2 12 22 C 7.4 20.2 4 16.4 4 11.5 L 4 5.5 Z M 9 12 L 11 14 L 15.5 9.5";
+}
+
+export component IconWifi inherits VectorIcon {
+    commands: "M 2.5 9 C 7.8 4.2 16.2 4.2 21.5 9 M 6 13 C 9.3 10 14.7 10 18 13 M 9.5 16.5 C 10.9 15.2 13.1 15.2 14.5 16.5 M 12 20 L 12.01 20";
+}
+
+export component IconPointer inherits VectorIcon {
+    commands: "M 4 3 L 11 20 L 13.6 13.6 L 20 11 Z";
+}
+
+export component IconClipboard inherits VectorIcon {
+    commands: "M 9 3 L 15 3 L 15 6 L 9 6 Z M 9 4.5 L 5 4.5 L 5 21 L 19 21 L 19 4.5 L 15 4.5";
+}
+
+export component IconAlert inherits VectorIcon {
+    commands: "M 12 3 L 22 20 L 2 20 Z M 12 9.5 L 12 14 M 12 17 L 12.01 17";
+}
+
+export component IconClose inherits VectorIcon {
+    commands: "M 5 5 L 19 19 M 19 5 L 5 19";
+}

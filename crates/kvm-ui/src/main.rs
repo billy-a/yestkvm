@@ -69,6 +69,8 @@ struct UiCache {
     last_incoming_code: Option<String>,
     last_error_seen: Option<String>,
     banner_expires_at: Option<std::time::Instant>,
+    last_synced_sensitivity_pct: Option<u16>,
+    device_filter: String,
     desired_tray: (TrayStatus, String),
     desired_checks: (bool, bool, bool),
     desired_p2p: (bool, bool),
@@ -91,6 +93,8 @@ impl Default for UiCache {
             last_incoming_code: None,
             last_error_seen: None,
             banner_expires_at: None,
+            last_synced_sensitivity_pct: None,
+            device_filter: String::new(),
             desired_tray: (
                 TrayStatus::Standby,
                 "yestkvm — Standby (Click to Show/Hide)".into(),
@@ -144,6 +148,58 @@ fn parse_quick_edge(raw: &str) -> Option<ScreenEdge> {
         "bottom" => Some(ScreenEdge::Bottom),
         _ => None,
     }
+}
+
+fn parse_mouse_sensitivity_input(raw: &str) -> Option<u16> {
+    let trimmed = raw.trim();
+    let numeric = trimmed.strip_suffix('%').unwrap_or(trimmed).trim();
+    if numeric.is_empty() || !numeric.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let parsed = numeric.parse::<u16>().ok()?;
+    if parsed == 0 {
+        return None;
+    }
+    Some(parsed.clamp(25, 400))
+}
+
+fn matches_device_filter(needle: &str, fields: &[&str]) -> bool {
+    let q = needle.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return true;
+    }
+    fields.iter().any(|f| f.to_ascii_lowercase().contains(&q))
+}
+
+fn render_filtered_peer_lists(
+    s: &SettingsWindow,
+    discovered_src: &[DiscoveredPeerItem],
+    paired_src: &[PeerSummary],
+    filter: &str,
+) {
+    let discovered: Vec<DiscoveredPeerRow> = discovered_src
+        .iter()
+        .filter(|d| matches_device_filter(filter, &[&d.display_name, &d.endpoint]))
+        .map(|d| DiscoveredPeerRow {
+            name: d.display_name.as_str().into(),
+            endpoint: d.endpoint.as_str().into(),
+        })
+        .collect();
+    s.set_discovered_peers(ModelRc::from(Rc::new(VecModel::from(discovered))));
+
+    let paired: Vec<PairedPeerRow> = paired_src
+        .iter()
+        .filter(|p| {
+            let short = p.peer_id.short_hex();
+            matches_device_filter(filter, &[&p.display_name, &short])
+        })
+        .map(|p| PairedPeerRow {
+            name: p.display_name.as_str().into(),
+            peer_hex: p.peer_id.short_hex().into(),
+            connected: p.connected,
+        })
+        .collect();
+    s.set_paired_peers(ModelRc::from(Rc::new(VecModel::from(paired))));
 }
 
 fn format_local_address_badge(display_name: &str, ips: &[String], listen_port: u16) -> String {
@@ -536,6 +592,10 @@ fn apply_setup_snapshot(
     s.set_unified_alt_tab(snap.unified_alt_tab);
     s.set_dpi_scaling_enabled(snap.dpi_scaling_enabled);
     s.set_mouse_sensitivity_pct(i32::from(snap.mouse_sensitivity_pct));
+    if cache.last_synced_sensitivity_pct != Some(snap.mouse_sensitivity_pct) {
+        cache.last_synced_sensitivity_pct = Some(snap.mouse_sensitivity_pct);
+        s.set_sensitivity_input_text(snap.mouse_sensitivity_pct.to_string().into());
+    }
     s.set_p2p_local_supported(snap.p2p_local_supported);
     s.set_p2p_remote_supported(snap.p2p_remote_supported);
     s.set_p2p_enabled(snap.p2p_enabled);
@@ -646,30 +706,17 @@ fn apply_setup_snapshot(
         cache.last_incoming_code = None;
     }
 
-    if !cache.has_rendered_lists || cache.last_discovered != snap.discovered_peers {
-        let discovered: Vec<DiscoveredPeerRow> = snap
-            .discovered_peers
-            .iter()
-            .map(|d| DiscoveredPeerRow {
-                name: d.display_name.as_str().into(),
-                endpoint: d.endpoint.as_str().into(),
-            })
-            .collect();
-        s.set_discovered_peers(ModelRc::from(Rc::new(VecModel::from(discovered))));
+    if !cache.has_rendered_lists
+        || cache.last_discovered != snap.discovered_peers
+        || cache.last_paired != snap.paired_peers
+    {
+        render_filtered_peer_lists(
+            s,
+            &snap.discovered_peers,
+            &snap.paired_peers,
+            &cache.device_filter,
+        );
         cache.last_discovered = snap.discovered_peers.clone();
-    }
-
-    if !cache.has_rendered_lists || cache.last_paired != snap.paired_peers {
-        let paired: Vec<PairedPeerRow> = snap
-            .paired_peers
-            .iter()
-            .map(|p| PairedPeerRow {
-                name: p.display_name.as_str().into(),
-                peer_hex: p.peer_id.short_hex().into(),
-                connected: p.connected,
-            })
-            .collect();
-        s.set_paired_peers(ModelRc::from(Rc::new(VecModel::from(paired))));
         cache.last_paired = snap.paired_peers.clone();
     }
 
@@ -755,6 +802,8 @@ async fn send_ipc_command(
     weak_overlay: &slint::Weak<UnifiedOverlay>,
     cache: &Arc<Mutex<UiCache>>,
     settings_visible: &Arc<AtomicBool>,
+    overlay_visible: &Arc<AtomicBool>,
+    overlay_shown_once: &Arc<AtomicBool>,
 ) {
     match cmd {
         UiCommand::RefreshSetupState => {
@@ -876,12 +925,14 @@ async fn send_ipc_command(
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Ok(mut guard) = cache_ref.lock() {
                         guard.desired_checks.2 = cfg.dpi_scaling_enabled;
+                        guard.last_synced_sensitivity_pct = Some(cfg.mouse_sensitivity_pct);
                         guard.banner_expires_at =
                             Some(std::time::Instant::now() + std::time::Duration::from_secs(4));
                     }
                     if let Some(s) = weak_s.upgrade() {
                         s.set_dpi_scaling_enabled(cfg.dpi_scaling_enabled);
                         s.set_mouse_sensitivity_pct(i32::from(cfg.mouse_sensitivity_pct));
+                        s.set_sensitivity_input_text(cfg.mouse_sensitivity_pct.to_string().into());
                         s.set_banner_is_error(false);
                         s.set_banner_message(
                             format!(
@@ -1135,6 +1186,8 @@ async fn send_ipc_command(
 
                 let cache_ref = Arc::clone(cache);
                 let weak_o = weak_overlay.clone();
+                let vis_o = Arc::clone(overlay_visible);
+                let shown_once = Arc::clone(overlay_shown_once);
                 let _ = slint::invoke_from_event_loop(move || {
                     let Some(ui) = weak_o.upgrade() else { return };
                     let mut guard = cache_ref.lock().expect("ui cache mutex");
@@ -1149,7 +1202,7 @@ async fn send_ipc_command(
                     guard.entries = items;
                     let visible = apply_ui_snapshot(&ui, &mut guard);
                     let height = compute_overlay_height(visible, !guard.query.is_empty());
-                    show_overlay_window(&ui, OVERLAY_WIDTH_PX, height);
+                    show_overlay_window(&ui, OVERLAY_WIDTH_PX, height, &vis_o, &shown_once);
                 });
             }
         }
@@ -1193,34 +1246,91 @@ async fn send_ipc_command(
     }
 }
 
-fn show_overlay_window(ui: &UnifiedOverlay, width_logical: i32, height_logical: i32) {
+fn show_overlay_window(
+    ui: &UnifiedOverlay,
+    width_logical: i32,
+    height_logical: i32,
+    overlay_visible: &Arc<AtomicBool>,
+    overlay_shown_once: &Arc<AtomicBool>,
+) {
+    overlay_visible.store(true, Ordering::Release);
+    ui.set_paint_nonce(ui.get_paint_nonce().wrapping_add(1));
     #[cfg(target_os = "windows")]
     {
-        // Under Slint's winit backend, top-level HWNDs are realized lazily once `show()` runs inside
-        // the active event loop. Realize off-screen and strip WS_EX_APPWINDOW / remove from taskbar first.
-        if win32_overlay::extract_hwnd(ui.window()).is_none() {
-            ui.window()
-                .set_position(slint::PhysicalPosition::new(-32000, -32000));
+        let (x, y, phys_w, phys_h) =
+            win32_overlay::compute_overlay_rect_on_active_monitor(width_logical, height_logical);
+        ui.window().set_size(slint::PhysicalSize::new(
+            phys_w.max(1) as u32,
+            phys_h.max(1) as u32,
+        ));
+        // Transition Slint's WinitWindowAdapter out of WindowVisibility::Hidden at least once via
+        // `ui.show()`, otherwise WinitWindowAdapter::draw() and request_redraw() abort early and
+        // softbuffer leaves a transparent DWM frame.
+        if !overlay_shown_once.swap(true, Ordering::AcqRel)
+            || win32_overlay::extract_hwnd(ui.window()).is_none()
+        {
+            ui.window().set_position(slint::PhysicalPosition::new(x, y));
             let _ = ui.show();
-            if let Some(hwnd) = win32_overlay::extract_hwnd(ui.window()) {
-                win32_overlay::configure_non_activating_overlay(hwnd);
-            }
         }
         if let Some(hwnd) = win32_overlay::extract_hwnd(ui.window()) {
             let ms =
                 win32_overlay::show_overlay_on_active_monitor(hwnd, width_logical, height_logical);
             ui.set_latency_text(format!("{ms:.2} ms").into());
+            ui.window().request_redraw();
+            let weak = ui.as_weak();
+            let vis = Arc::clone(overlay_visible);
+            slint::Timer::single_shot(std::time::Duration::from_millis(16), move || {
+                if vis.load(Ordering::Acquire)
+                    && let Some(u) = weak.upgrade()
+                {
+                    if let Some(h) = win32_overlay::extract_hwnd(u.window()) {
+                        let _ = win32_overlay::show_overlay_on_active_monitor(
+                            h,
+                            width_logical,
+                            height_logical,
+                        );
+                    }
+                    u.set_paint_nonce(u.get_paint_nonce().wrapping_add(1));
+                    u.window().request_redraw();
+                }
+            });
             return;
         }
+        let weak = ui.as_weak();
+        let vis = Arc::clone(overlay_visible);
+        slint::Timer::single_shot(std::time::Duration::from_millis(16), move || {
+            if let Some(u) = weak.upgrade()
+                && let Some(hwnd) = win32_overlay::extract_hwnd(u.window())
+            {
+                if vis.load(Ordering::Acquire) {
+                    let ms = win32_overlay::show_overlay_on_active_monitor(
+                        hwnd,
+                        width_logical,
+                        height_logical,
+                    );
+                    u.set_latency_text(format!("{ms:.2} ms").into());
+                    u.set_paint_nonce(u.get_paint_nonce().wrapping_add(1));
+                    u.window().request_redraw();
+                } else {
+                    win32_overlay::hide_overlay(hwnd);
+                }
+            }
+        });
     }
-    ui.window().set_size(slint::LogicalSize::new(
-        width_logical as f32,
-        height_logical as f32,
-    ));
-    let _ = ui.show();
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = overlay_shown_once;
+        ui.window().set_size(slint::LogicalSize::new(
+            width_logical as f32,
+            height_logical as f32,
+        ));
+        let _ = ui.show();
+        ui.window().request_redraw();
+    }
 }
 
-fn hide_overlay_window(ui: &UnifiedOverlay) {
+fn hide_overlay_window(ui: &UnifiedOverlay, overlay_visible: &Arc<AtomicBool>) {
+    overlay_visible.store(false, Ordering::Release);
     #[cfg(target_os = "windows")]
     if let Some(hwnd) = win32_overlay::extract_hwnd(ui.window()) {
         win32_overlay::hide_overlay(hwnd);
@@ -1338,24 +1448,55 @@ fn main() {
         let _ = settings.show();
     }
 
-    // Defer realizing UnifiedOverlay until first Alt+Tab inside the running Slint event loop so
+    // Defer realizing UnifiedOverlay until inside the running Slint event loop so
     // explorer.exe never registers a phantom "yestkvm Task Switcher" window at startup.
+    let overlay_visible = Arc::new(AtomicBool::new(false));
+    let overlay_shown_once = Arc::new(AtomicBool::new(false));
     let overlay = UnifiedOverlay::new().expect("initialize Slint UnifiedOverlay window");
 
     let settings_styled = std::rc::Rc::new(std::cell::Cell::new(false));
     #[cfg(target_os = "windows")]
     {
         let weak_style_s = settings.as_weak();
+        let weak_prewarm_o = overlay.as_weak();
         let styled_flag = std::rc::Rc::clone(&settings_styled);
+        let shown_once_boot = Arc::clone(&overlay_shown_once);
+        let vis_o_boot = Arc::clone(&overlay_visible);
         slint::Timer::single_shot(std::time::Duration::from_millis(16), move || {
             if !styled_flag.get()
                 && let Some(s) = weak_style_s.upgrade()
                 && let Some(hwnd) = win32_overlay::extract_hwnd(s.window())
             {
-                win32_overlay::apply_dark_titlebar(hwnd);
+                win32_overlay::apply_brand_titlebar(hwnd);
                 let icon_rgba = tray::generate_tray_icon_rgba(32);
                 win32_overlay::set_window_icon_rgba(hwnd, &icon_rgba, 32, 32);
                 styled_flag.set(true);
+            }
+            if !shown_once_boot.swap(true, Ordering::AcqRel)
+                && let Some(o) = weak_prewarm_o.upgrade()
+            {
+                let prev_fg = win32_overlay::current_foreground_window();
+                o.window()
+                    .set_position(slint::PhysicalPosition::new(-32000, -32000));
+                let _ = o.show();
+                if let Some(hwnd) = win32_overlay::extract_hwnd(o.window())
+                    && !vis_o_boot.load(Ordering::Acquire)
+                {
+                    win32_overlay::configure_non_activating_overlay(hwnd);
+                }
+                if let Some(fg) = prev_fg {
+                    win32_overlay::restore_foreground_window(fg);
+                }
+                let weak_after = o.as_weak();
+                let vis_o_after = Arc::clone(&vis_o_boot);
+                slint::Timer::single_shot(std::time::Duration::from_millis(48), move || {
+                    if !vis_o_after.load(Ordering::Acquire)
+                        && let Some(o_after) = weak_after.upgrade()
+                        && let Some(hwnd) = win32_overlay::extract_hwnd(o_after.window())
+                    {
+                        win32_overlay::ensure_overlay_excluded_from_taskbar(hwnd);
+                    }
+                });
             }
         });
     }
@@ -1378,6 +1519,8 @@ fn main() {
     let cmd_thread_overlay = weak_ui.clone();
     let cmd_thread_cache = Arc::clone(&cache);
     let cmd_thread_vis = Arc::clone(&settings_visible);
+    let cmd_thread_overlay_vis = Arc::clone(&overlay_visible);
+    let cmd_thread_overlay_shown = Arc::clone(&overlay_shown_once);
     let initial_cmd_tx = cmd_tx.clone();
     std::thread::Builder::new()
         .name("yestkvm-ui-cmd".into())
@@ -1400,6 +1543,8 @@ fn main() {
                         &cmd_thread_overlay,
                         &cmd_thread_cache,
                         &cmd_thread_vis,
+                        &cmd_thread_overlay_vis,
+                        &cmd_thread_overlay_shown,
                     )
                     .await;
                 }
@@ -1410,6 +1555,8 @@ fn main() {
     let ipc_cmd_tx = cmd_tx.clone();
     let ipc_settings = weak_settings.clone();
     let ipc_settings_vis = Arc::clone(&settings_visible);
+    let ipc_overlay_vis = Arc::clone(&overlay_visible);
+    let ipc_overlay_shown = Arc::clone(&overlay_shown_once);
     std::thread::Builder::new()
         .name("yestkvm-ui-ipc".into())
         .spawn(move || {
@@ -1436,6 +1583,8 @@ fn main() {
                                 let weak = weak_ui.clone();
                                 let weak_s = ipc_settings.clone();
                                 let vis_s = Arc::clone(&ipc_settings_vis);
+                                let vis_o = Arc::clone(&ipc_overlay_vis);
+                                let shown_o = Arc::clone(&ipc_overlay_shown);
                                 let fetch_tx = ipc_cmd_tx.clone();
                                 let _ = slint::invoke_from_event_loop(move || {
                                     let Some(ui) = weak.upgrade() else {
@@ -1464,7 +1613,13 @@ fn main() {
                                                 visible,
                                                 !guard.query.is_empty(),
                                             );
-                                            show_overlay_window(&ui, OVERLAY_WIDTH_PX, height);
+                                            show_overlay_window(
+                                                &ui,
+                                                OVERLAY_WIDTH_PX,
+                                                height,
+                                                &vis_o,
+                                                &shown_o,
+                                            );
                                         }
                                         OverlayIpcEvent::Update {
                                             query,
@@ -1499,16 +1654,7 @@ fn main() {
                                             }
                                         }
                                         OverlayIpcEvent::Hide => {
-                                            #[cfg(target_os = "windows")]
-                                            if let Some(hwnd) =
-                                                win32_overlay::extract_hwnd(ui.window())
-                                            {
-                                                win32_overlay::hide_overlay(hwnd);
-                                            }
-                                            #[cfg(not(target_os = "windows"))]
-                                            {
-                                                let _ = ui.hide();
-                                            }
+                                            hide_overlay_window(&ui, &vis_o);
                                         }
                                         OverlayIpcEvent::ShowSettings => {
                                             vis_s.store(true, Ordering::Release);
@@ -1539,9 +1685,10 @@ fn main() {
 
     overlay.on_cancelled({
         let weak = overlay.as_weak();
+        let vis_o = Arc::clone(&overlay_visible);
         move || {
             if let Some(ui) = weak.upgrade() {
-                hide_overlay_window(&ui);
+                hide_overlay_window(&ui, &vis_o);
             }
         }
     });
@@ -1550,6 +1697,7 @@ fn main() {
         let weak = overlay.as_weak();
         let cache_ref = Arc::clone(&cache);
         let tx = cmd_tx.clone();
+        let vis_o = Arc::clone(&overlay_visible);
         move |idx| {
             let selected = if idx >= 0 {
                 let guard = cache_ref.lock().expect("ui cache mutex");
@@ -1565,7 +1713,7 @@ fn main() {
                 });
             }
             if let Some(ui) = weak.upgrade() {
-                hide_overlay_window(&ui);
+                hide_overlay_window(&ui, &vis_o);
             }
         }
     });
@@ -1595,12 +1743,54 @@ fn main() {
     settings.on_set_mouse_scale({
         let tx = cmd_tx.clone();
         move |dpi_scaling_enabled, sensitivity_pct| {
-            let pct = sensitivity_pct.clamp(25, 300) as u16;
+            let pct = sensitivity_pct.clamp(25, 400) as u16;
             let _ = tx.send(UiCommand::SetMouseScale {
                 dpi_scaling_enabled,
                 sensitivity_pct: pct,
             });
             let _ = tx.send(UiCommand::RefreshSetupState);
+        }
+    });
+
+    settings.on_set_mouse_scale_text({
+        let tx = cmd_tx.clone();
+        let weak_s = settings.as_weak();
+        let cache_ref = Arc::clone(&cache);
+        move |dpi_scaling_enabled, raw_text| {
+            if let Some(pct) = parse_mouse_sensitivity_input(&raw_text) {
+                if let Some(s) = weak_s.upgrade() {
+                    s.set_mouse_sensitivity_pct(i32::from(pct));
+                    s.set_sensitivity_input_text(pct.to_string().into());
+                }
+                let _ = tx.send(UiCommand::SetMouseScale {
+                    dpi_scaling_enabled,
+                    sensitivity_pct: pct,
+                });
+                let _ = tx.send(UiCommand::RefreshSetupState);
+            } else {
+                set_settings_banner(
+                    &weak_s,
+                    &cache_ref,
+                    "Enter a cursor speed from 25 to 400%.".into(),
+                    true,
+                );
+            }
+        }
+    });
+
+    settings.on_device_filter_changed({
+        let weak_s = settings.as_weak();
+        let cache_ref = Arc::clone(&cache);
+        move |query| {
+            let Some(s) = weak_s.upgrade() else { return };
+            let mut guard = cache_ref.lock().expect("ui cache mutex");
+            guard.device_filter = query.to_string();
+            render_filtered_peer_lists(
+                &s,
+                &guard.last_discovered,
+                &guard.last_paired,
+                &guard.device_filter,
+            );
         }
     });
 
@@ -1794,6 +1984,7 @@ fn main() {
             let styled_flag = std::rc::Rc::clone(&settings_styled);
             let tx = cmd_tx.clone();
             let vis = Arc::clone(&settings_visible);
+            let vis_o = Arc::clone(&overlay_visible);
             let cache_ref = Arc::clone(&cache);
             move || {
                 #[cfg(target_os = "windows")]
@@ -1802,19 +1993,20 @@ fn main() {
                         && let Some(s) = weak_s.upgrade()
                         && let Some(hwnd) = win32_overlay::extract_hwnd(s.window())
                     {
-                        win32_overlay::apply_dark_titlebar(hwnd);
+                        win32_overlay::apply_brand_titlebar(hwnd);
                         let icon_rgba = tray::generate_tray_icon_rgba(32);
                         win32_overlay::set_window_icon_rgba(hwnd, &icon_rgba, 32, 32);
                         styled_flag.set(true);
                     }
-                    if let Some(o) = weak_o.upgrade()
+                    if !vis_o.load(Ordering::Acquire)
+                        && let Some(o) = weak_o.upgrade()
                         && let Some(hwnd) = win32_overlay::extract_hwnd(o.window())
                     {
                         win32_overlay::ensure_overlay_excluded_from_taskbar(hwnd);
                     }
                 }
                 #[cfg(not(target_os = "windows"))]
-                let _ = (&weak_o, &styled_flag);
+                let _ = (&weak_o, &styled_flag, &vis_o);
                 let Some(handle) = &tray_handle else {
                     return;
                 };
@@ -1864,7 +2056,7 @@ fn main() {
                             vis.store(true, Ordering::Release);
                             let _ = tx.send(UiCommand::RefreshSetupState);
                             if let Some(s) = weak_s.upgrade() {
-                                s.set_active_tab(1);
+                                s.set_active_tab(3);
                                 let _ = s.show();
                                 #[cfg(target_os = "windows")]
                                 if let Some(hwnd) = win32_overlay::extract_hwnd(s.window()) {
@@ -2018,6 +2210,38 @@ mod tests {
         assert_eq!(parse_quick_edge(" top "), Some(ScreenEdge::Top));
         assert_eq!(parse_quick_edge("bottom"), Some(ScreenEdge::Bottom));
         assert_eq!(parse_quick_edge("diagonal"), None);
+    }
+
+    #[test]
+    fn parse_mouse_sensitivity_input_handles_percent_and_clamping() {
+        assert_eq!(parse_mouse_sensitivity_input("150"), Some(150));
+        assert_eq!(parse_mouse_sensitivity_input(" 150 % "), Some(150));
+        assert_eq!(parse_mouse_sensitivity_input("250"), Some(250));
+        assert_eq!(parse_mouse_sensitivity_input("10"), Some(25));
+        assert_eq!(parse_mouse_sensitivity_input("999"), Some(400));
+        assert_eq!(parse_mouse_sensitivity_input("0"), None);
+        assert_eq!(parse_mouse_sensitivity_input(""), None);
+        assert_eq!(parse_mouse_sensitivity_input("fast"), None);
+    }
+
+    #[test]
+    fn device_filter_matches_case_insensitively() {
+        assert!(matches_device_filter(
+            "",
+            &["USER-PC", "192.168.0.137:24800"]
+        ));
+        assert!(matches_device_filter(
+            "user",
+            &["USER-PC", "192.168.0.137:24800"]
+        ));
+        assert!(matches_device_filter(
+            "0.137",
+            &["USER-PC", "192.168.0.137:24800"]
+        ));
+        assert!(!matches_device_filter(
+            "laptop",
+            &["USER-PC", "192.168.0.137:24800"]
+        ));
     }
 
     #[test]

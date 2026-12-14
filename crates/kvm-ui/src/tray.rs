@@ -14,9 +14,17 @@ pub enum TrayStatus {
 impl TrayStatus {
     const fn accent_rgba(self) -> [u8; 4] {
         match self {
-            Self::Standby => [245, 158, 11, 255],     // Amber
-            Self::Connected => [52, 211, 153, 255],   // Emerald
-            Self::Controlling => [96, 205, 255, 255], // Fluent Blue
+            Self::Standby => [201, 160, 90, 255],      // Signature Gold
+            Self::Connected => [78, 196, 212, 255],    // Teal Bright
+            Self::Controlling => [251, 244, 228, 255], // Gold Soft
+        }
+    }
+
+    const fn background_rgba(self) -> [u8; 4] {
+        match self {
+            Self::Standby => [17, 34, 38, 255],       // Deep Abyssal Teal
+            Self::Connected => [18, 50, 58, 255],     // Dark Teal Soft
+            Self::Controlling => [31, 138, 150, 255], // Signature Teal
         }
     }
 }
@@ -56,6 +64,7 @@ pub fn generate_tray_icon_rgba_for_status(size: u32, status: TrayStatus) -> Vec<
     let mut rgba = vec![0u8; (size as usize) * (size as usize) * 4];
     let center = (size as i32) / 2;
     let accent = status.accent_rgba();
+    let tile_bg = status.background_rgba();
 
     for y in 0..size {
         for x in 0..size {
@@ -75,7 +84,7 @@ pub fn generate_tray_icon_rgba_for_status(size: u32, status: TrayStatus) -> Vec<
             } else if border || left_bar || upper_diag || lower_diag || right_node {
                 accent
             } else {
-                [28, 25, 23, 255] // Stone-900
+                tile_bg
             };
 
             let idx = ((y * size + x) as usize) * 4;
@@ -264,15 +273,22 @@ mod tests {
     fn tray_icon_rgba_generates_non_empty_32x32_badge() {
         let pixels = generate_tray_icon_rgba(32);
         assert_eq!(pixels.len(), 32 * 32 * 4);
-        let amber_count = pixels
+        let teal_bg_count = pixels
             .as_chunks::<4>()
             .0
             .iter()
-            .filter(|px| **px == [245, 158, 11, 255])
+            .filter(|px| **px == [17, 34, 38, 255])
             .count();
-        assert!(amber_count > 100);
+        assert!(teal_bg_count > 100);
+        let gold_glyph_count = pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| **px == [201, 160, 90, 255])
+            .count();
+        assert!(gold_glyph_count > 100);
 
         let connected = generate_tray_icon_rgba_for_status(32, TrayStatus::Connected);
-        assert!(connected.as_chunks::<4>().0.contains(&[52, 211, 153, 255]));
+        assert!(connected.as_chunks::<4>().0.contains(&[78, 196, 212, 255]));
     }
 }

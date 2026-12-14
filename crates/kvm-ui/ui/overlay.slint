@@ -19,11 +19,12 @@ component Win11WindowCard inherits Rectangle {
     width: 214px;
     height: 162px;
     border-radius: 8px;
-    background: root.selected ? #2d2d2d : #242424;
+    background: root.selected ? #12323A : #162B30;
     border-width: root.selected ? 2px : 1px;
-    border-color: root.selected ? #60cdff : #383838;
+    border-color: root.selected ? #4EC4D4 : #1E5862;
 
     TouchArea {
+        mouse-cursor: pointer;
         clicked => { root.clicked(); }
     }
 
@@ -49,11 +50,11 @@ component Win11WindowCard inherits Rectangle {
                 height: 16px;
                 y: (parent.height - self.height) / 2;
                 border-radius: 3px;
-                background: root.entry.is-local ? #374151 : #1e3a8a;
+                background: root.entry.is-local ? #1E5862 : #C9A05A;
 
                 Text {
                     text: root.entry.initial;
-                    color: #ffffff;
+                    color: root.entry.is-local ? #FFFFFF : #112226;
                     font-size: 9px;
                     font-weight: 700;
                     horizontal-alignment: center;
@@ -93,16 +94,16 @@ component Win11WindowCard inherits Rectangle {
                 min-width: 36px;
                 y: (parent.height - self.height) / 2;
                 border-radius: 3px;
-                background: #172554;
+                background: #2A2416;
                 border-width: 1px;
-                border-color: #2563eb;
+                border-color: #5E4B26;
 
                 HorizontalLayout {
                     padding-left: 4px;
                     padding-right: 4px;
                     Text {
                         text: root.entry.peer-name;
-                        color: #93c5fd;
+                        color: #E2C084;
                         font-size: 8px;
                         font-weight: 700;
                         vertical-alignment: center;
@@ -112,7 +113,7 @@ component Win11WindowCard inherits Rectangle {
 
             if root.entry.is-local: Text {
                 text: "This PC";
-                color: #737373;
+                color: #87ACB3;
                 font-size: 9px;
                 vertical-alignment: center;
             }
@@ -123,9 +124,9 @@ component Win11WindowCard inherits Rectangle {
             vertical-stretch: 1;
             border-radius: 6px;
             clip: true;
-            background: #141414;
+            background: #0C181B;
             border-width: 1px;
-            border-color: #2c2c2c;
+            border-color: #1E5862;
 
             if root.entry.has-preview: Image {
                 source: root.entry.preview;
@@ -152,11 +153,11 @@ component Win11WindowCard inherits Rectangle {
                     height: 44px;
                     x: (parent.width - self.width) / 2;
                     border-radius: 9px;
-                    background: root.entry.is-local ? #27272a : #1e3a8a;
+                    background: root.entry.is-local ? #1E5862 : #C9A05A;
 
                     Text {
                         text: root.entry.initial;
-                        color: #ffffff;
+                        color: root.entry.is-local ? #FFFFFF : #112226;
                         font-size: 18px;
                         font-weight: 700;
                         horizontal-alignment: center;
@@ -166,7 +167,7 @@ component Win11WindowCard inherits Rectangle {
 
                 Text {
                     text: root.entry.app-name;
-                    color: #a3a3a3;
+                    color: #9EC5CC;
                     font-size: 10px;
                     horizontal-alignment: center;
                     overflow: elide;
@@ -182,7 +183,8 @@ export component UnifiedOverlay inherits Window {
     always-on-top: true;
     preferred-width: 920px;
     preferred-height: 412px;
-    background: #202020;
+    in property <int> paint-nonce: 0;
+    background: Math.mod(root.paint-nonce, 2) == 0 ? #112226 : #122327;
 
     in property <string> search-query: "";
     in property <[WindowEntry]> row1: [];
@@ -198,9 +200,9 @@ export component UnifiedOverlay inherits Window {
         width: 100%;
         height: 100%;
         border-radius: 10px;
-        background: #202020;
+        background: Math.mod(root.paint-nonce, 2) == 0 ? #112226 : #122327;
         border-width: 1px;
-        border-color: #383838;
+        border-color: #1E5862;
 
         VerticalLayout {
             padding: 16px;
@@ -210,9 +212,9 @@ export component UnifiedOverlay inherits Window {
             if root.search-query != "": Rectangle {
                 height: 36px;
                 border-radius: 7px;
-                background: #2b2b2b;
+                background: #12323A;
                 border-width: 1px;
-                border-color: #60cdff;
+                border-color: #3BB3C2;
 
                 HorizontalLayout {
                     padding-left: 12px;
@@ -221,7 +223,7 @@ export component UnifiedOverlay inherits Window {
 
                     Text {
                         text: "Filter:";
-                        color: #60cdff;
+                        color: #6FD8E6;
                         font-size: 12px;
                         font-weight: 700;
                         vertical-alignment: center;
@@ -247,13 +249,13 @@ export component UnifiedOverlay inherits Window {
                 if root.row1.length == 0: Rectangle {
                     height: 96px;
                     border-radius: 8px;
-                    background: #2b2b2b;
+                    background: #162B30;
                     border-width: 1px;
-                    border-color: #383838;
+                    border-color: #1E5862;
 
                     Text {
                         text: "No matching windows found across connected PCs.";
-                        color: #a3a3a3;
+                        color: #9EC5CC;
                         font-size: 13px;
                         horizontal-alignment: center;
                         vertical-alignment: center;
@@ -295,7 +297,7 @@ export component UnifiedOverlay inherits Window {
 
                 Text {
                     text: "Tab Navigate • Type to Filter • Release Alt or Click to Switch • Esc Cancel";
-                    color: #8a8a8a;
+                    color: #87ACB3;
                     font-size: 10px;
                     vertical-alignment: center;
                 }
@@ -304,13 +306,13 @@ export component UnifiedOverlay inherits Window {
                     spacing: 8px;
                     if root.count-text != "": Text {
                         text: root.count-text;
-                        color: #a3a3a3;
+                        color: #B7E2E8;
                         font-size: 10px;
                         vertical-alignment: center;
                     }
                     if root.latency-text != "": Text {
                         text: root.latency-text;
-                        color: #60cdff;
+                        color: #E2C084;
                         font-size: 10px;
                         font-weight: 700;
                         vertical-alignment: center;

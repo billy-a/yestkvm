@@ -224,6 +224,10 @@ mod tests {
         assert_eq!(unscaled.scale_delta(4, -8), (3, -6));
         unscaled.set_sensitivity_pct(125);
         assert_eq!(unscaled.scale_delta(4, 4), (5, 5));
+        unscaled.set_sensitivity_pct(150);
+        assert_eq!(unscaled.scale_delta(4, -6), (6, -9));
+        unscaled.set_sensitivity_pct(500);
+        assert_eq!(unscaled.sensitivity_pct(), 400);
     }
 
     #[test]
