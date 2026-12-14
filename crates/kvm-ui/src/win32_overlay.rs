@@ -304,12 +304,25 @@ pub fn show_overlay_on_active_monitor(hwnd: HWND, width_logical: i32, height_log
     }
 }
 
-/// Hides the pre-warmed overlay window without destroying it.
+/// Checks that an already-realized overlay `HWND` retains `WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST`
+/// without `WS_EX_APPWINDOW`, re-applying configuration & `ITaskbarList::DeleteTab` if styles drifted.
+pub fn ensure_overlay_excluded_from_taskbar(hwnd: HWND) {
+    // SAFETY: Queries Win32 `GWL_EXSTYLE` of our own overlay window.
+    let current = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
+    let required =
+        (WS_EX_NOACTIVATE.0 as isize) | (WS_EX_TOOLWINDOW.0 as isize) | (WS_EX_TOPMOST.0 as isize);
+    if (current & required) != required || (current & (WS_EX_APPWINDOW.0 as isize)) != 0 {
+        configure_non_activating_overlay(hwnd);
+    }
+}
+
+/// Hides the overlay window without destroying it and ensures it stays excluded from the taskbar.
 pub fn hide_overlay(hwnd: HWND) {
     // SAFETY: Hides our own overlay window cleanly.
     unsafe {
         let _ = ShowWindow(hwnd, SW_HIDE);
     }
+    ensure_overlay_excluded_from_taskbar(hwnd);
 }
 
 /// Restores and brings an existing `yestkvm-ui` window to the foreground cleanly.

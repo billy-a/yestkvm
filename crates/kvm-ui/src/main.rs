@@ -1149,21 +1149,7 @@ async fn send_ipc_command(
                     guard.entries = items;
                     let visible = apply_ui_snapshot(&ui, &mut guard);
                     let height = compute_overlay_height(visible, !guard.query.is_empty());
-                    #[cfg(target_os = "windows")]
-                    if let Some(hwnd) = win32_overlay::extract_hwnd(ui.window()) {
-                        let ms = win32_overlay::show_overlay_on_active_monitor(
-                            hwnd,
-                            OVERLAY_WIDTH_PX,
-                            height,
-                        );
-                        ui.set_latency_text(format!("{ms:.2} ms").into());
-                        return;
-                    }
-                    ui.window().set_size(slint::LogicalSize::new(
-                        OVERLAY_WIDTH_PX as f32,
-                        height as f32,
-                    ));
-                    let _ = ui.show();
+                    show_overlay_window(&ui, OVERLAY_WIDTH_PX, height);
                 });
             }
         }
@@ -1205,6 +1191,33 @@ async fn send_ipc_command(
             }
         }
     }
+}
+
+fn show_overlay_window(ui: &UnifiedOverlay, width_logical: i32, height_logical: i32) {
+    #[cfg(target_os = "windows")]
+    {
+        // Under Slint's winit backend, top-level HWNDs are realized lazily once `show()` runs inside
+        // the active event loop. Realize off-screen and strip WS_EX_APPWINDOW / remove from taskbar first.
+        if win32_overlay::extract_hwnd(ui.window()).is_none() {
+            ui.window()
+                .set_position(slint::PhysicalPosition::new(-32000, -32000));
+            let _ = ui.show();
+            if let Some(hwnd) = win32_overlay::extract_hwnd(ui.window()) {
+                win32_overlay::configure_non_activating_overlay(hwnd);
+            }
+        }
+        if let Some(hwnd) = win32_overlay::extract_hwnd(ui.window()) {
+            let ms =
+                win32_overlay::show_overlay_on_active_monitor(hwnd, width_logical, height_logical);
+            ui.set_latency_text(format!("{ms:.2} ms").into());
+            return;
+        }
+    }
+    ui.window().set_size(slint::LogicalSize::new(
+        width_logical as f32,
+        height_logical as f32,
+    ));
+    let _ = ui.show();
 }
 
 fn hide_overlay_window(ui: &UnifiedOverlay) {
@@ -1286,7 +1299,11 @@ fn main() {
         )
         .try_init();
 
-    let existing_instance = try_activate_existing_instance(!start_minimized);
+    let mut existing_instance = try_activate_existing_instance(!start_minimized);
+    if matches!(existing_instance.as_deref(), Some("headless")) {
+        std::thread::sleep(Duration::from_millis(200));
+        existing_instance = try_activate_existing_instance(false);
+    }
     if matches!(existing_instance.as_deref(), Some("shown")) {
         return;
     }
@@ -1320,29 +1337,28 @@ fn main() {
     if !start_minimized {
         let _ = settings.show();
     }
-    #[cfg(target_os = "windows")]
-    if let Some(hwnd) = win32_overlay::extract_hwnd(settings.window()) {
-        win32_overlay::apply_dark_titlebar(hwnd);
-        let icon_rgba = tray::generate_tray_icon_rgba(32);
-        win32_overlay::set_window_icon_rgba(hwnd, &icon_rgba, 32, 32);
-    }
 
-    // Pre-warm hidden overlay window off-screen so Alt+Tab popups render in <16 ms with zero flash.
+    // Defer realizing UnifiedOverlay until first Alt+Tab inside the running Slint event loop so
+    // explorer.exe never registers a phantom "yestkvm Task Switcher" window at startup.
     let overlay = UnifiedOverlay::new().expect("initialize Slint UnifiedOverlay window");
-    overlay
-        .window()
-        .set_position(slint::PhysicalPosition::new(-32000, -32000));
-    let _ = overlay.show();
 
+    let settings_styled = std::rc::Rc::new(std::cell::Cell::new(false));
     #[cfg(target_os = "windows")]
-    let native_hwnd = win32_overlay::extract_hwnd(overlay.window());
-    #[cfg(target_os = "windows")]
-    if let Some(hwnd) = native_hwnd {
-        win32_overlay::configure_non_activating_overlay(hwnd);
-        win32_overlay::hide_overlay(hwnd);
+    {
+        let weak_style_s = settings.as_weak();
+        let styled_flag = std::rc::Rc::clone(&settings_styled);
+        slint::Timer::single_shot(std::time::Duration::from_millis(16), move || {
+            if !styled_flag.get()
+                && let Some(s) = weak_style_s.upgrade()
+                && let Some(hwnd) = win32_overlay::extract_hwnd(s.window())
+            {
+                win32_overlay::apply_dark_titlebar(hwnd);
+                let icon_rgba = tray::generate_tray_icon_rgba(32);
+                win32_overlay::set_window_icon_rgba(hwnd, &icon_rgba, 32, 32);
+                styled_flag.set(true);
+            }
+        });
     }
-    #[cfg(not(target_os = "windows"))]
-    let _ = overlay.hide();
 
     let tray_handle = match tray::TrayHandle::create() {
         Ok(handle) => Some(handle),
@@ -1448,26 +1464,7 @@ fn main() {
                                                 visible,
                                                 !guard.query.is_empty(),
                                             );
-                                            #[cfg(target_os = "windows")]
-                                            if let Some(hwnd) =
-                                                win32_overlay::extract_hwnd(ui.window())
-                                            {
-                                                let ms =
-                                                    win32_overlay::show_overlay_on_active_monitor(
-                                                        hwnd,
-                                                        OVERLAY_WIDTH_PX,
-                                                        height,
-                                                    );
-                                                ui.set_latency_text(format!("{ms:.2} ms").into());
-                                            }
-                                            #[cfg(not(target_os = "windows"))]
-                                            {
-                                                ui.window().set_size(slint::LogicalSize::new(
-                                                    OVERLAY_WIDTH_PX as f32,
-                                                    height as f32,
-                                                ));
-                                                let _ = ui.show();
-                                            }
+                                            show_overlay_window(&ui, OVERLAY_WIDTH_PX, height);
                                         }
                                         OverlayIpcEvent::Update {
                                             query,
@@ -1793,10 +1790,31 @@ fn main() {
         std::time::Duration::from_millis(100),
         {
             let weak_s = settings.as_weak();
+            let weak_o = overlay.as_weak();
+            let styled_flag = std::rc::Rc::clone(&settings_styled);
             let tx = cmd_tx.clone();
             let vis = Arc::clone(&settings_visible);
             let cache_ref = Arc::clone(&cache);
             move || {
+                #[cfg(target_os = "windows")]
+                {
+                    if !styled_flag.get()
+                        && let Some(s) = weak_s.upgrade()
+                        && let Some(hwnd) = win32_overlay::extract_hwnd(s.window())
+                    {
+                        win32_overlay::apply_dark_titlebar(hwnd);
+                        let icon_rgba = tray::generate_tray_icon_rgba(32);
+                        win32_overlay::set_window_icon_rgba(hwnd, &icon_rgba, 32, 32);
+                        styled_flag.set(true);
+                    }
+                    if let Some(o) = weak_o.upgrade()
+                        && let Some(hwnd) = win32_overlay::extract_hwnd(o.window())
+                    {
+                        win32_overlay::ensure_overlay_excluded_from_taskbar(hwnd);
+                    }
+                }
+                #[cfg(not(target_os = "windows"))]
+                let _ = (&weak_o, &styled_flag);
                 let Some(handle) = &tray_handle else {
                     return;
                 };
