@@ -7,9 +7,16 @@ pub const YESTKVM_INJECT_TAG: usize = 0x5945_5354;
 
 pub const VK_BACK: u32 = 0x08;
 pub const VK_TAB: u32 = 0x09;
+pub const VK_RETURN: u32 = 0x0D;
 pub const VK_SHIFT: u32 = 0x10;
 pub const VK_CONTROL: u32 = 0x11;
 pub const VK_MENU: u32 = 0x12;
+pub const VK_ESCAPE: u32 = 0x1B;
+pub const VK_SPACE: u32 = 0x20;
+pub const VK_LEFT: u32 = 0x25;
+pub const VK_UP: u32 = 0x26;
+pub const VK_RIGHT: u32 = 0x27;
+pub const VK_DOWN: u32 = 0x28;
 pub const VK_LWIN: u32 = 0x5B;
 pub const VK_RWIN: u32 = 0x5C;
 pub const VK_SCROLL: u32 = 0x91;
@@ -148,6 +155,52 @@ pub const fn vk_to_modifier(vk: u32) -> Option<ModifierKey> {
     }
 }
 
+/// Decision produced inside `WH_KEYBOARD_LL` while the Unified Alt+Tab overlay is open.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum OverlayKeyAction {
+    Emit(CapturedInputEvent),
+    SwallowOnly,
+}
+
+/// Classifies a key transition while the Unified Alt+Tab overlay is open.
+///
+/// Pure and allocation-free so it executes in nanoseconds inside `WH_KEYBOARD_LL`.
+pub const fn classify_overlay_key(vk: u32, pressed: bool, shift_held: bool) -> OverlayKeyAction {
+    if !pressed {
+        return match vk {
+            VK_MENU | VK_LMENU | VK_RMENU => {
+                OverlayKeyAction::Emit(CapturedInputEvent::OverlayCommit)
+            }
+            _ => OverlayKeyAction::SwallowOnly,
+        };
+    }
+
+    match vk {
+        VK_TAB => OverlayKeyAction::Emit(CapturedInputEvent::OverlayNavigate {
+            backward: shift_held,
+        }),
+        VK_UP | VK_LEFT => {
+            OverlayKeyAction::Emit(CapturedInputEvent::OverlayNavigate { backward: true })
+        }
+        VK_DOWN | VK_RIGHT => {
+            OverlayKeyAction::Emit(CapturedInputEvent::OverlayNavigate { backward: false })
+        }
+        VK_ESCAPE => OverlayKeyAction::Emit(CapturedInputEvent::OverlayCancel),
+        VK_RETURN => OverlayKeyAction::Emit(CapturedInputEvent::OverlayCommit),
+        VK_BACK => OverlayKeyAction::Emit(CapturedInputEvent::OverlayBackspace),
+        VK_SPACE => OverlayKeyAction::Emit(CapturedInputEvent::OverlayQueryChar(' ')),
+        0x30..=0x39 => {
+            let ch = (vk as u8) as char;
+            OverlayKeyAction::Emit(CapturedInputEvent::OverlayQueryChar(ch))
+        }
+        0x41..=0x5A => {
+            let ch = ((vk as u8) + 32) as char;
+            OverlayKeyAction::Emit(CapturedInputEvent::OverlayQueryChar(ch))
+        }
+        _ => OverlayKeyAction::SwallowOnly,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -189,5 +242,33 @@ mod tests {
         assert_eq!(vk_to_modifier(VK_LMENU), Some(ModifierKey::LeftAlt));
         assert_eq!(vk_to_modifier(VK_RCONTROL), Some(ModifierKey::RightCtrl));
         assert_eq!(vk_to_modifier(VK_TAB), None);
+    }
+
+    #[test]
+    fn overlay_key_classifier_maps_navigation_search_commit_and_cancel() {
+        assert_eq!(
+            classify_overlay_key(VK_TAB, true, false),
+            OverlayKeyAction::Emit(CapturedInputEvent::OverlayNavigate { backward: false })
+        );
+        assert_eq!(
+            classify_overlay_key(VK_TAB, true, true),
+            OverlayKeyAction::Emit(CapturedInputEvent::OverlayNavigate { backward: true })
+        );
+        assert_eq!(
+            classify_overlay_key(0x52, true, false), // 'R' -> 'r'
+            OverlayKeyAction::Emit(CapturedInputEvent::OverlayQueryChar('r'))
+        );
+        assert_eq!(
+            classify_overlay_key(VK_BACK, true, false),
+            OverlayKeyAction::Emit(CapturedInputEvent::OverlayBackspace)
+        );
+        assert_eq!(
+            classify_overlay_key(VK_ESCAPE, true, false),
+            OverlayKeyAction::Emit(CapturedInputEvent::OverlayCancel)
+        );
+        assert_eq!(
+            classify_overlay_key(VK_LMENU, false, false),
+            OverlayKeyAction::Emit(CapturedInputEvent::OverlayCommit)
+        );
     }
 }

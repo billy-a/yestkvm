@@ -1,7 +1,7 @@
 use kvm_core::{
-    LockFreeDeltaCoalescer, NetworkQuality, UnifiedWindowAggregator, WindowId, WindowInfo,
+    LockFreeDeltaCoalescer, NetworkQuality, PeerId, UnifiedWindowAggregator, WindowId, WindowInfo,
 };
-use kvm_daemon::SessionCoordinator;
+use kvm_daemon::{SessionCoordinator, UnifiedSwitcherEngine};
 use kvm_discovery::{
     DeviceIdentity, InMemorySecretStore, MdnsPeerDiscovery, NetworkProfileStatus, PeerDiscovery,
     PinnedPeer, PinnedPeerStore, SecretStore, TofuVerificationCode, current_network_profile,
@@ -10,12 +10,15 @@ use kvm_input_capture::mock::MockInputCapture;
 use kvm_input_capture::{CaptureConfig, CapturedInputEvent, InputCapture};
 use kvm_input_emulation::mock::MockInputEmulation;
 use kvm_input_emulation::{EmulatedInputEvent, InputEmulation};
-use kvm_ipc::DEFAULT_IPC_ENDPOINT;
-use kvm_proto::{HybridConfig, HybridListener, HybridSession, IconCache, PeerAuthPolicy};
+use kvm_ipc::{DEFAULT_IPC_ENDPOINT, IpcRequest, IpcResponse, IpcServer, OverlayIpcEvent};
+use kvm_proto::{
+    HybridConfig, HybridListener, HybridSession, IconCache, PeerAuthPolicy, TransportSession,
+};
 use kvm_window_mgr::mock::MockWindowManager;
 use kvm_window_mgr::{FocusResult, WindowManager};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
+use tokio::sync::broadcast;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -84,7 +87,7 @@ fn parse_args() -> Result<DaemonArgs, String> {
     Ok(cfg)
 }
 
-/// Exercises Phase 0 + Phase 1A trait contracts cleanly without installing global OS hooks.
+/// Exercises Phase 0–1B trait contracts cleanly without installing global OS hooks.
 fn verify_self_check() -> Result<usize, String> {
     let mut store = InMemorySecretStore::new();
     let identity = DeviceIdentity::load_or_create(&mut store).map_err(|e| e.to_string())?;
@@ -130,8 +133,19 @@ fn verify_self_check() -> Result<usize, String> {
         return Err(format!("unexpected focus result: {focus:?}"));
     }
 
+    let mut switcher = UnifiedSwitcherEngine::new(peer, Box::new(MockWindowManager::new(windows)));
+    let _ = switcher.refresh_local_windows()?;
+
     let mut aggregator = UnifiedWindowAggregator::new();
-    aggregator.replace_peer_windows(peer, windows);
+    aggregator.replace_peer_windows(
+        peer,
+        switcher
+            .aggregator()
+            .query("")
+            .into_iter()
+            .cloned()
+            .collect(),
+    );
     capture.stop().map_err(|e| e.to_string())?;
     Ok(aggregator.len())
 }
@@ -168,6 +182,21 @@ fn create_platform_emulation() -> Box<dyn InputEmulation> {
     }
 }
 
+fn create_platform_window_mgr(local_peer_id: PeerId, name: &str) -> Box<dyn WindowManager> {
+    #[cfg(target_os = "windows")]
+    {
+        Box::new(kvm_window_mgr::windows::WindowsWindowManager::new(
+            local_peer_id,
+            name,
+        ))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (local_peer_id, name);
+        Box::new(MockWindowManager::default())
+    }
+}
+
 fn main() {
     let args = match parse_args() {
         Ok(a) => a,
@@ -190,7 +219,7 @@ fn main() {
         .init();
 
     if args.check {
-        let count = verify_self_check().expect("Phase 1A self-check passes");
+        let count = verify_self_check().expect("Phase 1B self-check passes");
         tracing::info!(
             version = VERSION,
             ipc_endpoint = DEFAULT_IPC_ENDPOINT,
@@ -207,6 +236,109 @@ fn main() {
         .expect("build Tokio runtime");
 
     rt.block_on(async_main(args));
+}
+
+#[derive(Default)]
+struct IpcSnapshotState {
+    active_peer: Option<PeerId>,
+    windows: Vec<WindowInfo>,
+}
+
+fn spawn_local_ipc_server(
+    ipc_state: Arc<Mutex<IpcSnapshotState>>,
+    overlay_bcast: broadcast::Sender<OverlayIpcEvent>,
+) {
+    tokio::spawn(async move {
+        let mut server = match IpcServer::bind(DEFAULT_IPC_ENDPOINT) {
+            Ok(srv) => srv,
+            Err(err) => {
+                tracing::error!(%err, endpoint = DEFAULT_IPC_ENDPOINT, "failed to bind local IPC server");
+                return;
+            }
+        };
+        tracing::info!(
+            endpoint = DEFAULT_IPC_ENDPOINT,
+            "local IPC server listening"
+        );
+
+        loop {
+            match server.accept().await {
+                Ok(mut conn) => {
+                    let state_ref = Arc::clone(&ipc_state);
+                    let mut overlay_rx = overlay_bcast.subscribe();
+                    tokio::spawn(async move {
+                        loop {
+                            match conn.recv::<IpcRequest>().await {
+                                Ok(IpcRequest::Ping) => {
+                                    let _ = conn
+                                        .send(&IpcResponse::Pong {
+                                            version: VERSION.into(),
+                                        })
+                                        .await;
+                                }
+                                Ok(IpcRequest::GetStatus) => {
+                                    let resp = {
+                                        let guard = state_ref.lock().expect("ipc snapshot mutex");
+                                        IpcResponse::Status {
+                                            active_peer: guard.active_peer,
+                                            peer_count: usize::from(guard.active_peer.is_some()),
+                                            window_count: guard.windows.len(),
+                                        }
+                                    };
+                                    let _ = conn.send(&resp).await;
+                                }
+                                Ok(IpcRequest::ListWindows { filter }) => {
+                                    let filtered: Vec<WindowInfo> = {
+                                        let guard = state_ref.lock().expect("ipc snapshot mutex");
+                                        let needle = filter.to_ascii_lowercase();
+                                        guard
+                                            .windows
+                                            .iter()
+                                            .filter(|w| {
+                                                needle.is_empty()
+                                                    || w.title
+                                                        .to_ascii_lowercase()
+                                                        .contains(&needle)
+                                                    || w.app_name
+                                                        .to_ascii_lowercase()
+                                                        .contains(&needle)
+                                            })
+                                            .cloned()
+                                            .collect()
+                                    };
+                                    let _ = conn.send(&IpcResponse::Windows(filtered)).await;
+                                }
+                                Ok(IpcRequest::ListPeers) => {
+                                    let _ = conn.send(&IpcResponse::Peers(Vec::new())).await;
+                                }
+                                Ok(IpcRequest::SubscribeOverlay) => {
+                                    while let Ok(ev) = overlay_rx.recv().await {
+                                        if conn.send(&IpcResponse::OverlayEvent(ev)).await.is_err()
+                                        {
+                                            break;
+                                        }
+                                    }
+                                    break;
+                                }
+                                Ok(other) => {
+                                    let _ = conn
+                                        .send(&IpcResponse::Error(format!(
+                                            "IPC command not active in single-session mode: {other:?}"
+                                        )))
+                                        .await;
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                    });
+                }
+                Err(err) => {
+                    tracing::warn!(%err, "IPC accept error");
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+            }
+        }
+    });
 }
 
 async fn async_main(args: DaemonArgs) {
@@ -237,8 +369,19 @@ async fn async_main(args: DaemonArgs) {
         listen_port = args.listen_port,
         udp_port = args.udp_port,
         profile = ?profile,
-        "yestkvm-daemon Phase 1A starting"
+        "yestkvm-daemon Phase 1B starting"
     );
+
+    let ipc_state = Arc::new(Mutex::new(IpcSnapshotState::default()));
+    let (overlay_bcast_tx, _) = broadcast::channel::<OverlayIpcEvent>(64);
+    spawn_local_ipc_server(Arc::clone(&ipc_state), overlay_bcast_tx.clone());
+
+    let (overlay_tx, overlay_rx) = flume::unbounded::<OverlayIpcEvent>();
+    std::thread::spawn(move || {
+        while let Ok(ev) = overlay_rx.recv() {
+            let _ = overlay_bcast_tx.send(ev);
+        }
+    });
 
     let mut discovery = MdnsPeerDiscovery::new(local_peer_id);
     if let Ok(disc_rx) = discovery.start(&args.display_name, args.listen_port, args.udp_port) {
@@ -265,7 +408,7 @@ async fn async_main(args: DaemonArgs) {
                 let _ = PinnedPeerStore::pin_peer(
                     guard.as_mut(),
                     PinnedPeer {
-                        peer_id: kvm_core::PeerId::from_bytes(*remote_pub),
+                        peer_id: PeerId::from_bytes(*remote_pub),
                         display_name: "remote-peer".into(),
                     },
                 );
@@ -305,7 +448,7 @@ async fn async_main(args: DaemonArgs) {
                 let _ = PinnedPeerStore::pin_peer(
                     guard.as_mut(),
                     PinnedPeer {
-                        peer_id: kvm_core::PeerId::from_bytes(*remote_pub),
+                        peer_id: PeerId::from_bytes(*remote_pub),
                         display_name: "paired-peer".into(),
                     },
                 );
@@ -321,19 +464,82 @@ async fn async_main(args: DaemonArgs) {
         listener.accept(policy).await.expect("accept peer")
     };
 
+    let remote_peer_id = session.peer_id();
     let session = Arc::new(session);
-    let mut coordinator = SessionCoordinator::start(
+    let mut coordinator = SessionCoordinator::start_with_windows(
         session,
         create_platform_capture(),
         create_platform_emulation(),
+        create_platform_window_mgr(local_peer_id, &args.display_name),
+        Some(overlay_tx),
         config.network_quality,
         args.forward,
     )
     .expect("start SessionCoordinator");
 
-    match coordinator.run_until_disconnect().await {
-        Ok(reason) => tracing::info!(%reason, "session ended cleanly"),
-        Err(err) => tracing::error!(%err, "session terminated with error"),
+    if let Err(err) = coordinator.sync_local_windows() {
+        tracing::warn!(%err, "initial local window sync failed");
+    }
+
+    #[cfg(target_os = "windows")]
+    let watcher_res = kvm_window_mgr::windows::WindowsWindowWatcher::start();
+    #[cfg(not(target_os = "windows"))]
+    let watcher_res: Result<((), flume::Receiver<kvm_window_mgr::WindowChangeEvent>), ()> = Err(());
+
+    let watcher_rx = match watcher_res {
+        Ok((_watcher, rx)) => {
+            // Keep watcher alive until runtime exits.
+            std::mem::forget(_watcher);
+            Some(rx)
+        }
+        Err(_) => None,
+    };
+
+    loop {
+        if let Some(rx) = &watcher_rx {
+            tokio::select! {
+                step_res = coordinator.step() => {
+                    match step_res {
+                        Ok(Some(reason)) => {
+                            tracing::info!(%reason, "session ended cleanly");
+                            break;
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            tracing::error!(%err, "session terminated with error");
+                            break;
+                        }
+                    }
+                }
+                Ok(_) = rx.recv_async() => {
+                    while rx.try_recv().is_ok() {}
+                    let _ = coordinator.sync_local_windows();
+                }
+            }
+        } else {
+            match coordinator.step().await {
+                Ok(Some(reason)) => {
+                    tracing::info!(%reason, "session ended cleanly");
+                    break;
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    tracing::error!(%err, "session terminated with error");
+                    break;
+                }
+            }
+        }
+
+        if let Ok(mut guard) = ipc_state.lock() {
+            guard.active_peer = coordinator.is_forwarding_active().then_some(remote_peer_id);
+            guard.windows = coordinator
+                .switcher()
+                .aggregator()
+                .query("")
+                .into_iter()
+                .cloned()
+                .collect();
+        }
     }
 
     let _ = discovery.stop();

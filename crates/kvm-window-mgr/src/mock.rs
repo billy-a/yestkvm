@@ -8,6 +8,7 @@ use std::sync::Mutex;
 pub struct MockWindowManager {
     windows: Mutex<Vec<WindowInfo>>,
     icons: Mutex<HashMap<WindowId, IconBitmap>>,
+    centers: Mutex<HashMap<WindowId, (i32, i32)>>,
 }
 
 impl MockWindowManager {
@@ -15,6 +16,7 @@ impl MockWindowManager {
         Self {
             windows: Mutex::new(initial),
             icons: Mutex::new(HashMap::new()),
+            centers: Mutex::new(HashMap::new()),
         }
     }
 
@@ -23,6 +25,17 @@ impl MockWindowManager {
             .lock()
             .expect("mock icon mutex poisoned")
             .insert(window_id, icon);
+    }
+
+    pub fn set_window_center(&self, window_id: WindowId, center: (i32, i32)) {
+        self.centers
+            .lock()
+            .expect("mock center mutex poisoned")
+            .insert(window_id, center);
+    }
+
+    pub fn set_windows(&self, next: Vec<WindowInfo>) {
+        *self.windows.lock().expect("mock window mutex poisoned") = next;
     }
 }
 
@@ -53,6 +66,19 @@ impl WindowManager for MockWindowManager {
             Ok(FocusResult::ElevatedDenied)
         } else {
             Ok(FocusResult::Focused)
+        }
+    }
+
+    fn window_center(&self, window_id: WindowId) -> Result<Option<(i32, i32)>, WindowMgrError> {
+        let centers = self.centers.lock().expect("mock center mutex poisoned");
+        if let Some(pos) = centers.get(&window_id) {
+            return Ok(Some(*pos));
+        }
+        let guard = self.windows.lock().expect("mock window mutex poisoned");
+        if guard.iter().any(|w| w.window_id == window_id) {
+            Ok(Some((640, 360)))
+        } else {
+            Ok(None)
         }
     }
 }
@@ -97,5 +123,7 @@ mod tests {
             mgr.focus_window(WindowId(99)).unwrap(),
             FocusResult::NotFound
         );
+        assert_eq!(mgr.window_center(WindowId(1)).unwrap(), Some((640, 360)));
+        assert_eq!(mgr.window_center(WindowId(99)).unwrap(), None);
     }
 }

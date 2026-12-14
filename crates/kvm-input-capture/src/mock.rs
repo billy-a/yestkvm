@@ -9,6 +9,7 @@ pub struct MockInputCapture {
     tx: Option<flume::Sender<CapturedInputEvent>>,
     coalescer: Option<Arc<LockFreeDeltaCoalescer>>,
     forwarding_active: Arc<AtomicBool>,
+    overlay_active: Arc<AtomicBool>,
     running: bool,
 }
 
@@ -35,6 +36,10 @@ impl MockInputCapture {
     pub fn is_forwarding_active(&self) -> bool {
         self.forwarding_active.load(Ordering::Acquire)
     }
+
+    pub fn is_overlay_active(&self) -> bool {
+        self.overlay_active.load(Ordering::Acquire)
+    }
 }
 
 impl InputCapture for MockInputCapture {
@@ -55,6 +60,10 @@ impl InputCapture for MockInputCapture {
 
     fn set_forwarding_active(&mut self, active: bool) {
         self.forwarding_active.store(active, Ordering::Release);
+    }
+
+    fn set_overlay_active(&mut self, active: bool) {
+        self.overlay_active.store(active, Ordering::Release);
     }
 
     fn stop(&mut self) -> Result<(), CaptureError> {

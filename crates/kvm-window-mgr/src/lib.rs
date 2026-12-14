@@ -7,6 +7,7 @@ pub mod windows;
 pub mod macos;
 
 use kvm_core::{WindowId, WindowInfo};
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 /// Result of attempting to bring a target window to the foreground.
@@ -28,6 +29,84 @@ pub struct IconBitmap {
     pub rgba: Vec<u8>,
 }
 
+impl IconBitmap {
+    /// Computes a stable SHA-256 digest over icon dimensions and RGBA pixels.
+    pub fn sha256(&self) -> [u8; 32] {
+        let mut hasher = Sha256::new();
+        hasher.update(self.width.to_be_bytes());
+        hasher.update(self.height.to_be_bytes());
+        hasher.update(&self.rgba);
+        hasher.finalize().into()
+    }
+}
+
+/// Event emitted by an OS window watcher when foreground focus or window state changes.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum WindowChangeEvent {
+    ForegroundChanged(WindowId),
+    WindowListChanged,
+}
+
+/// Attributes evaluated by the 4-layer Alt+Tab window candidate filter.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct AltTabCandidateFlags {
+    pub visible: bool,
+    pub has_title: bool,
+    pub matches_root_popup: bool,
+    pub is_tool_window: bool,
+    pub is_app_window: bool,
+    pub is_no_activate: bool,
+    pub cloaked: u32,
+}
+
+/// Applies the 4-layer Windows Alt+Tab eligibility filter (visibility, owner/popup chain,
+/// tool/no-activate style, and DWM cloaking).
+pub const fn passes_alt_tab_filter(flags: AltTabCandidateFlags) -> bool {
+    flags.visible
+        && flags.has_title
+        && flags.matches_root_popup
+        && (!flags.is_tool_window || flags.is_app_window)
+        && !flags.is_no_activate
+        && flags.cloaked == 0
+}
+
+/// Converts a top-down 32-bit BGRA bitmap into a `dst_size x dst_size` RGBA [`IconBitmap`].
+pub fn bgra_to_rgba_scaled(
+    bgra: &[u8],
+    src_w: u32,
+    src_h: u32,
+    dst_size: u32,
+) -> Option<IconBitmap> {
+    if src_w == 0 || src_h == 0 || dst_size == 0 {
+        return None;
+    }
+    let expected = (src_w as usize)
+        .checked_mul(src_h as usize)?
+        .checked_mul(4)?;
+    if bgra.len() < expected {
+        return None;
+    }
+
+    let mut rgba = Vec::with_capacity((dst_size * dst_size * 4) as usize);
+    for dy in 0..dst_size {
+        let sy = (u64::from(dy) * u64::from(src_h) / u64::from(dst_size)) as usize;
+        for dx in 0..dst_size {
+            let sx = (u64::from(dx) * u64::from(src_w) / u64::from(dst_size)) as usize;
+            let idx = (sy * (src_w as usize) + sx) * 4;
+            rgba.push(bgra[idx + 2]);
+            rgba.push(bgra[idx + 1]);
+            rgba.push(bgra[idx]);
+            rgba.push(bgra[idx + 3]);
+        }
+    }
+
+    Some(IconBitmap {
+        width: dst_size,
+        height: dst_size,
+        rgba,
+    })
+}
+
 #[derive(Debug, Error)]
 pub enum WindowMgrError {
     #[error("window manager backend error: {0}")]
@@ -41,4 +120,65 @@ pub trait WindowManager: Send + Sync {
     fn extract_icon(&self, window_id: WindowId) -> Result<Option<IconBitmap>, WindowMgrError>;
 
     fn focus_window(&self, window_id: WindowId) -> Result<FocusResult, WindowMgrError>;
+
+    /// Returns the screen-space center `(x, y)` of `window_id` for optional cursor warping.
+    fn window_center(&self, _window_id: WindowId) -> Result<Option<(i32, i32)>, WindowMgrError> {
+        Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn alt_tab_filter_rejects_cloaked_tool_and_popup_children() {
+        let valid = AltTabCandidateFlags {
+            visible: true,
+            has_title: true,
+            matches_root_popup: true,
+            is_tool_window: false,
+            is_app_window: false,
+            is_no_activate: false,
+            cloaked: 0,
+        };
+        assert!(passes_alt_tab_filter(valid));
+
+        assert!(!passes_alt_tab_filter(AltTabCandidateFlags {
+            cloaked: 1,
+            ..valid
+        }));
+        assert!(!passes_alt_tab_filter(AltTabCandidateFlags {
+            is_tool_window: true,
+            ..valid
+        }));
+        assert!(passes_alt_tab_filter(AltTabCandidateFlags {
+            is_tool_window: true,
+            is_app_window: true,
+            ..valid
+        }));
+        assert!(!passes_alt_tab_filter(AltTabCandidateFlags {
+            is_no_activate: true,
+            ..valid
+        }));
+        assert!(!passes_alt_tab_filter(AltTabCandidateFlags {
+            matches_root_popup: false,
+            ..valid
+        }));
+    }
+
+    #[test]
+    fn bgra_to_rgba_scaled_swaps_channels_and_resizes() {
+        // 2x2 BGRA pixels: [B, G, R, A]
+        let bgra = vec![
+            10, 20, 30, 255, 40, 50, 60, 255, //
+            70, 80, 90, 255, 100, 110, 120, 255,
+        ];
+        let scaled = bgra_to_rgba_scaled(&bgra, 2, 2, 4).unwrap();
+        assert_eq!(scaled.width, 4);
+        assert_eq!(scaled.height, 4);
+        assert_eq!(scaled.rgba.len(), 4 * 4 * 4);
+        assert_eq!(&scaled.rgba[0..4], &[30, 20, 10, 255]);
+        assert_ne!(scaled.sha256(), [0u8; 32]);
+    }
 }

@@ -9,9 +9,9 @@ authors.workspace = true
 kvm-core = { workspace = true }
 kvm-proto = { workspace = true }
 serde = { workspace = true }
-
-[dev-dependencies]
 serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
 
 [lints]
 workspace = true

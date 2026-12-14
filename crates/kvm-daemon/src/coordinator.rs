@@ -1,14 +1,20 @@
+use crate::window_sync::UnifiedSwitcherEngine;
 use kvm_core::{LockFreeDeltaCoalescer, ModifierKey, ModifierState, NetworkQuality};
 use kvm_input_capture::logic::vk_to_modifier;
 use kvm_input_capture::{CaptureConfig, CapturedInputEvent, InputCapture};
 use kvm_input_emulation::{EmulatedInputEvent, InputEmulation};
-use kvm_proto::{CoalescerPump, ControlMessage, HybridSession, SessionEvent, TransportSession};
+use kvm_ipc::OverlayIpcEvent;
+use kvm_proto::{
+    CoalescerPump, ControlMessage, FocusOutcome, HybridSession, SessionEvent, TransportSession,
+};
+use kvm_window_mgr::WindowManager;
+use kvm_window_mgr::mock::MockWindowManager;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::task::JoinHandle;
 
-/// Coordinates bidirectional input capture, 8000Hz mouse coalescing, and OS emulation
-/// over an authenticated [`HybridSession`].
+/// Coordinates bidirectional input capture, 8000Hz mouse coalescing, OS emulation,
+/// cross-PC Unified Alt+Tab state, and SHA-256 icon synchronization over [`HybridSession`].
 pub struct SessionCoordinator {
     session: Arc<HybridSession>,
     coalescer: Arc<LockFreeDeltaCoalescer>,
@@ -18,6 +24,8 @@ pub struct SessionCoordinator {
     capture: Box<dyn InputCapture>,
     capture_rx: flume::Receiver<CapturedInputEvent>,
     emulation: Box<dyn InputEmulation>,
+    switcher: UnifiedSwitcherEngine,
+    overlay_tx: Option<flume::Sender<OverlayIpcEvent>>,
     outbound_modifiers: ModifierState,
     inbound_modifiers: ModifierState,
     forwarding_active: bool,
@@ -26,8 +34,28 @@ pub struct SessionCoordinator {
 impl SessionCoordinator {
     pub fn start(
         session: Arc<HybridSession>,
+        capture: Box<dyn InputCapture>,
+        emulation: Box<dyn InputEmulation>,
+        network_quality: NetworkQuality,
+        initial_forwarding: bool,
+    ) -> Result<Self, String> {
+        Self::start_with_windows(
+            session,
+            capture,
+            emulation,
+            Box::new(MockWindowManager::default()),
+            None,
+            network_quality,
+            initial_forwarding,
+        )
+    }
+
+    pub fn start_with_windows(
+        session: Arc<HybridSession>,
         mut capture: Box<dyn InputCapture>,
         emulation: Box<dyn InputEmulation>,
+        window_mgr: Box<dyn WindowManager>,
+        overlay_tx: Option<flume::Sender<OverlayIpcEvent>>,
         network_quality: NetworkQuality,
         initial_forwarding: bool,
     ) -> Result<Self, String> {
@@ -42,6 +70,10 @@ impl SessionCoordinator {
         let pump_stop = Arc::new(AtomicBool::new(false));
         let pump_handle = Some(pump.spawn(network_quality, Arc::clone(&pump_stop)));
 
+        // Use a deterministic local peer ID distinct from remote peer ID until explicit wiring.
+        let local_peer_id = kvm_core::PeerId::from_bytes([0u8; 32]);
+        let switcher = UnifiedSwitcherEngine::new(local_peer_id, window_mgr);
+
         Ok(Self {
             session,
             coalescer,
@@ -51,6 +83,8 @@ impl SessionCoordinator {
             capture,
             capture_rx,
             emulation,
+            switcher,
+            overlay_tx,
             outbound_modifiers: ModifierState::new(),
             inbound_modifiers: ModifierState::new(),
             forwarding_active: initial_forwarding,
@@ -63,6 +97,14 @@ impl SessionCoordinator {
 
     pub fn pump(&self) -> &Arc<CoalescerPump> {
         &self.pump
+    }
+
+    pub fn switcher(&self) -> &UnifiedSwitcherEngine {
+        &self.switcher
+    }
+
+    pub fn switcher_mut(&mut self) -> &mut UnifiedSwitcherEngine {
+        &mut self.switcher
     }
 
     pub fn set_forwarding_active(&mut self, active: bool) {
@@ -79,6 +121,13 @@ impl SessionCoordinator {
 
     pub fn emulation_mut(&mut self) -> &mut dyn InputEmulation {
         self.emulation.as_mut()
+    }
+
+    /// Enumerates local active windows and transmits an updated `WindowListSnapshot` to the peer.
+    pub fn sync_local_windows(&mut self) -> Result<(), String> {
+        let snapshot = self.switcher.refresh_local_windows()?;
+        let _ = self.session.send_control(snapshot);
+        Ok(())
     }
 
     /// Processes one outbound or inbound event, returning `Ok(Some(reason))` upon disconnect.
@@ -108,10 +157,12 @@ impl SessionCoordinator {
                     }
                     Ok(SessionEvent::Disconnected(reason)) => {
                         self.release_local_inbound_modifiers();
+                        self.switcher.remove_peer(self.session.peer_id());
                         Ok(Some(reason))
                     }
                     Err(_) => {
                         self.release_local_inbound_modifiers();
+                        self.switcher.remove_peer(self.session.peer_id());
                         Ok(Some("session event channel closed".into()))
                     }
                 }
@@ -126,6 +177,21 @@ impl SessionCoordinator {
                 return Ok(reason);
             }
         }
+    }
+
+    fn emit_overlay_event(&self, event: OverlayIpcEvent) {
+        if let Some(tx) = &self.overlay_tx {
+            let _ = tx.try_send(event);
+        }
+    }
+
+    fn emit_overlay_update(&self) {
+        let overlay = self.switcher.overlay();
+        self.emit_overlay_event(OverlayIpcEvent::Update {
+            query: overlay.query.clone(),
+            selected_index: overlay.selected_index,
+            entries: self.switcher.overlay_items(),
+        });
     }
 
     fn handle_captured(&mut self, event: CapturedInputEvent) -> Result<(), String> {
@@ -170,18 +236,61 @@ impl SessionCoordinator {
             }
             CapturedInputEvent::PanicReclaim => {
                 tracing::warn!("panic reclaim chord triggered; returning input focus to local PC");
+                self.switcher.cancel_overlay();
+                self.capture.set_overlay_active(false);
+                self.emit_overlay_event(OverlayIpcEvent::Hide);
                 self.set_forwarding_active(false);
             }
-            CapturedInputEvent::OverlayTrigger
-            | CapturedInputEvent::OverlayNavigate { .. }
-            | CapturedInputEvent::OverlayQueryChar(_)
-            | CapturedInputEvent::OverlayBackspace
-            | CapturedInputEvent::OverlayCommit
-            | CapturedInputEvent::OverlayCancel => {
-                tracing::debug!(
-                    ?event,
-                    "overlay event queued (UI wiring completes in Phase 1B)"
-                );
+            CapturedInputEvent::OverlayTrigger => {
+                let _ = self.sync_local_windows();
+                self.switcher.open_overlay();
+                self.capture.set_overlay_active(true);
+                let overlay = self.switcher.overlay();
+                self.emit_overlay_event(OverlayIpcEvent::Show {
+                    query: overlay.query.clone(),
+                    selected_index: overlay.selected_index,
+                    entries: self.switcher.overlay_items(),
+                });
+            }
+            CapturedInputEvent::OverlayNavigate { backward } => {
+                self.switcher.navigate_overlay(backward);
+                self.emit_overlay_update();
+            }
+            CapturedInputEvent::OverlayQueryChar(ch) => {
+                self.switcher.push_overlay_char(ch);
+                self.emit_overlay_update();
+            }
+            CapturedInputEvent::OverlayBackspace => {
+                self.switcher.backspace_overlay();
+                self.emit_overlay_update();
+            }
+            CapturedInputEvent::OverlayCommit => {
+                self.capture.set_overlay_active(false);
+                self.emit_overlay_event(OverlayIpcEvent::Hide);
+                if let Some(target) = self.switcher.commit_overlay() {
+                    if target.peer_id == self.switcher.local_peer_id() {
+                        let (outcome, _) = self.switcher.focus_local(target.window_id, false);
+                        if outcome == FocusOutcome::ElevatedDenied {
+                            tracing::warn!(
+                                app = %target.app_name,
+                                "UIPI blocked focus escalation to elevated local window; run yestkvm as Administrator for UIPI control"
+                            );
+                        }
+                        self.set_forwarding_active(false);
+                    } else {
+                        let _ = self.pump.flush_now();
+                        let _ = self.session.send_control(ControlMessage::FocusWindowReq {
+                            window_id: target.window_id,
+                            warp_cursor: true,
+                        });
+                        self.set_forwarding_active(true);
+                    }
+                }
+            }
+            CapturedInputEvent::OverlayCancel => {
+                self.switcher.cancel_overlay();
+                self.capture.set_overlay_active(false);
+                self.emit_overlay_event(OverlayIpcEvent::Hide);
             }
         }
         Ok(())
@@ -218,8 +327,75 @@ impl SessionCoordinator {
             ControlMessage::ScreenEdgeLeave => {
                 self.release_local_inbound_modifiers();
             }
+            ControlMessage::WindowListSnapshot { peer_id, windows } => {
+                let effective_peer = if peer_id == kvm_core::PeerId::from_bytes([0u8; 32]) {
+                    self.session.peer_id()
+                } else {
+                    peer_id
+                };
+                let normalized: Vec<_> = windows
+                    .into_iter()
+                    .map(|mut w| {
+                        w.peer_id = effective_peer;
+                        w
+                    })
+                    .collect();
+                for req in self
+                    .switcher
+                    .apply_remote_snapshot(effective_peer, normalized)
+                {
+                    let _ = self.session.send_control(req);
+                }
+            }
+            ControlMessage::IconRequest { hash } => {
+                for chunk in self.switcher.handle_icon_request(hash) {
+                    let _ = self.session.send_control(chunk);
+                }
+            }
+            ControlMessage::IconChunk {
+                hash,
+                offset,
+                total_len,
+                data,
+            } => {
+                if let Some((width, height, rgba)) = self
+                    .switcher
+                    .handle_icon_chunk(hash, offset, total_len, data)
+                {
+                    self.emit_overlay_event(OverlayIpcEvent::IconLoaded {
+                        hash,
+                        width,
+                        height,
+                        rgba,
+                    });
+                }
+            }
+            ControlMessage::FocusWindowReq {
+                window_id,
+                warp_cursor,
+            } => {
+                let (outcome, center) = self.switcher.focus_local(window_id, warp_cursor);
+                if let (FocusOutcome::Focused, Some((cx, cy))) = (outcome, center) {
+                    self.emulation
+                        .emit(EmulatedInputEvent::MouseMoveAbs { x: cx, y: cy })
+                        .map_err(|e| format!("warp cursor to focused window: {e}"))?;
+                }
+                let _ = self
+                    .session
+                    .send_control(ControlMessage::FocusWindowResp { window_id, outcome });
+            }
+            ControlMessage::FocusWindowResp { window_id, outcome } => {
+                if outcome == FocusOutcome::ElevatedDenied {
+                    tracing::warn!(
+                        ?window_id,
+                        "remote target reported UIPI ElevatedDenied when focusing Admin window"
+                    );
+                } else {
+                    tracing::debug!(?window_id, ?outcome, "remote focus handoff complete");
+                }
+            }
             other => {
-                tracing::debug!(?other, "received control message reserved for Phase 1B/1C");
+                tracing::debug!(?other, "control message reserved for Phase 1C");
             }
         }
         Ok(())

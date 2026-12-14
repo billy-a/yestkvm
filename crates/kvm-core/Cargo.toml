@@ -6,6 +6,7 @@ license.workspace = true
 authors.workspace = true
 
 [dependencies]
+nucleo-matcher = { workspace = true }
 serde = { workspace = true }
 
 [lints]

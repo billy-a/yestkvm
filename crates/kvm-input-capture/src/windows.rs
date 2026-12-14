@@ -5,7 +5,10 @@
 //! 2. Zero blocking I/O, mutexes, or allocations inside `WH_KEYBOARD_LL` / `WH_MOUSE_LL`.
 //! 3. Raw Input registered ONLY for mouse (`HID_USAGE_GENERIC_MOUSE`), never keyboard.
 
-use crate::logic::{PanicChordDetector, VK_TAB, YESTKVM_INJECT_TAG, decode_raw_mouse_buttons};
+use crate::logic::{
+    OverlayKeyAction, PanicChordDetector, VK_LSHIFT, VK_RSHIFT, VK_SHIFT, VK_TAB,
+    YESTKVM_INJECT_TAG, classify_overlay_key, decode_raw_mouse_buttons,
+};
 use crate::{CaptureConfig, CaptureError, CapturedInputEvent, InputCapture};
 use kvm_core::LockFreeDeltaCoalescer;
 use std::sync::Arc;
@@ -35,6 +38,8 @@ struct HookState {
     coalescer: Arc<LockFreeDeltaCoalescer>,
     events_tx: flume::Sender<CapturedInputEvent>,
     forwarding_active: Arc<AtomicBool>,
+    overlay_active: Arc<AtomicBool>,
+    shift_held: AtomicBool,
     panic_detector: PanicChordDetector,
 }
 
@@ -47,6 +52,7 @@ pub fn has_physical_mouse() -> bool {
 /// Windows global low-level hook + mouse-only Raw Input capture backend.
 pub struct WindowsInputCapture {
     forwarding_active: Arc<AtomicBool>,
+    overlay_active: Arc<AtomicBool>,
     thread_id: Arc<AtomicU32>,
     worker: Option<JoinHandle<()>>,
 }
@@ -55,6 +61,7 @@ impl WindowsInputCapture {
     pub fn new() -> Self {
         Self {
             forwarding_active: Arc::new(AtomicBool::new(false)),
+            overlay_active: Arc::new(AtomicBool::new(false)),
             thread_id: Arc::new(AtomicU32::new(0)),
             worker: None,
         }
@@ -91,6 +98,7 @@ impl InputCapture for WindowsInputCapture {
         let (init_tx, init_rx) = flume::bounded::<Result<(), String>>(1);
 
         let forwarding_active = Arc::clone(&self.forwarding_active);
+        let overlay_active = Arc::clone(&self.overlay_active);
         let thread_id = Arc::clone(&self.thread_id);
 
         let handle = std::thread::Builder::new()
@@ -101,6 +109,7 @@ impl InputCapture for WindowsInputCapture {
                     coalescer,
                     events_tx,
                     forwarding_active,
+                    overlay_active,
                     thread_id,
                     init_tx,
                 );
@@ -129,6 +138,10 @@ impl InputCapture for WindowsInputCapture {
         self.forwarding_active.store(active, Ordering::Release);
     }
 
+    fn set_overlay_active(&mut self, active: bool) {
+        self.overlay_active.store(active, Ordering::Release);
+    }
+
     fn stop(&mut self) -> Result<(), CaptureError> {
         let tid = self.thread_id.swap(0, Ordering::AcqRel);
         if tid != 0 {
@@ -149,6 +162,7 @@ fn run_capture_thread(
     coalescer: Arc<LockFreeDeltaCoalescer>,
     events_tx: flume::Sender<CapturedInputEvent>,
     forwarding_active: Arc<AtomicBool>,
+    overlay_active: Arc<AtomicBool>,
     thread_id_out: Arc<AtomicU32>,
     init_tx: flume::Sender<Result<(), String>>,
 ) {
@@ -157,6 +171,8 @@ fn run_capture_thread(
         coalescer,
         events_tx,
         forwarding_active,
+        overlay_active,
+        shift_held: AtomicBool::new(false),
         panic_detector: PanicChordDetector::new(),
     });
     let state_ptr = Box::into_raw(state);
@@ -322,15 +338,34 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
     let pressed = matches!(msg_id, WM_KEYDOWN | WM_SYSKEYDOWN);
     let released = matches!(msg_id, WM_KEYUP | WM_SYSKEYUP);
 
+    if (pressed || released) && matches!(kb.vkCode, VK_SHIFT | VK_LSHIFT | VK_RSHIFT) {
+        state.shift_held.store(pressed, Ordering::Relaxed);
+    }
+
     if (pressed || released)
         && state
             .panic_detector
             .on_key(kb.vkCode, pressed, u64::from(kb.time))
     {
         state.forwarding_active.store(false, Ordering::Release);
+        state.overlay_active.store(false, Ordering::Release);
         let _ = state.events_tx.try_send(CapturedInputEvent::PanicReclaim);
         // SAFETY: Forward panic key release/state cleanly to local OS.
         return unsafe { CallNextHookEx(None, code, wparam, lparam) };
+    }
+
+    if state.overlay_active.load(Ordering::Acquire) && (pressed || released) {
+        let shift_held = state.shift_held.load(Ordering::Relaxed);
+        if let OverlayKeyAction::Emit(ev) = classify_overlay_key(kb.vkCode, pressed, shift_held) {
+            if matches!(
+                ev,
+                CapturedInputEvent::OverlayCommit | CapturedInputEvent::OverlayCancel
+            ) {
+                state.overlay_active.store(false, Ordering::Release);
+            }
+            let _ = state.events_tx.try_send(ev);
+        }
+        return WindowsInputCapture::swallow_result();
     }
 
     if state.config.swallow_alt_tab
@@ -342,6 +377,7 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
             .try_send(CapturedInputEvent::OverlayTrigger)
             .is_ok()
     {
+        state.overlay_active.store(true, Ordering::Release);
         return WindowsInputCapture::swallow_result();
     }
 

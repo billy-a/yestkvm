@@ -2581,12 +2581,14 @@ name = "kvm-cli"
 version = "0.1.0"
 dependencies = [
  "kvm-ipc",
+ "tokio",
 ]
 
 [[package]]
 name = "kvm-core"
 version = "0.1.0"
 dependencies = [
+ "nucleo-matcher",
  "serde",
 ]
 
@@ -2651,6 +2653,8 @@ dependencies = [
  "kvm-proto",
  "serde",
  "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
 ]
 
 [[package]]
@@ -2676,8 +2680,13 @@ version = "0.1.0"
 dependencies = [
  "kvm-core",
  "kvm-ipc",
+ "raw-window-handle",
  "slint",
  "slint-build",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "windows 0.101.0",
  "winresource",
 ]
 
@@ -2685,7 +2694,9 @@ dependencies = [
 name = "kvm-window-mgr"
 version = "0.1.0"
 dependencies = [
+ "flume",
  "kvm-core",
+ "sha2",
  "thiserror 2.0.21",
  "windows 0.101.0",
 ]
@@ -3069,6 +3080,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "nucleo-matcher"
+version = "0.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bf33f538733d1a5a3494b836ba913207f14d9d4a1d3cd67030c5061bdd2cac85"
+dependencies = [
+ "memchr",
+ "unicode-segmentation",
 ]
 
 [[package]]
@@ -4395,6 +4416,7 @@ dependencies = [
  "i-slint-renderer-software",
  "once_cell",
  "pin-weak",
+ "raw-window-handle",
  "slint-macros",
  "vtable",
 ]

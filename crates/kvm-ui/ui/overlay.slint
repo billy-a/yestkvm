@@ -3,6 +3,8 @@ export struct WindowEntry {
     title: string,
     peer-name: string,
     uipi-protected: bool,
+    icon: image,
+    has-icon: bool,
 }
 
 export component UnifiedOverlay inherits Window {
@@ -16,6 +18,7 @@ export component UnifiedOverlay inherits Window {
     in property <string> search-query: "";
     in property <[WindowEntry]> entries: [];
     in-out property <int> selected-index: 0;
+    in property <string> latency-text: "";
 
     callback item-activated(int);
     callback cancelled();
@@ -35,7 +38,6 @@ export component UnifiedOverlay inherits Window {
                 padding-left: 12px;
                 padding-right: 12px;
                 spacing: 8px;
-                alignment: start;
 
                 Text {
                     text: "ALT+TAB";
@@ -46,9 +48,18 @@ export component UnifiedOverlay inherits Window {
                 }
 
                 Text {
+                    horizontal-stretch: 1;
                     text: root.search-query == "" ? "Type to filter windows across paired PCs..." : root.search-query;
                     color: root.search-query == "" ? #a8a29e : #fafaf9;
                     font-size: 14px;
+                    vertical-alignment: center;
+                }
+
+                if root.latency-text != "": Text {
+                    text: root.latency-text;
+                    color: #34d399;
+                    font-size: 11px;
+                    font-weight: 600;
                     vertical-alignment: center;
                 }
             }
@@ -76,6 +87,29 @@ export component UnifiedOverlay inherits Window {
                     padding-left: 12px;
                     padding-right: 12px;
                     spacing: 10px;
+
+                    if entry.has-icon: Image {
+                        source: entry.icon;
+                        width: 28px;
+                        height: 28px;
+                        image-fit: contain;
+                    }
+
+                    if !entry.has-icon: Rectangle {
+                        width: 28px;
+                        height: 28px;
+                        border-radius: 6px;
+                        background: #44403c;
+
+                        Text {
+                            text: "W";
+                            color: #e7e5e4;
+                            font-size: 12px;
+                            font-weight: 700;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
 
                     VerticalLayout {
                         alignment: center;

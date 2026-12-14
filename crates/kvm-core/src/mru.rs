@@ -1,4 +1,6 @@
 use crate::types::{PeerId, WindowId, WindowInfo};
+use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
+use nucleo_matcher::{Config, Matcher, Utf32Str};
 use std::collections::HashMap;
 
 /// Aggregates active windows across all paired peers in Most-Recently-Used (MRU) order.
@@ -40,31 +42,35 @@ impl UnifiedWindowAggregator {
         self.windows.is_empty()
     }
 
-    /// Returns MRU-sorted windows matching an optional case-insensitive filter string.
+    /// Returns MRU-sorted windows matching an optional fuzzy query via `nucleo-matcher`.
     ///
-    /// Direct substring hits rank above subsequence matches, keeping MRU order within ties.
+    /// Empty queries return pure MRU order (`last_active_ms` descending). Non-empty queries
+    /// rank by fuzzy match score descending, breaking ties by MRU timestamp.
     pub fn query(&self, filter: &str) -> Vec<&WindowInfo> {
-        let needle = filter.trim().to_ascii_lowercase();
-        let mut scored: Vec<(u8, &WindowInfo)> = self
+        let needle = filter.trim();
+        if needle.is_empty() {
+            let mut all: Vec<&WindowInfo> = self.windows.values().collect();
+            all.sort_by(|a, b| {
+                b.last_active_ms
+                    .cmp(&a.last_active_ms)
+                    .then_with(|| a.peer_id.cmp(&b.peer_id))
+                    .then_with(|| a.window_id.cmp(&b.window_id))
+            });
+            return all;
+        }
+
+        let pattern = Pattern::parse(needle, CaseMatching::Smart, Normalization::Smart);
+        let mut matcher = Matcher::new(Config::DEFAULT);
+        let mut utf32_buf = Vec::new();
+
+        let mut scored: Vec<(u32, &WindowInfo)> = self
             .windows
             .values()
             .filter_map(|win| {
-                if needle.is_empty() {
-                    return Some((2, win));
-                }
-                let haystack = format!(
-                    "{} {} {}",
-                    win.title.to_ascii_lowercase(),
-                    win.app_name.to_ascii_lowercase(),
-                    win.peer_name.to_ascii_lowercase()
-                );
-                if haystack.contains(&needle) {
-                    Some((2, win))
-                } else if is_subsequence(&needle, &haystack) {
-                    Some((1, win))
-                } else {
-                    None
-                }
+                let haystack = format!("{} {} {}", win.title, win.app_name, win.peer_name);
+                utf32_buf.clear();
+                let hay = Utf32Str::new(&haystack, &mut utf32_buf);
+                pattern.score(hay, &mut matcher).map(|score| (score, win))
             })
             .collect();
 
@@ -80,18 +86,86 @@ impl UnifiedWindowAggregator {
     }
 }
 
-fn is_subsequence(needle: &str, haystack: &str) -> bool {
-    let mut chars = needle.chars();
-    let Some(mut target) = chars.next() else {
-        return true;
-    };
-    for ch in haystack.chars() {
-        if ch == target {
-            match chars.next() {
-                Some(next) => target = next,
-                None => return true,
-            }
+/// Deterministic state machine tracking the active Unified Alt+Tab overlay session.
+#[derive(Clone, Debug, Default)]
+pub struct OverlaySessionState {
+    pub active: bool,
+    pub query: String,
+    pub selected_index: usize,
+    pub visible_windows: Vec<WindowInfo>,
+}
+
+impl OverlaySessionState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Opens the overlay with `windows`, pre-selecting index `1` when >= 2 windows exist
+    /// (matching standard `Alt+Tab` behavior to target the previous active window).
+    pub fn open(&mut self, aggregator: &UnifiedWindowAggregator) {
+        self.active = true;
+        self.query.clear();
+        self.visible_windows = aggregator.query("").into_iter().cloned().collect();
+        self.selected_index = if self.visible_windows.len() >= 2 {
+            1
+        } else {
+            0
+        };
+    }
+
+    /// Moves selection forward or backward with wrap-around.
+    pub fn navigate(&mut self, backward: bool) {
+        let len = self.visible_windows.len();
+        if len == 0 {
+            self.selected_index = 0;
+            return;
+        }
+        if backward {
+            self.selected_index = if self.selected_index == 0 {
+                len - 1
+            } else {
+                self.selected_index - 1
+            };
+        } else {
+            self.selected_index = (self.selected_index + 1) % len;
         }
     }
-    false
+
+    /// Appends a character to the live fuzzy filter and refreshes visible results.
+    pub fn push_char(&mut self, ch: char, aggregator: &UnifiedWindowAggregator) {
+        self.query.push(ch);
+        self.refresh_query(aggregator);
+    }
+
+    /// Removes the last character from the fuzzy filter and refreshes visible results.
+    pub fn backspace(&mut self, aggregator: &UnifiedWindowAggregator) {
+        self.query.pop();
+        self.refresh_query(aggregator);
+    }
+
+    /// Re-evaluates the current filter against updated MRU window snapshots.
+    pub fn refresh_query(&mut self, aggregator: &UnifiedWindowAggregator) {
+        self.visible_windows = aggregator.query(&self.query).into_iter().cloned().collect();
+        self.selected_index = 0;
+    }
+
+    /// Returns the currently highlighted window entry, if any.
+    pub fn selected(&self) -> Option<&WindowInfo> {
+        self.visible_windows.get(self.selected_index)
+    }
+
+    /// Commits selection, resets the overlay state, and returns the chosen window.
+    pub fn commit(&mut self) -> Option<WindowInfo> {
+        let chosen = self.selected().cloned();
+        self.cancel();
+        chosen
+    }
+
+    /// Dismisses the overlay without switching focus.
+    pub fn cancel(&mut self) {
+        self.active = false;
+        self.query.clear();
+        self.selected_index = 0;
+        self.visible_windows.clear();
+    }
 }

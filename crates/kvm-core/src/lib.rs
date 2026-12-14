@@ -6,7 +6,7 @@ pub mod types;
 
 pub use coalescer::{CoalescedDelta, LockFreeDeltaCoalescer, NetworkQuality};
 pub use modifiers::{ModifierKey, ModifierState};
-pub use mru::UnifiedWindowAggregator;
+pub use mru::{OverlaySessionState, UnifiedWindowAggregator};
 pub use topology::{EdgeTransition, MonitorLink, MonitorTopology, map_edge_coordinates};
 pub use types::{DpiScale, KvmState, MonitorRect, PeerId, ScreenEdge, WindowId, WindowInfo};
 
@@ -135,5 +135,69 @@ mod tests {
         let filtered = agg.query("coal");
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].app_name, "VS Code");
+
+        let fuzzy_pr = agg.query("pr42");
+        assert_eq!(fuzzy_pr.len(), 1);
+        assert_eq!(fuzzy_pr[0].window_id, WindowId(20));
+
+        let fuzzy_multi = agg.query("vsc coal");
+        assert_eq!(fuzzy_multi.len(), 1);
+        assert_eq!(fuzzy_multi[0].window_id, WindowId(10));
+    }
+
+    #[test]
+    fn overlay_session_state_lifecycle_and_navigation() {
+        let p1 = peer(1);
+        let p2 = peer(2);
+        let mut agg = UnifiedWindowAggregator::new();
+        agg.replace_peer_windows(
+            p1,
+            vec![WindowInfo {
+                peer_id: p1,
+                peer_name: "PC-1".into(),
+                window_id: WindowId(1),
+                app_name: "Terminal".into(),
+                title: "cargo test".into(),
+                icon_hash: None,
+                is_elevated: false,
+                last_active_ms: 500,
+            }],
+        );
+        agg.replace_peer_windows(
+            p2,
+            vec![WindowInfo {
+                peer_id: p2,
+                peer_name: "PC-2".into(),
+                window_id: WindowId(2),
+                app_name: "Chrome".into(),
+                title: "Pull Request #42".into(),
+                icon_hash: None,
+                is_elevated: false,
+                last_active_ms: 200,
+            }],
+        );
+
+        let mut overlay = OverlaySessionState::new();
+        overlay.open(&agg);
+        assert!(overlay.active);
+        // Defaults to index 1 (previous MRU window) when >= 2 windows exist.
+        assert_eq!(overlay.selected().unwrap().window_id, WindowId(2));
+
+        overlay.navigate(false);
+        assert_eq!(overlay.selected().unwrap().window_id, WindowId(1));
+
+        overlay.navigate(true);
+        assert_eq!(overlay.selected().unwrap().window_id, WindowId(2));
+
+        overlay.push_char('t', &agg);
+        overlay.push_char('e', &agg);
+        overlay.push_char('r', &agg);
+        overlay.push_char('m', &agg);
+        assert_eq!(overlay.selected().unwrap().app_name, "Terminal");
+
+        let committed = overlay.commit().unwrap();
+        assert_eq!(committed.window_id, WindowId(1));
+        assert!(!overlay.active);
+        assert!(overlay.visible_windows.is_empty());
     }
 }

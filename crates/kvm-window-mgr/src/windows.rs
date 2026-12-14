@@ -1,46 +1,872 @@
-//! Windows window manager backend stub (Phase 1B).
-//!
-//! Planned Win32 implementation:
-//! - Event-driven updates via `SetWinEventHook` + 4-layer `EnumWindows` filtering
-//!   (`IsWindowVisible`, root-owner/last-active-popup chain, `!WS_EX_TOOLWINDOW`,
-//!   `DwmGetWindowAttribute(DWMWA_CLOAKED) == 0`).
-//! - Freeze-proof icon extraction via `SendMessageTimeoutW` -> `GetClassLongPtrW` -> `SHGetFileInfoW`.
-//! - Reliable foreground escalation (`ShowWindow(SW_RESTORE)` + `AttachThreadInput` +
-//!   `BringWindowToTop` + `SetForegroundWindow`) with UIPI elevation detection.
+//! Windows window manager backend (`EnumWindows` 4-layer filter, freeze-proof icon
+//! extraction, `SetForegroundWindow` escalation, UIPI detection, and `SetWinEventHook` watcher).
 
-use crate::{FocusResult, IconBitmap, WindowManager, WindowMgrError};
-use kvm_core::{WindowId, WindowInfo};
-use windows::Win32::Foundation::HWND;
+use crate::{
+    AltTabCandidateFlags, FocusResult, IconBitmap, WindowChangeEvent, WindowManager,
+    WindowMgrError, bgra_to_rgba_scaled, passes_alt_tab_filter,
+};
+use kvm_core::{PeerId, WindowId, WindowInfo};
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{SystemTime, UNIX_EPOCH};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_ACCESS_DENIED, HANDLE, HWND, LPARAM, RECT, WPARAM,
+};
+use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+use windows::Win32::Graphics::Gdi::{
+    BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, DeleteObject, GetDC, GetDIBits,
+    GetObjectW, HBITMAP, HDC, ReleaseDC,
+};
+use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
+use windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES;
+use windows::Win32::System::Threading::{
+    AttachThreadInput, GetCurrentProcess, GetCurrentThreadId, OpenProcess, OpenProcessToken,
+    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+};
+use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
+use windows::Win32::UI::Shell::{SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGetFileInfoW};
+use windows::Win32::UI::WindowsAndMessaging::{
+    ASFW_ANY, AllowSetForegroundWindow, BringWindowToTop, DestroyIcon, DispatchMessageW,
+    EnumWindows, GA_ROOTOWNER, GCLP_HICON, GCLP_HICONSM, GWL_EXSTYLE, GetAncestor,
+    GetClassLongPtrW, GetForegroundWindow, GetIconInfo, GetLastActivePopup, GetMessageW,
+    GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, HICON, ICON_BIG,
+    ICON_SMALL, ICON_SMALL2, ICONINFO, IsIconic, IsWindow, IsWindowVisible, MSG,
+    PostThreadMessageW, SMTO_ABORTIFHUNG, SW_RESTORE, SendMessageTimeoutW, SetForegroundWindow,
+    ShowWindow, TranslateMessage, WM_GETICON, WM_QUIT, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW,
+};
+use windows::core::{BOOL, PCWSTR, PWSTR};
 
-#[derive(Default)]
-pub struct WindowsWindowManager;
+const ICON_TIMEOUT_MS: u32 = 50;
+const ICON_TARGET_SIZE: u32 = 32;
+
+const EVENT_SYSTEM_FOREGROUND: u32 = 0x0003;
+const EVENT_OBJECT_CREATE: u32 = 0x8000;
+const EVENT_OBJECT_DESTROY: u32 = 0x8001;
+const EVENT_OBJECT_SHOW: u32 = 0x8002;
+const EVENT_OBJECT_HIDE: u32 = 0x8003;
+const EVENT_OBJECT_NAMECHANGE: u32 = 0x800C;
+const WINEVENT_OUTOFCONTEXT: u32 = 0x0000;
+const WINEVENT_SKIPOWNPROCESS: u32 = 0x0002;
+
+struct HandleGuard(HANDLE);
+impl Drop for HandleGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            // SAFETY: Valid Win32 `HANDLE` owned by this scope.
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+struct GdiObjGuard(HBITMAP);
+impl Drop for GdiObjGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            // SAFETY: Valid `HBITMAP` returned by `GetIconInfo`.
+            unsafe {
+                let _ = DeleteObject(self.0.into());
+            }
+        }
+    }
+}
+
+struct DcGuard(HDC);
+impl Drop for DcGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            // SAFETY: Releases screen DC acquired via `GetDC(None)`.
+            unsafe {
+                let _ = ReleaseDC(None, self.0);
+            }
+        }
+    }
+}
+
+struct OwnedIconGuard(HICON);
+impl Drop for OwnedIconGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            // SAFETY: Only called on owned `HICON` handles created by `SHGetFileInfoW`.
+            unsafe {
+                let _ = DestroyIcon(self.0);
+            }
+        }
+    }
+}
+
+struct ThreadAttachGuard {
+    fg_tid: u32,
+    cur_tid: u32,
+    attached: bool,
+}
+
+impl Drop for ThreadAttachGuard {
+    fn drop(&mut self) {
+        if self.attached {
+            // SAFETY: Detaches previously attached thread input queues.
+            unsafe {
+                let _ = AttachThreadInput(self.fg_tid, self.cur_tid, false);
+            }
+        }
+    }
+}
+
+/// Win32 Alt+Tab window enumerator, freeze-proof icon extractor, and foreground focuser.
+pub struct WindowsWindowManager {
+    local_peer_id: PeerId,
+    local_peer_name: String,
+    mru_timestamps: Mutex<HashMap<WindowId, u64>>,
+    mru_seq: AtomicU64,
+    current_elevated: bool,
+}
 
 impl WindowsWindowManager {
-    pub fn new() -> Self {
-        Self
+    pub fn new(local_peer_id: PeerId, local_peer_name: impl Into<String>) -> Self {
+        Self {
+            local_peer_id,
+            local_peer_name: local_peer_name.into(),
+            mru_timestamps: Mutex::new(HashMap::new()),
+            mru_seq: AtomicU64::new(epoch_millis_now()),
+            current_elevated: is_current_process_elevated(),
+        }
     }
 
     pub const fn to_hwnd(window_id: WindowId) -> HWND {
         HWND(window_id.0 as usize as *mut core::ffi::c_void)
     }
+
+    pub fn from_hwnd(hwnd: HWND) -> WindowId {
+        WindowId(hwnd.0 as usize as u64)
+    }
+
+    /// Updates local MRU ordering timestamp when foreground focus changes.
+    pub fn note_foreground(&self, window_id: WindowId) {
+        let ts = self.next_mru_timestamp();
+        if let Ok(mut map) = self.mru_timestamps.lock() {
+            map.insert(window_id, ts);
+        }
+    }
+
+    fn next_mru_timestamp(&self) -> u64 {
+        let now = epoch_millis_now();
+        let mut prev = self.mru_seq.load(Ordering::Relaxed);
+        loop {
+            let next = now.max(prev + 1);
+            match self.mru_seq.compare_exchange_weak(
+                prev,
+                next,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return next,
+                Err(actual) => prev = actual,
+            }
+        }
+    }
+}
+
+impl Default for WindowsWindowManager {
+    fn default() -> Self {
+        let host = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows-PC".into());
+        Self::new(PeerId::from_bytes([0u8; 32]), host)
+    }
 }
 
 impl WindowManager for WindowsWindowManager {
     fn list_windows(&self) -> Result<Vec<WindowInfo>, WindowMgrError> {
-        Err(WindowMgrError::Backend(
-            "Windows EnumWindows + DWMWA_CLOAKED enumeration lands in Phase 1B".into(),
-        ))
+        let mut raw_hwnds: Vec<HWND> = Vec::new();
+        let ctx_ptr: *mut Vec<HWND> = &raw mut raw_hwnds;
+        // SAFETY: `ctx_ptr` remains valid for the synchronous duration of `EnumWindows`.
+        let _ = unsafe { EnumWindows(Some(enum_windows_proc), LPARAM(ctx_ptr as isize)) };
+
+        // SAFETY: Reads active foreground window handle.
+        let fg_hwnd = unsafe { GetForegroundWindow() };
+        let fg_id = (!fg_hwnd.is_invalid()).then(|| Self::from_hwnd(fg_hwnd));
+        if let Some(id) = fg_id {
+            self.note_foreground(id);
+        }
+
+        let mut results = Vec::new();
+        let mut mru_map = self
+            .mru_timestamps
+            .lock()
+            .map_err(|_| WindowMgrError::Backend("MRU map mutex poisoned".into()))?;
+
+        let fallback_base = mru_map.values().copied().max().unwrap_or(1);
+
+        for (order_idx, hwnd) in raw_hwnds.into_iter().enumerate() {
+            let Some((title, app_name, is_elevated)) = inspect_alt_tab_candidate(hwnd) else {
+                continue;
+            };
+            let window_id = Self::from_hwnd(hwnd);
+            let ts = *mru_map.entry(window_id).or_insert_with(|| {
+                fallback_base.saturating_sub((order_idx as u64).saturating_add(1))
+            });
+
+            results.push(WindowInfo {
+                peer_id: self.local_peer_id,
+                peer_name: self.local_peer_name.clone(),
+                window_id,
+                app_name,
+                title,
+                icon_hash: None,
+                is_elevated,
+                last_active_ms: ts,
+            });
+        }
+
+        // Prune closed windows from the MRU cache.
+        mru_map.retain(|id, _| results.iter().any(|w| w.window_id == *id));
+
+        Ok(results)
     }
 
-    fn extract_icon(&self, _window_id: WindowId) -> Result<Option<IconBitmap>, WindowMgrError> {
-        Err(WindowMgrError::Backend(
-            "Windows SendMessageTimeoutW icon extraction lands in Phase 1B".into(),
-        ))
+    fn extract_icon(&self, window_id: WindowId) -> Result<Option<IconBitmap>, WindowMgrError> {
+        let hwnd = Self::to_hwnd(window_id);
+        // SAFETY: Checks window handle validity before sending icon timeout query.
+        if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+            return Ok(None);
+        }
+
+        if let Some(borrowed) = query_borrowed_window_icon(hwnd)
+            && let Some(bmp) = extract_hicon_bitmap(borrowed)
+        {
+            return Ok(Some(bmp));
+        }
+
+        if let Some((exe_path, _)) = query_window_process_info(hwnd)
+            && let Some(owned) = extract_exe_shell_icon(&exe_path)
+        {
+            return Ok(extract_hicon_bitmap(owned.0));
+        }
+
+        Ok(None)
     }
 
-    fn focus_window(&self, _window_id: WindowId) -> Result<FocusResult, WindowMgrError> {
-        Err(WindowMgrError::Backend(
-            "Windows SetForegroundWindow escalation lands in Phase 1B".into(),
-        ))
+    fn focus_window(&self, window_id: WindowId) -> Result<FocusResult, WindowMgrError> {
+        let hwnd = Self::to_hwnd(window_id);
+        // SAFETY: Validates target window exists.
+        if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+            return Ok(FocusResult::NotFound);
+        }
+
+        let target_elevated = query_window_process_info(hwnd).is_some_and(|(_, elev)| elev);
+        if target_elevated && !self.current_elevated {
+            return Ok(FocusResult::ElevatedDenied);
+        }
+
+        // SAFETY: Restores minimized windows before foreground activation.
+        if unsafe { IsIconic(hwnd) }.as_bool() {
+            // SAFETY: Valid `HWND` verified by `IsWindow`.
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            }
+        }
+
+        // SAFETY: Best-effort hint allowing background foreground switches.
+        unsafe {
+            let _ = AllowSetForegroundWindow(ASFW_ANY);
+        }
+
+        // SAFETY: Reads foreground window and thread IDs to attach input queues temporarily.
+        let fg_hwnd = unsafe { GetForegroundWindow() };
+        let fg_tid = if !fg_hwnd.is_invalid() {
+            // SAFETY: Valid foreground `HWND`.
+            unsafe { GetWindowThreadProcessId(fg_hwnd, None) }
+        } else {
+            0
+        };
+        // SAFETY: Reads current thread ID.
+        let cur_tid = unsafe { GetCurrentThreadId() };
+
+        let attached = if fg_tid != 0 && fg_tid != cur_tid {
+            // SAFETY: Temporarily attaches current thread input queue to foreground thread.
+            unsafe { AttachThreadInput(fg_tid, cur_tid, true) }.as_bool()
+        } else {
+            false
+        };
+        let _attach_guard = ThreadAttachGuard {
+            fg_tid,
+            cur_tid,
+            attached,
+        };
+
+        // SAFETY: Escalates z-order and foreground activation while queues are attached.
+        let brought = unsafe { BringWindowToTop(hwnd) }.is_ok();
+        // SAFETY: Valid `HWND`.
+        let set_fg = unsafe { SetForegroundWindow(hwnd) }.as_bool();
+        // SAFETY: Reads current foreground window to verify activation succeeded.
+        let now_fg = unsafe { GetForegroundWindow() } == hwnd;
+
+        if now_fg || set_fg || brought {
+            self.note_foreground(window_id);
+            Ok(FocusResult::Focused)
+        } else if target_elevated {
+            Ok(FocusResult::ElevatedDenied)
+        } else {
+            Ok(FocusResult::NotFound)
+        }
+    }
+
+    fn window_center(&self, window_id: WindowId) -> Result<Option<(i32, i32)>, WindowMgrError> {
+        let hwnd = Self::to_hwnd(window_id);
+        let mut rect = RECT::default();
+        // SAFETY: Checks valid `HWND` and writes screen coordinates into `rect`.
+        if unsafe { IsWindow(Some(hwnd)) }.as_bool()
+            && unsafe { GetWindowRect(hwnd, &mut rect) }.is_ok()
+        {
+            let cx = rect.left + (rect.right - rect.left) / 2;
+            let cy = rect.top + (rect.bottom - rect.top) / 2;
+            return Ok(Some((cx, cy)));
+        }
+        Ok(None)
+    }
+}
+
+unsafe extern "system" fn enum_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let vec_ptr = lparam.0 as *mut Vec<HWND>;
+    if !vec_ptr.is_null() {
+        // SAFETY: `vec_ptr` points to a valid `Vec<HWND>` on `list_windows`'s stack frame.
+        unsafe { (*vec_ptr).push(hwnd) };
+    }
+    BOOL(1)
+}
+
+fn inspect_alt_tab_candidate(hwnd: HWND) -> Option<(String, String, bool)> {
+    // Layer 1: Visibility & non-empty window title.
+    // SAFETY: `IsWindowVisible` is safe for any enumerated `HWND`.
+    if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
+        return None;
+    }
+
+    let title = read_window_title(hwnd);
+    if title.is_empty() {
+        return None;
+    }
+
+    // Layer 2: Root owner / last active popup chain.
+    // SAFETY: Walks owner -> last visible active popup per standard Windows Alt+Tab rules.
+    let matches_root_popup = unsafe {
+        let mut walk = GetAncestor(hwnd, GA_ROOTOWNER);
+        let mut tries = 0u32;
+        while tries < 32 {
+            let popup = GetLastActivePopup(walk);
+            if popup.is_invalid() || popup == walk {
+                break;
+            }
+            if IsWindowVisible(popup).as_bool() {
+                walk = popup;
+                break;
+            }
+            walk = popup;
+            tries += 1;
+        }
+        walk == hwnd
+    };
+
+    // Layer 3: Extended window style (exclude tool windows & non-activating overlays).
+    // SAFETY: Reads window extended style bits.
+    let ex_style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
+    let is_tool_window = (ex_style & WS_EX_TOOLWINDOW.0 as isize) != 0;
+    let is_app_window = (ex_style & WS_EX_APPWINDOW.0 as isize) != 0;
+    let is_no_activate = (ex_style & WS_EX_NOACTIVATE.0 as isize) != 0;
+
+    // Layer 4: DWM cloaking (filters hidden UWP `ApplicationFrameWindow` & other Virtual Desktops).
+    let mut cloaked: u32 = 0;
+    // SAFETY: Writes 4-byte `u32` into `cloaked`.
+    let dwm_ok = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            (&raw mut cloaked).cast(),
+            std::mem::size_of::<u32>() as u32,
+        )
+    }
+    .is_ok();
+    if !dwm_ok {
+        cloaked = 0;
+    }
+
+    let flags = AltTabCandidateFlags {
+        visible: true,
+        has_title: true,
+        matches_root_popup,
+        is_tool_window,
+        is_app_window,
+        is_no_activate,
+        cloaked,
+    };
+    if !passes_alt_tab_filter(flags) {
+        return None;
+    }
+
+    let (app_name, is_elevated) = match query_window_process_info(hwnd) {
+        Some((exe_path, elev)) => (exe_stem_or_default(&exe_path), elev),
+        None => ("System".into(), false),
+    };
+
+    Some((title, app_name, is_elevated))
+}
+
+fn read_window_title(hwnd: HWND) -> String {
+    let mut buf = [0u16; 512];
+    // SAFETY: Writes UTF-16 title bounded by `buf.len()`.
+    let len = unsafe { GetWindowTextW(hwnd, &mut buf) };
+    if len <= 0 {
+        return String::new();
+    }
+    String::from_utf16_lossy(&buf[..len as usize])
+        .trim()
+        .to_string()
+}
+
+fn exe_stem_or_default(exe_path: &str) -> String {
+    Path::new(exe_path)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Application")
+        .to_string()
+}
+
+fn query_window_process_info(hwnd: HWND) -> Option<(String, bool)> {
+    let mut pid = 0u32;
+    // SAFETY: Queries owning process ID.
+    unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    }
+    if pid == 0 {
+        return None;
+    }
+
+    // SAFETY: Opens limited query handle to inspect exe path and elevation token.
+    let proc_res = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) };
+    let proc_handle = match proc_res {
+        Ok(h) => HandleGuard(h),
+        Err(err) => {
+            if err.code() == ERROR_ACCESS_DENIED.to_hresult() {
+                return Some(("ElevatedApp".into(), true));
+            }
+            return None;
+        }
+    };
+
+    let mut path_buf = [0u16; 520];
+    let mut path_len = path_buf.len() as u32;
+    // SAFETY: Queries Win32 image path into `path_buf`.
+    let exe_path = if unsafe {
+        QueryFullProcessImageNameW(
+            proc_handle.0,
+            PROCESS_NAME_WIN32,
+            PWSTR(path_buf.as_mut_ptr()),
+            &mut path_len,
+        )
+    }
+    .is_ok()
+    {
+        String::from_utf16_lossy(&path_buf[..path_len as usize])
+    } else {
+        String::new()
+    };
+
+    let elevated = is_process_handle_elevated(proc_handle.0).unwrap_or(false);
+    Some((exe_path, elevated))
+}
+
+fn is_current_process_elevated() -> bool {
+    // SAFETY: Returns pseudo-handle to current process (does not require `CloseHandle`).
+    let current = unsafe { GetCurrentProcess() };
+    is_process_handle_elevated(current).unwrap_or(false)
+}
+
+fn is_process_handle_elevated(proc_handle: HANDLE) -> Option<bool> {
+    let mut token = HANDLE::default();
+    // SAFETY: Opens process token for elevation query.
+    if unsafe { OpenProcessToken(proc_handle, TOKEN_QUERY, &mut token) }.is_err() {
+        return None;
+    }
+    let _token_guard = HandleGuard(token);
+
+    let mut elevation = TOKEN_ELEVATION::default();
+    let mut ret_len = 0u32;
+    // SAFETY: Reads `TOKEN_ELEVATION` struct from `GetTokenInformation`.
+    if unsafe {
+        GetTokenInformation(
+            token,
+            TokenElevation,
+            Some((&raw mut elevation).cast()),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut ret_len,
+        )
+    }
+    .is_ok()
+    {
+        Some(elevation.TokenIsElevated != 0)
+    } else {
+        None
+    }
+}
+
+fn query_borrowed_window_icon(hwnd: HWND) -> Option<HICON> {
+    // Freeze-proof icon query: ALWAYS `SendMessageTimeoutW` (`SMTO_ABORTIFHUNG`, 50 ms), never `SendMessageW`.
+    for icon_kind in [ICON_BIG, ICON_SMALL2, ICON_SMALL] {
+        let mut result: usize = 0;
+        // SAFETY: Timeout-bounded icon message to `hwnd`.
+        let ok = unsafe {
+            SendMessageTimeoutW(
+                hwnd,
+                WM_GETICON,
+                WPARAM(icon_kind as usize),
+                LPARAM(0),
+                SMTO_ABORTIFHUNG,
+                ICON_TIMEOUT_MS,
+                Some(&mut result),
+            )
+        };
+        if ok.0 != 0 && result != 0 {
+            return Some(HICON(result as *mut core::ffi::c_void));
+        }
+    }
+
+    for index in [GCLP_HICON, GCLP_HICONSM] {
+        // SAFETY: Reads window class icon handle.
+        let val = unsafe { GetClassLongPtrW(hwnd, index) };
+        if val != 0 {
+            return Some(HICON(val as *mut core::ffi::c_void));
+        }
+    }
+
+    None
+}
+
+fn extract_exe_shell_icon(exe_path: &str) -> Option<OwnedIconGuard> {
+    if exe_path.is_empty() {
+        return None;
+    }
+    let wide: Vec<u16> = exe_path.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut shfi = SHFILEINFOW::default();
+    // SAFETY: Reads large icon handle from executable file on disk.
+    let res = unsafe {
+        SHGetFileInfoW(
+            PCWSTR(wide.as_ptr()),
+            FILE_FLAGS_AND_ATTRIBUTES(0),
+            Some(&mut shfi),
+            std::mem::size_of::<SHFILEINFOW>() as u32,
+            SHGFI_ICON | SHGFI_LARGEICON,
+        )
+    };
+    if res != 0 && !shfi.hIcon.is_invalid() {
+        Some(OwnedIconGuard(shfi.hIcon))
+    } else {
+        None
+    }
+}
+
+fn extract_hicon_bitmap(hicon: HICON) -> Option<IconBitmap> {
+    let mut icon_info = ICONINFO::default();
+    // SAFETY: Extracts color/mask bitmaps from valid `HICON`.
+    if unsafe { GetIconInfo(hicon, &mut icon_info) }.is_err() {
+        return None;
+    }
+    let _color_guard = GdiObjGuard(icon_info.hbmColor);
+    let _mask_guard = GdiObjGuard(icon_info.hbmMask);
+
+    if icon_info.hbmColor.is_invalid() {
+        return None;
+    }
+
+    let mut bmp = BITMAP::default();
+    // SAFETY: Inspects bitmap dimensions for `hbmColor`.
+    let obj_bytes = unsafe {
+        GetObjectW(
+            icon_info.hbmColor.into(),
+            std::mem::size_of::<BITMAP>() as i32,
+            Some((&raw mut bmp).cast()),
+        )
+    };
+    if obj_bytes == 0 || bmp.bmWidth <= 0 || bmp.bmHeight <= 0 {
+        return None;
+    }
+
+    let width = bmp.bmWidth as u32;
+    let height = bmp.bmHeight as u32;
+    let dc_raw = unsafe { GetDC(None) };
+    if dc_raw.is_invalid() {
+        return None;
+    }
+    let _dc_guard = DcGuard(dc_raw);
+
+    let mut bi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: width as i32,
+            biHeight: -(height as i32), // top-down scanlines
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    let mut bgra = vec![0u8; (width * height * 4) as usize];
+    // SAFETY: Reads top-down 32bpp BGRA pixel data into `bgra`.
+    let scanlines = unsafe {
+        GetDIBits(
+            dc_raw,
+            icon_info.hbmColor,
+            0,
+            height,
+            Some(bgra.as_mut_ptr().cast()),
+            &mut bi,
+            DIB_RGB_COLORS,
+        )
+    };
+    if scanlines == 0 {
+        return None;
+    }
+
+    // Legacy 24-bit color icons have zeroed alpha bytes; restore opacity from `hbmMask` when needed.
+    if bgra.as_chunks::<4>().0.iter().all(|px| px[3] == 0) {
+        if !icon_info.hbmMask.is_invalid() {
+            let mut mask_bgra = vec![0u8; (width * height * 4) as usize];
+            // SAFETY: Reads monochrome mask expanded to 32bpp to determine transparent pixels.
+            let mask_lines = unsafe {
+                GetDIBits(
+                    dc_raw,
+                    icon_info.hbmMask,
+                    0,
+                    height,
+                    Some(mask_bgra.as_mut_ptr().cast()),
+                    &mut bi,
+                    DIB_RGB_COLORS,
+                )
+            };
+            if mask_lines != 0 {
+                for (px, m) in bgra
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(mask_bgra.as_chunks::<4>().0.iter())
+                {
+                    px[3] = if m[0] == 0 { 255 } else { 0 };
+                }
+            } else {
+                for px in bgra.as_chunks_mut::<4>().0 {
+                    px[3] = 255;
+                }
+            }
+        } else {
+            for px in bgra.as_chunks_mut::<4>().0 {
+                px[3] = 255;
+            }
+        }
+    }
+
+    bgra_to_rgba_scaled(&bgra, width, height, ICON_TARGET_SIZE)
+}
+
+fn epoch_millis_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+static WATCHER_TX: AtomicPtr<flume::Sender<WindowChangeEvent>> =
+    AtomicPtr::new(std::ptr::null_mut());
+
+/// Event-driven Win32 window change watcher (`SetWinEventHook` on a lightweight `GetMessageW` thread).
+pub struct WindowsWindowWatcher {
+    thread_id: Arc<AtomicU32>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl WindowsWindowWatcher {
+    pub fn start() -> Result<(Self, flume::Receiver<WindowChangeEvent>), WindowMgrError> {
+        let (tx, rx) = flume::unbounded();
+        let (init_tx, init_rx) = flume::bounded::<Result<(), String>>(1);
+        let thread_id = Arc::new(AtomicU32::new(0));
+        let tid_clone = Arc::clone(&thread_id);
+
+        let worker = std::thread::Builder::new()
+            .name("yestkvm-winevent-watcher".into())
+            .spawn(move || {
+                let boxed = Box::new(tx);
+                let ptr = Box::into_raw(boxed);
+                if WATCHER_TX
+                    .compare_exchange(
+                        std::ptr::null_mut(),
+                        ptr,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    )
+                    .is_err()
+                {
+                    // SAFETY: `ptr` was just created locally and never published.
+                    unsafe { drop(Box::from_raw(ptr)) };
+                    let _ = init_tx.send(Err("another WindowsWindowWatcher is active".into()));
+                    return;
+                }
+
+                // SAFETY: Installs out-of-context WinEvent hooks skipping own process.
+                let fg_hook = unsafe {
+                    SetWinEventHook(
+                        EVENT_SYSTEM_FOREGROUND,
+                        EVENT_SYSTEM_FOREGROUND,
+                        None,
+                        Some(win_event_proc),
+                        0,
+                        0,
+                        WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+                    )
+                };
+                let obj_hook = unsafe {
+                    SetWinEventHook(
+                        EVENT_OBJECT_CREATE,
+                        EVENT_OBJECT_NAMECHANGE,
+                        None,
+                        Some(win_event_proc),
+                        0,
+                        0,
+                        WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+                    )
+                };
+
+                struct WatcherHooks(HWINEVENTHOOK, HWINEVENTHOOK);
+                impl Drop for WatcherHooks {
+                    fn drop(&mut self) {
+                        // SAFETY: Unhooks both WinEvent hooks on exit.
+                        unsafe {
+                            if !self.0.is_invalid() {
+                                let _ = UnhookWinEvent(self.0);
+                            }
+                            if !self.1.is_invalid() {
+                                let _ = UnhookWinEvent(self.1);
+                            }
+                        }
+                    }
+                }
+                let _hooks = WatcherHooks(fg_hook, obj_hook);
+
+                // SAFETY: Reads current thread ID for `PostThreadMessageW(WM_QUIT)`.
+                let tid = unsafe { GetCurrentThreadId() };
+                tid_clone.store(tid, Ordering::Release);
+                let _ = init_tx.send(Ok(()));
+
+                let mut msg = MSG::default();
+                loop {
+                    // SAFETY: Blocking `GetMessageW` delivers `SetWinEventHook` callbacks.
+                    let status = unsafe { GetMessageW(&mut msg, None, 0, 0) };
+                    if status.0 <= 0 {
+                        break;
+                    }
+                    // SAFETY: Standard Win32 message dispatch.
+                    unsafe {
+                        let _ = TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                }
+
+                drop(_hooks);
+                WATCHER_TX.store(std::ptr::null_mut(), Ordering::Release);
+                // SAFETY: Hooks are unhooked and `WATCHER_TX` is null.
+                unsafe { drop(Box::from_raw(ptr)) };
+                tid_clone.store(0, Ordering::Release);
+            })
+            .map_err(|e| WindowMgrError::Backend(format!("spawn WinEvent watcher: {e}")))?;
+
+        match init_rx.recv() {
+            Ok(Ok(())) => Ok((
+                Self {
+                    thread_id,
+                    worker: Some(worker),
+                },
+                rx,
+            )),
+            Ok(Err(msg)) => {
+                let _ = worker.join();
+                Err(WindowMgrError::Backend(msg))
+            }
+            Err(_) => {
+                let _ = worker.join();
+                Err(WindowMgrError::Backend(
+                    "WinEvent watcher failed to initialize".into(),
+                ))
+            }
+        }
+    }
+
+    pub fn stop(&mut self) {
+        let tid = self.thread_id.swap(0, Ordering::AcqRel);
+        if tid != 0 {
+            // SAFETY: Signals blocking `GetMessageW` loop to exit.
+            unsafe {
+                let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0));
+            }
+        }
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+impl Drop for WindowsWindowWatcher {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+unsafe extern "system" fn win_event_proc(
+    _hook: HWINEVENTHOOK,
+    event: u32,
+    hwnd: HWND,
+    id_object: i32,
+    _id_child: i32,
+    _event_thread: u32,
+    _event_time: u32,
+) {
+    // `OBJID_WINDOW == 0`: ignore child/caret/scrollbar sub-object noise.
+    if id_object != 0 || hwnd.is_invalid() {
+        return;
+    }
+    let tx_ptr = WATCHER_TX.load(Ordering::Acquire);
+    if tx_ptr.is_null() {
+        return;
+    }
+    // SAFETY: `tx_ptr` lives until after `UnhookWinEvent` completes.
+    let tx = unsafe { &*tx_ptr };
+    if event == EVENT_SYSTEM_FOREGROUND {
+        let _ = tx.try_send(WindowChangeEvent::ForegroundChanged(
+            WindowsWindowManager::from_hwnd(hwnd),
+        ));
+    } else if matches!(
+        event,
+        EVENT_OBJECT_CREATE
+            | EVENT_OBJECT_DESTROY
+            | EVENT_OBJECT_SHOW
+            | EVENT_OBJECT_HIDE
+            | EVENT_OBJECT_NAMECHANGE
+    ) {
+        let _ = tx.try_send(WindowChangeEvent::WindowListChanged);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_window_manager_lists_without_hanging() {
+        let mgr = WindowsWindowManager::default();
+        let list = mgr.list_windows().expect("EnumWindows succeeds");
+        for win in list.iter().take(3) {
+            let _ = mgr.extract_icon(win.window_id);
+        }
     }
 }

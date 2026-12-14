@@ -76,5 +76,7 @@ pub trait InputCapture: Send {
 
     fn set_forwarding_active(&mut self, active: bool);
 
+    fn set_overlay_active(&mut self, _active: bool) {}
+
     fn stop(&mut self) -> Result<(), CaptureError>;
 }
