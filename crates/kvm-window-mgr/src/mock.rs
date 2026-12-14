@@ -8,8 +8,10 @@ use std::sync::Mutex;
 pub struct MockWindowManager {
     windows: Mutex<Vec<WindowInfo>>,
     icons: Mutex<HashMap<WindowId, IconBitmap>>,
+    thumbnails: Mutex<HashMap<WindowId, IconBitmap>>,
     centers: Mutex<HashMap<WindowId, (i32, i32)>>,
     monitors: Mutex<Vec<MonitorRect>>,
+    cursor: Mutex<Option<(i32, i32)>>,
 }
 
 impl MockWindowManager {
@@ -17,8 +19,10 @@ impl MockWindowManager {
         Self {
             windows: Mutex::new(initial),
             icons: Mutex::new(HashMap::new()),
+            thumbnails: Mutex::new(HashMap::new()),
             centers: Mutex::new(HashMap::new()),
             monitors: Mutex::new(Vec::new()),
+            cursor: Mutex::new(None),
         }
     }
 
@@ -27,6 +31,17 @@ impl MockWindowManager {
             .lock()
             .expect("mock icon mutex poisoned")
             .insert(window_id, icon);
+    }
+
+    pub fn set_thumbnail(&self, window_id: WindowId, thumb: IconBitmap) {
+        self.thumbnails
+            .lock()
+            .expect("mock thumbnail mutex poisoned")
+            .insert(window_id, thumb);
+    }
+
+    pub fn set_cursor_pos(&self, pos: Option<(i32, i32)>) {
+        *self.cursor.lock().expect("mock cursor mutex poisoned") = pos;
     }
 
     pub fn set_window_center(&self, window_id: WindowId, center: (i32, i32)) {
@@ -95,6 +110,24 @@ impl WindowManager for MockWindowManager {
             .expect("mock monitor mutex poisoned")
             .clone())
     }
+
+    fn capture_thumbnail(
+        &self,
+        window_id: WindowId,
+        _max_width: u32,
+        _max_height: u32,
+    ) -> Result<Option<IconBitmap>, WindowMgrError> {
+        Ok(self
+            .thumbnails
+            .lock()
+            .expect("mock thumbnail mutex poisoned")
+            .get(&window_id)
+            .cloned())
+    }
+
+    fn cursor_pos(&self) -> Option<(i32, i32)> {
+        *self.cursor.lock().expect("mock cursor mutex poisoned")
+    }
 }
 
 #[cfg(test)]
@@ -113,6 +146,7 @@ mod tests {
                 app_name: "Terminal".into(),
                 title: "cargo test".into(),
                 icon_hash: None,
+                thumbnail_hash: None,
                 is_elevated: false,
                 last_active_ms: 10,
             },
@@ -123,6 +157,7 @@ mod tests {
                 app_name: "TaskMgr".into(),
                 title: "Task Manager".into(),
                 icon_hash: None,
+                thumbnail_hash: None,
                 is_elevated: true,
                 last_active_ms: 20,
             },

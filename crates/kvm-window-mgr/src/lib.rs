@@ -108,6 +108,19 @@ pub fn bgra_to_rgba_scaled(
     })
 }
 
+/// Computes aspect-ratio-preserving thumbnail dimensions fitting inside `max_w x max_h` (clamped `>= 16x16`).
+pub fn compute_thumbnail_fit(src_w: u32, src_h: u32, max_w: u32, max_h: u32) -> Option<(u32, u32)> {
+    if src_w == 0 || src_h == 0 || max_w == 0 || max_h == 0 {
+        return None;
+    }
+    let scale_x = f64::from(max_w) / f64::from(src_w);
+    let scale_y = f64::from(max_h) / f64::from(src_h);
+    let scale = scale_x.min(scale_y).min(1.0);
+    let dst_w = ((f64::from(src_w) * scale).round() as u32).clamp(16, max_w);
+    let dst_h = ((f64::from(src_h) * scale).round() as u32).clamp(16, max_h);
+    Some((dst_w, dst_h))
+}
+
 #[derive(Debug, Error)]
 pub enum WindowMgrError {
     #[error("window manager backend error: {0}")]
@@ -130,6 +143,21 @@ pub trait WindowManager: Send + Sync {
     /// Enumerates attached displays with virtual desktop coordinates and DPI scaling.
     fn list_monitors(&self) -> Result<Vec<MonitorRect>, WindowMgrError> {
         Ok(Vec::new())
+    }
+
+    /// Captures a scaled live preview bitmap of `window_id` fitting inside `max_width x max_height`.
+    fn capture_thumbnail(
+        &self,
+        _window_id: WindowId,
+        _max_width: u32,
+        _max_height: u32,
+    ) -> Result<Option<IconBitmap>, WindowMgrError> {
+        Ok(None)
+    }
+
+    /// Queries current virtual-desktop cursor coordinates on the local OS.
+    fn cursor_pos(&self) -> Option<(i32, i32)> {
+        None
     }
 }
 
@@ -186,5 +214,15 @@ mod tests {
         assert_eq!(scaled.rgba.len(), 4 * 4 * 4);
         assert_eq!(&scaled.rgba[0..4], &[30, 20, 10, 255]);
         assert_ne!(scaled.sha256(), [0u8; 32]);
+    }
+
+    #[test]
+    fn compute_thumbnail_fit_preserves_aspect_and_bounds() {
+        assert_eq!(
+            compute_thumbnail_fit(1920, 1080, 204, 116),
+            Some((204, 115))
+        );
+        assert_eq!(compute_thumbnail_fit(800, 1600, 204, 116), Some((58, 116)));
+        assert_eq!(compute_thumbnail_fit(0, 1080, 204, 116), None);
     }
 }

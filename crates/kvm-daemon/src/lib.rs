@@ -9,4 +9,4 @@ pub use clipboard::{
     MAX_CLIPBOARD_BYTES, MIME_IMAGE_PNG, MIME_TEXT_PLAIN, MockClipboardProvider,
 };
 pub use coordinator::SessionCoordinator;
-pub use window_sync::UnifiedSwitcherEngine;
+pub use window_sync::{UnifiedSwitcherEngine, encode_icon_blob, encode_thumbnail_blob};

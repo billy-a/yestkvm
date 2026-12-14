@@ -3,7 +3,7 @@
 
 use crate::{
     AltTabCandidateFlags, FocusResult, IconBitmap, WindowChangeEvent, WindowManager,
-    WindowMgrError, bgra_to_rgba_scaled, passes_alt_tab_filter,
+    WindowMgrError, bgra_to_rgba_scaled, compute_thumbnail_fit, passes_alt_tab_filter,
 };
 use kvm_core::{DpiScale, MonitorRect, PeerId, WindowId, WindowInfo};
 use std::collections::HashMap;
@@ -17,12 +17,14 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, DeleteObject,
-    EnumDisplayMonitors, GetDC, GetDIBits, GetMonitorInfoW, GetObjectW, HBITMAP, HDC, HMONITOR,
-    MONITORINFOEXW, ReleaseDC,
+    BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleBitmap, CreateCompatibleDC,
+    DIB_RGB_COLORS, DeleteDC, DeleteObject, EnumDisplayMonitors, GetDC, GetDIBits, GetMonitorInfoW,
+    GetObjectW, HALFTONE, HBITMAP, HDC, HGDIOBJ, HMONITOR, MONITORINFOEXW, ReleaseDC, SRCCOPY,
+    SelectObject, SetStretchBltMode, StretchBlt,
 };
 use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
 use windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES;
+use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
 use windows::Win32::System::Threading::{
     AttachThreadInput, GetCurrentProcess, GetCurrentThreadId, OpenProcess, OpenProcessToken,
     PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
@@ -36,9 +38,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetClassLongPtrW, GetCursorPos, GetForegroundWindow, GetIconInfo, GetLastActivePopup,
     GetMessageW, GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, HICON,
     ICON_BIG, ICON_SMALL, ICON_SMALL2, ICONINFO, IsIconic, IsWindow, IsWindowVisible, MSG,
-    PostThreadMessageW, SMTO_ABORTIFHUNG, SW_RESTORE, SendMessageTimeoutW, SetForegroundWindow,
-    ShowWindow, TranslateMessage, WM_GETICON, WM_QUIT, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW,
+    PW_RENDERFULLCONTENT, PostThreadMessageW, SMTO_ABORTIFHUNG, SW_RESTORE, SendMessageTimeoutW,
+    SetForegroundWindow, ShowWindow, TranslateMessage, WM_GETICON, WM_QUIT, WS_EX_APPWINDOW,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
 use windows::core::{BOOL, PCWSTR, PWSTR};
 
@@ -85,6 +87,33 @@ impl Drop for DcGuard {
             // SAFETY: Releases screen DC acquired via `GetDC(None)`.
             unsafe {
                 let _ = ReleaseDC(None, self.0);
+            }
+        }
+    }
+}
+
+struct MemDcGuard(HDC);
+impl Drop for MemDcGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            // SAFETY: Deletes memory DC created via `CreateCompatibleDC`.
+            unsafe {
+                let _ = DeleteDC(self.0);
+            }
+        }
+    }
+}
+
+struct SelectedObjGuard {
+    dc: HDC,
+    old: HGDIOBJ,
+}
+impl Drop for SelectedObjGuard {
+    fn drop(&mut self) {
+        if !self.old.0.is_null() {
+            // SAFETY: Restores previous GDI object before deleting the selected bitmap/DC.
+            unsafe {
+                let _ = SelectObject(self.dc, self.old);
             }
         }
     }
@@ -218,6 +247,7 @@ impl WindowManager for WindowsWindowManager {
                 app_name,
                 title,
                 icon_hash: None,
+                thumbnail_hash: None,
                 is_elevated,
                 last_active_ms: ts,
             });
@@ -346,6 +376,159 @@ impl WindowManager for WindowsWindowManager {
             return Err(WindowMgrError::Backend("EnumDisplayMonitors failed".into()));
         }
         Ok(monitors)
+    }
+
+    fn capture_thumbnail(
+        &self,
+        window_id: WindowId,
+        max_width: u32,
+        max_height: u32,
+    ) -> Result<Option<IconBitmap>, WindowMgrError> {
+        let hwnd = Self::to_hwnd(window_id);
+        // SAFETY: Validates non-minimized top-level window before `PrintWindow`.
+        if !unsafe { IsWindow(Some(hwnd)) }.as_bool() || unsafe { IsIconic(hwnd) }.as_bool() {
+            return Ok(None);
+        }
+
+        let mut rect = RECT::default();
+        // SAFETY: Reads screen bounds of `hwnd`.
+        if unsafe { GetWindowRect(hwnd, &mut rect) }.is_err() {
+            return Ok(None);
+        }
+        let win_w = rect.right - rect.left;
+        let win_h = rect.bottom - rect.top;
+        if win_w < 32 || win_h < 32 || win_w > 3840 || win_h > 2160 {
+            return Ok(None);
+        }
+
+        let Some((dst_w, dst_h)) =
+            compute_thumbnail_fit(win_w as u32, win_h as u32, max_width, max_height)
+        else {
+            return Ok(None);
+        };
+
+        // SAFETY: Acquires screen DC, renders full content offscreen, and downscales via `HALFTONE`.
+        let screen_dc = unsafe { GetDC(None) };
+        if screen_dc.is_invalid() {
+            return Ok(None);
+        }
+        let _screen_guard = DcGuard(screen_dc);
+
+        let src_dc = unsafe { CreateCompatibleDC(Some(screen_dc)) };
+        if src_dc.is_invalid() {
+            return Ok(None);
+        }
+        let _src_dc_guard = MemDcGuard(src_dc);
+
+        let src_bmp = unsafe { CreateCompatibleBitmap(screen_dc, win_w, win_h) };
+        if src_bmp.is_invalid() {
+            return Ok(None);
+        }
+        let _src_bmp_guard = GdiObjGuard(src_bmp);
+        let old_src = unsafe { SelectObject(src_dc, HGDIOBJ(src_bmp.0)) };
+        let _src_sel_guard = SelectedObjGuard {
+            dc: src_dc,
+            old: old_src,
+        };
+
+        let mut rendered =
+            unsafe { PrintWindow(hwnd, src_dc, PRINT_WINDOW_FLAGS(PW_RENDERFULLCONTENT)) }
+                .as_bool();
+        if !rendered {
+            rendered = unsafe { PrintWindow(hwnd, src_dc, PRINT_WINDOW_FLAGS(0)) }.as_bool();
+        }
+        if !rendered {
+            return Ok(None);
+        }
+
+        let dst_dc = unsafe { CreateCompatibleDC(Some(screen_dc)) };
+        if dst_dc.is_invalid() {
+            return Ok(None);
+        }
+        let _dst_dc_guard = MemDcGuard(dst_dc);
+
+        let dst_bmp = unsafe { CreateCompatibleBitmap(screen_dc, dst_w as i32, dst_h as i32) };
+        if dst_bmp.is_invalid() {
+            return Ok(None);
+        }
+        let _dst_bmp_guard = GdiObjGuard(dst_bmp);
+        let old_dst = unsafe { SelectObject(dst_dc, HGDIOBJ(dst_bmp.0)) };
+        let _dst_sel_guard = SelectedObjGuard {
+            dc: dst_dc,
+            old: old_dst,
+        };
+
+        unsafe {
+            let _ = SetStretchBltMode(dst_dc, HALFTONE);
+            let _ = StretchBlt(
+                dst_dc,
+                0,
+                0,
+                dst_w as i32,
+                dst_h as i32,
+                Some(src_dc),
+                0,
+                0,
+                win_w,
+                win_h,
+                SRCCOPY,
+            );
+        }
+
+        let mut bi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: dst_w as i32,
+                biHeight: -(dst_h as i32),
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let mut bgra = vec![0u8; (dst_w * dst_h * 4) as usize];
+        // SAFETY: Extracts downscaled top-down 32bpp pixels from `dst_bmp`.
+        let lines = unsafe {
+            GetDIBits(
+                dst_dc,
+                dst_bmp,
+                0,
+                dst_h,
+                Some(bgra.as_mut_ptr().cast()),
+                &mut bi,
+                DIB_RGB_COLORS,
+            )
+        };
+        if lines == 0 {
+            return Ok(None);
+        }
+
+        let mut has_content = false;
+        let mut rgba = Vec::with_capacity(bgra.len());
+        for px in bgra.as_chunks::<4>().0 {
+            if px[0] != 0 || px[1] != 0 || px[2] != 0 {
+                has_content = true;
+            }
+            rgba.push(px[2]);
+            rgba.push(px[1]);
+            rgba.push(px[0]);
+            rgba.push(255);
+        }
+        if !has_content {
+            return Ok(None);
+        }
+
+        Ok(Some(IconBitmap {
+            width: dst_w,
+            height: dst_h,
+            rgba,
+        }))
+    }
+
+    fn cursor_pos(&self) -> Option<(i32, i32)> {
+        cursor_pos()
     }
 }
 
@@ -801,7 +984,7 @@ impl WindowsWindowWatcher {
                     return;
                 }
 
-                // SAFETY: Installs out-of-context WinEvent hooks skipping own process.
+                // SAFETY: Installs targeted out-of-context WinEvent hooks skipping high-frequency location spam.
                 let fg_hook = unsafe {
                     SetWinEventHook(
                         EVENT_SYSTEM_FOREGROUND,
@@ -816,6 +999,17 @@ impl WindowsWindowWatcher {
                 let obj_hook = unsafe {
                     SetWinEventHook(
                         EVENT_OBJECT_CREATE,
+                        EVENT_OBJECT_HIDE,
+                        None,
+                        Some(win_event_proc),
+                        0,
+                        0,
+                        WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+                    )
+                };
+                let name_hook = unsafe {
+                    SetWinEventHook(
+                        EVENT_OBJECT_NAMECHANGE,
                         EVENT_OBJECT_NAMECHANGE,
                         None,
                         Some(win_event_proc),
@@ -825,10 +1019,10 @@ impl WindowsWindowWatcher {
                     )
                 };
 
-                struct WatcherHooks(HWINEVENTHOOK, HWINEVENTHOOK);
+                struct WatcherHooks(HWINEVENTHOOK, HWINEVENTHOOK, HWINEVENTHOOK);
                 impl Drop for WatcherHooks {
                     fn drop(&mut self) {
-                        // SAFETY: Unhooks both WinEvent hooks on exit.
+                        // SAFETY: Unhooks all three targeted WinEvent hooks on exit.
                         unsafe {
                             if !self.0.is_invalid() {
                                 let _ = UnhookWinEvent(self.0);
@@ -836,10 +1030,13 @@ impl WindowsWindowWatcher {
                             if !self.1.is_invalid() {
                                 let _ = UnhookWinEvent(self.1);
                             }
+                            if !self.2.is_invalid() {
+                                let _ = UnhookWinEvent(self.2);
+                            }
                         }
                     }
                 }
-                let _hooks = WatcherHooks(fg_hook, obj_hook);
+                let _hooks = WatcherHooks(fg_hook, obj_hook, name_hook);
 
                 // SAFETY: Reads current thread ID for `PostThreadMessageW(WM_QUIT)`.
                 let tid = unsafe { GetCurrentThreadId() };

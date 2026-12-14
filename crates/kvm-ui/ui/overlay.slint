@@ -7,6 +7,8 @@ export struct WindowEntry {
     uipi-protected: bool,
     icon: image,
     has-icon: bool,
+    preview: image,
+    has-preview: bool,
 }
 
 component Win11WindowCard inherits Rectangle {
@@ -14,10 +16,10 @@ component Win11WindowCard inherits Rectangle {
     in property <bool> selected: false;
     callback clicked();
 
-    width: 186px;
-    height: 128px;
+    width: 214px;
+    height: 162px;
     border-radius: 8px;
-    background: root.selected ? #323232 : #2b2b2b;
+    background: root.selected ? #2d2d2d : #242424;
     border-width: root.selected ? 2px : 1px;
     border-color: root.selected ? #60cdff : #383838;
 
@@ -29,9 +31,9 @@ component Win11WindowCard inherits Rectangle {
         padding: 8px;
         spacing: 6px;
 
-        // Windows 11-style card title bar: small app icon + window title + origin/admin pill
+        // Windows 11-style card header: 16x16 app icon + window title + ADM / PC origin pill
         HorizontalLayout {
-            height: 22px;
+            height: 24px;
             spacing: 6px;
 
             if root.entry.has-icon: Image {
@@ -70,7 +72,7 @@ component Win11WindowCard inherits Rectangle {
             }
 
             if root.entry.uipi-protected: Rectangle {
-                width: 38px;
+                width: 34px;
                 height: 16px;
                 y: (parent.height - self.height) / 2;
                 border-radius: 3px;
@@ -85,19 +87,56 @@ component Win11WindowCard inherits Rectangle {
                     vertical-alignment: center;
                 }
             }
+
+            if !root.entry.is-local: Rectangle {
+                height: 16px;
+                min-width: 36px;
+                y: (parent.height - self.height) / 2;
+                border-radius: 3px;
+                background: #172554;
+                border-width: 1px;
+                border-color: #2563eb;
+
+                HorizontalLayout {
+                    padding-left: 4px;
+                    padding-right: 4px;
+                    Text {
+                        text: root.entry.peer-name;
+                        color: #93c5fd;
+                        font-size: 8px;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+
+            if root.entry.is-local: Text {
+                text: "This PC";
+                color: #737373;
+                font-size: 9px;
+                vertical-alignment: center;
+            }
         }
 
-        // Inner preview tile (centered icon + app subtitle + subtle PC origin pill)
+        // Live window thumbnail preview (with crisp icon fallback for minimized/DRM windows)
         Rectangle {
             vertical-stretch: 1;
-            border-radius: 5px;
-            background: #181818;
+            border-radius: 6px;
+            clip: true;
+            background: #141414;
             border-width: 1px;
-            border-color: #242424;
+            border-color: #2c2c2c;
 
-            VerticalLayout {
+            if root.entry.has-preview: Image {
+                source: root.entry.preview;
+                width: 100%;
+                height: 100%;
+                image-fit: contain;
+            }
+
+            if !root.entry.has-preview: VerticalLayout {
                 alignment: center;
-                spacing: 4px;
+                spacing: 5px;
                 padding: 4px;
 
                 if root.entry.has-icon: Image {
@@ -125,46 +164,12 @@ component Win11WindowCard inherits Rectangle {
                     }
                 }
 
-                HorizontalLayout {
-                    spacing: 4px;
-                    alignment: center;
-
-                    Text {
-                        text: root.entry.app-name;
-                        color: #a3a3a3;
-                        font-size: 10px;
-                        vertical-alignment: center;
-                        overflow: elide;
-                    }
-
-                    if !root.entry.is-local: Rectangle {
-                        height: 15px;
-                        min-width: 40px;
-                        y: (parent.height - self.height) / 2;
-                        border-radius: 3px;
-                        background: #172554;
-                        border-width: 1px;
-                        border-color: #2563eb;
-
-                        HorizontalLayout {
-                            padding-left: 5px;
-                            padding-right: 5px;
-                            Text {
-                                text: root.entry.peer-name;
-                                color: #93c5fd;
-                                font-size: 9px;
-                                font-weight: 700;
-                                vertical-alignment: center;
-                            }
-                        }
-                    }
-
-                    if root.entry.is-local: Text {
-                        text: "• This PC";
-                        color: #737373;
-                        font-size: 9px;
-                        vertical-alignment: center;
-                    }
+                Text {
+                    text: root.entry.app-name;
+                    color: #a3a3a3;
+                    font-size: 10px;
+                    horizontal-alignment: center;
+                    overflow: elide;
                 }
             }
         }
@@ -175,8 +180,8 @@ export component UnifiedOverlay inherits Window {
     title: "yestkvm Task Switcher";
     no-frame: true;
     always-on-top: true;
-    width: 820px;
-    height: 360px;
+    width: 920px;
+    height: 412px;
     background: #202020;
 
     in property <string> search-query: "";

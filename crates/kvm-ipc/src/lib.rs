@@ -38,6 +38,8 @@ pub struct OverlayWindowItem {
     pub app_name: String,
     pub title: String,
     pub icon_hash: Option<[u8; 32]>,
+    #[serde(default)]
+    pub thumbnail_hash: Option<[u8; 32]>,
     pub is_elevated: bool,
 }
 
@@ -50,6 +52,7 @@ impl From<&WindowInfo> for OverlayWindowItem {
             app_name: info.app_name.clone(),
             title: info.title.clone(),
             icon_hash: info.icon_hash,
+            thumbnail_hash: info.thumbnail_hash,
             is_elevated: info.is_elevated,
         }
     }
@@ -112,6 +115,30 @@ pub struct PendingPairingInfo {
     pub incoming: bool,
 }
 
+/// Live network, input, clipboard, and cache diagnostics reported to the Setup UI.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DiagnosticsSnapshot {
+    pub rtt_us: u64,
+    pub rtt_min_us: u64,
+    pub rtt_avg_us: u64,
+    pub jitter_us: u64,
+    pub udp_tx_packets: u64,
+    pub udp_rx_packets: u64,
+    pub udp_dropped_packets: u64,
+    pub tcp_tx_messages: u64,
+    pub tcp_rx_messages: u64,
+    pub uptime_secs: u64,
+    pub remote_endpoint: String,
+    pub input_state: String,
+    pub network_quality: String,
+    pub clipboard_tx_count: u64,
+    pub clipboard_rx_count: u64,
+    pub clipboard_last_event: String,
+    pub tracked_windows: usize,
+    pub cached_icons: usize,
+    pub cached_thumbnails: usize,
+}
+
 /// Comprehensive setup & connection snapshot returned to the GUI Setup Center.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct SetupStateSnapshot {
@@ -131,6 +158,8 @@ pub struct SetupStateSnapshot {
     pub monitors: Vec<PeerMonitorItem>,
     pub links: Vec<MonitorLink>,
     pub last_error: Option<String>,
+    #[serde(default)]
+    pub diagnostics: DiagnosticsSnapshot,
 }
 
 /// Commands issued by `yestkvm-ui` or `yestkvm-cli` to `yestkvm-daemon`.
@@ -140,6 +169,8 @@ pub enum IpcRequest {
     GetStatus,
     GetConfig,
     GetSetupState,
+    ProbeLatency,
+    PanicReclaim,
     SetClipboardEnabled {
         enabled: bool,
     },
@@ -287,6 +318,8 @@ mod tests {
 
         let setup_reqs = [
             IpcRequest::GetSetupState,
+            IpcRequest::ProbeLatency,
+            IpcRequest::PanicReclaim,
             IpcRequest::SetUnifiedAltTab { enabled: false },
             IpcRequest::ConnectPeer {
                 endpoint: "192.168.1.50:24800".into(),
@@ -328,6 +361,7 @@ mod tests {
             monitors: vec![],
             links: vec![],
             last_error: None,
+            diagnostics: DiagnosticsSnapshot::default(),
         }));
         assert_eq!(
             serde_json::from_str::<IpcResponse>(&serde_json::to_string(&setup_resp).unwrap())

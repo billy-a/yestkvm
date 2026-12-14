@@ -7,6 +7,7 @@ pub mod transport;
 pub use crypto::{ENCRYPTED_DATAGRAM_LEN, StaticKeypair, UdpCipher};
 pub use hybrid::{
     CoalescerPump, HybridConfig, HybridListener, HybridSession, PeerAuthPolicy, SessionEvent,
+    SessionMetricsSnapshot,
 };
 pub use icon_cache::IconCache;
 pub use messages::{

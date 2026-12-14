@@ -34,6 +34,21 @@ impl UnifiedWindowAggregator {
         }
     }
 
+    /// Updates cached preview thumbnail hash on a tracked window if present.
+    pub fn set_thumbnail_hash(&mut self, peer_id: PeerId, window_id: WindowId, hash: [u8; 32]) {
+        if let Some(entry) = self.windows.get_mut(&(peer_id, window_id)) {
+            entry.thumbnail_hash = Some(hash);
+        }
+    }
+
+    /// Returns snapshots of all tracked windows owned by `peer_id`.
+    pub fn peer_windows(&self, peer_id: PeerId) -> Vec<WindowInfo> {
+        self.windows
+            .iter()
+            .filter_map(|((p, _), win)| (*p == peer_id).then_some(win.clone()))
+            .collect()
+    }
+
     pub fn len(&self) -> usize {
         self.windows.len()
     }

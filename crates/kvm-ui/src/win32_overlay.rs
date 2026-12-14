@@ -21,9 +21,10 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GWL_EXSTYLE, GetCursorPos, GetWindowLongPtrW, HWND_TOPMOST, SW_HIDE, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    GWL_EXSTYLE, GetCursorPos, GetWindowLongPtrW, HWND_TOPMOST, SW_HIDE, SW_RESTORE,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, WS_EX_APPWINDOW,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
 use windows::core::BOOL;
 
@@ -165,12 +166,21 @@ pub fn hide_overlay(hwnd: HWND) {
     }
 }
 
+/// Restores and brings an existing `yestkvm-ui` window to the foreground cleanly.
+pub fn bring_window_to_front(hwnd: HWND) {
+    // SAFETY: Raises our own Settings/Control Center window on tray activation.
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_RESTORE);
+        let _ = SetForegroundWindow(hwnd);
+    }
+}
+
 /// Copies UTF-16 text into the Windows clipboard cleanly (unlocking before `SetClipboardData`).
-pub fn copy_text_to_clipboard(text: &str) -> Result<(), String> {
+pub fn copy_text_to_clipboard(owner: Option<HWND>, text: &str) -> Result<(), String> {
     let mut opened = false;
     for attempt in 0..5 {
-        // SAFETY: Short-lived clipboard lock for user-triggered Copy button.
-        if unsafe { OpenClipboard(Some(HWND::default())) }.is_ok() {
+        // SAFETY: Short-lived clipboard lock owned by `owner` HWND for user-triggered Copy button.
+        if unsafe { OpenClipboard(owner) }.is_ok() {
             opened = true;
             break;
         }

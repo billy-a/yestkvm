@@ -2874,6 +2874,7 @@ dependencies = [
  "kvm-proto",
  "kvm-window-mgr",
  "png",
+ "serde",
  "serde_json",
  "sha2",
  "tokio",

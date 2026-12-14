@@ -113,6 +113,7 @@ mod tests {
                 app_name: "VS Code".into(),
                 title: "coalescer.rs".into(),
                 icon_hash: None,
+                thumbnail_hash: None,
                 is_elevated: false,
                 last_active_ms: 100,
             }],
@@ -126,6 +127,7 @@ mod tests {
                 app_name: "Chrome".into(),
                 title: "Pull Request #42".into(),
                 icon_hash: None,
+                thumbnail_hash: None,
                 is_elevated: false,
                 last_active_ms: 250,
             }],
@@ -162,6 +164,7 @@ mod tests {
                 app_name: "Terminal".into(),
                 title: "cargo test".into(),
                 icon_hash: None,
+                thumbnail_hash: None,
                 is_elevated: false,
                 last_active_ms: 500,
             }],
@@ -175,6 +178,7 @@ mod tests {
                 app_name: "Chrome".into(),
                 title: "Pull Request #42".into(),
                 icon_hash: None,
+                thumbnail_hash: None,
                 is_elevated: false,
                 last_active_ms: 200,
             }],
@@ -268,5 +272,71 @@ mod tests {
         assert!(detector.check_cursor(&topo, p1, 1880, 540).is_none());
         assert!(detector.is_armed());
         assert!(detector.check_cursor(&topo, p1, 1919, 540).is_some());
+    }
+
+    #[test]
+    fn screen_edge_opposite_and_return_edge_directionality() {
+        assert_eq!(ScreenEdge::Left.opposite(), ScreenEdge::Right);
+        assert_eq!(ScreenEdge::Right.opposite(), ScreenEdge::Left);
+        assert_eq!(ScreenEdge::Top.opposite(), ScreenEdge::Bottom);
+        assert_eq!(ScreenEdge::Bottom.opposite(), ScreenEdge::Top);
+
+        let p1 = peer(1);
+        let p2 = peer(2);
+        let mut topo = MonitorTopology::new();
+        topo.set_peer_monitors(
+            p1,
+            vec![MonitorRect {
+                id: "m1".into(),
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                dpi_scale: DpiScale(100),
+            }],
+        );
+        topo.set_peer_monitors(
+            p2,
+            vec![MonitorRect {
+                id: "m2".into(),
+                x: 0,
+                y: 0,
+                width: 2560,
+                height: 1440,
+                dpi_scale: DpiScale(150),
+            }],
+        );
+        topo.add_link(MonitorLink {
+            source_peer: p2,
+            source_monitor_id: "m2".into(),
+            source_edge: ScreenEdge::Left,
+            target_peer: p1,
+            target_monitor_id: "m1".into(),
+        });
+
+        assert_eq!(topo.primary_park_corner(p1), Some((1919, 1079)));
+        assert_eq!(topo.primary_center(p1), Some((960, 540)));
+
+        let detector = EdgeDetector::default();
+        // Moving inward (+dx) at left edge must NOT trigger return.
+        assert!(
+            detector
+                .check_return_edge(&topo, p2, p1, 0, 720, 5, 0)
+                .is_none()
+        );
+        // Corner deadzone must NOT trigger return.
+        assert!(
+            detector
+                .check_return_edge(&topo, p2, p1, 0, 2, -5, 0)
+                .is_none()
+        );
+        // Pushing outward (-dx) along left edge returns to p1 6px inside right edge.
+        let (edge, transition) = detector
+            .check_return_edge(&topo, p2, p1, 1, 720, -4, 0)
+            .expect("outward return edge triggers");
+        assert_eq!(edge, ScreenEdge::Left);
+        assert_eq!(transition.target_peer, p1);
+        assert_eq!(transition.x, 1913);
+        assert!((transition.y - 540).abs() <= 1);
     }
 }

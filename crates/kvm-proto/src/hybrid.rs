@@ -240,17 +240,102 @@ impl HybridListener {
     }
 }
 
+/// Live transport telemetry snapshot exported from [`HybridSession`].
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct SessionMetricsSnapshot {
+    pub rtt_us: u64,
+    pub rtt_min_us: u64,
+    pub rtt_avg_us: u64,
+    pub jitter_us: u64,
+    pub udp_tx_packets: u64,
+    pub udp_rx_packets: u64,
+    pub udp_dropped_packets: u64,
+    pub tcp_tx_messages: u64,
+    pub tcp_rx_messages: u64,
+    pub uptime_secs: u64,
+    pub remote_endpoint: String,
+    pub network_quality: String,
+}
+
+struct SessionMetrics {
+    start_instant: Instant,
+    ping_seq: AtomicU64,
+    rtt_us: AtomicU64,
+    rtt_min_us: AtomicU64,
+    rtt_avg_us: AtomicU64,
+    jitter_us: AtomicU64,
+    last_rtt_us: AtomicU64,
+    udp_tx_packets: AtomicU64,
+    udp_rx_packets: AtomicU64,
+    udp_dropped_packets: AtomicU64,
+    last_udp_rx_seq: AtomicU64,
+    tcp_tx_messages: AtomicU64,
+    tcp_rx_messages: AtomicU64,
+}
+
+impl SessionMetrics {
+    fn new(start_instant: Instant) -> Self {
+        Self {
+            start_instant,
+            ping_seq: AtomicU64::new(1),
+            rtt_us: AtomicU64::new(0),
+            rtt_min_us: AtomicU64::new(0),
+            rtt_avg_us: AtomicU64::new(0),
+            jitter_us: AtomicU64::new(0),
+            last_rtt_us: AtomicU64::new(0),
+            udp_tx_packets: AtomicU64::new(0),
+            udp_rx_packets: AtomicU64::new(0),
+            udp_dropped_packets: AtomicU64::new(0),
+            last_udp_rx_seq: AtomicU64::new(0),
+            tcp_tx_messages: AtomicU64::new(0),
+            tcp_rx_messages: AtomicU64::new(0),
+        }
+    }
+
+    fn record_pong(&self, echo_us: u64) {
+        let now_us = self.start_instant.elapsed().as_micros() as u64;
+        let sample = now_us.saturating_sub(echo_us).max(1);
+        self.rtt_us.store(sample, Ordering::Release);
+
+        let prev_min = self.rtt_min_us.load(Ordering::Acquire);
+        let new_min = if prev_min == 0 {
+            sample
+        } else {
+            prev_min.min(sample)
+        };
+        self.rtt_min_us.store(new_min, Ordering::Release);
+
+        let prev_avg = self.rtt_avg_us.load(Ordering::Acquire);
+        let new_avg = if prev_avg == 0 {
+            sample
+        } else {
+            (prev_avg * 7 + sample) / 8
+        };
+        self.rtt_avg_us.store(new_avg, Ordering::Release);
+
+        let prev_last = self.last_rtt_us.swap(sample, Ordering::AcqRel);
+        if prev_last != 0 {
+            let delta = sample.abs_diff(prev_last);
+            let prev_jitter = self.jitter_us.load(Ordering::Acquire);
+            let new_jitter = (prev_jitter * 7 + delta) / 8;
+            self.jitter_us.store(new_jitter, Ordering::Release);
+        }
+    }
+}
+
 /// Active encrypted hybrid UDP+TCP session with a single paired peer.
 pub struct HybridSession {
     peer_id: PeerId,
     peer_name: String,
     remote_udp_addr: SocketAddr,
+    network_quality: NetworkQuality,
     udp_socket: Arc<UdpSocket>,
     udp_tx_cipher: Arc<UdpCipher>,
     critical_tx: mpsc::Sender<ControlMessage>,
     normal_tx: mpsc::Sender<ControlMessage>,
     bulk_tx: mpsc::Sender<ControlMessage>,
     events_rx: flume::Receiver<SessionEvent>,
+    metrics: Arc<SessionMetrics>,
     closed: Arc<AtomicBool>,
     shutdown: Arc<Notify>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
@@ -384,6 +469,41 @@ impl HybridSession {
         self.closed.load(Ordering::Acquire)
     }
 
+    /// Triggers an immediate microsecond-resolution RTT probe over the critical TCP control lane.
+    pub fn send_ping_now(&self) {
+        if self.is_closed() {
+            return;
+        }
+        let seq = self.metrics.ping_seq.fetch_add(1, Ordering::Relaxed);
+        let sent_us = self.metrics.start_instant.elapsed().as_micros() as u64;
+        let _ = self
+            .critical_tx
+            .try_send(ControlMessage::Ping { seq, sent_us });
+    }
+
+    /// Returns a point-in-time snapshot of RTT, jitter, and UDP/TCP packet counters.
+    pub fn metrics_snapshot(&self) -> SessionMetricsSnapshot {
+        let quality = match self.network_quality {
+            NetworkQuality::Ethernet => "Ethernet (1000 Hz / 1 ms)",
+            NetworkQuality::WifiGood => "Wi-Fi Good (500 Hz / 2 ms)",
+            NetworkQuality::WifiJitter => "Wi-Fi Jitter (250 Hz / 4 ms)",
+        };
+        SessionMetricsSnapshot {
+            rtt_us: self.metrics.rtt_us.load(Ordering::Acquire),
+            rtt_min_us: self.metrics.rtt_min_us.load(Ordering::Acquire),
+            rtt_avg_us: self.metrics.rtt_avg_us.load(Ordering::Acquire),
+            jitter_us: self.metrics.jitter_us.load(Ordering::Acquire),
+            udp_tx_packets: self.metrics.udp_tx_packets.load(Ordering::Acquire),
+            udp_rx_packets: self.metrics.udp_rx_packets.load(Ordering::Acquire),
+            udp_dropped_packets: self.metrics.udp_dropped_packets.load(Ordering::Acquire),
+            tcp_tx_messages: self.metrics.tcp_tx_messages.load(Ordering::Acquire),
+            tcp_rx_messages: self.metrics.tcp_rx_messages.load(Ordering::Acquire),
+            uptime_secs: self.metrics.start_instant.elapsed().as_secs(),
+            remote_endpoint: self.remote_udp_addr.to_string(),
+            network_quality: quality.into(),
+        }
+    }
+
     /// Closes the session and cancels background I/O tasks.
     pub fn close(&self) {
         if !self.closed.swap(true, Ordering::AcqRel) {
@@ -417,13 +537,14 @@ impl HybridSession {
 
         let (critical_tx, mut critical_rx) = mpsc::channel::<ControlMessage>(512);
         let (normal_tx, mut normal_rx) = mpsc::channel::<ControlMessage>(256);
-        let (bulk_tx, mut bulk_rx) = mpsc::channel::<ControlMessage>(256);
+        let (bulk_tx, mut bulk_rx) = mpsc::channel::<ControlMessage>(1024);
         let (events_tx, events_rx) = flume::unbounded();
 
         let closed = Arc::new(AtomicBool::new(false));
         let shutdown = Arc::new(Notify::new());
         let last_rx_ms = Arc::new(AtomicU64::new(0));
         let start_instant = Instant::now();
+        let metrics = Arc::new(SessionMetrics::new(start_instant));
 
         let disconnect = |tx: &flume::Sender<SessionEvent>,
                           closed_flag: &AtomicBool,
@@ -440,6 +561,7 @@ impl HybridSession {
         let write_events = events_tx.clone();
         let write_closed = Arc::clone(&closed);
         let write_shutdown = Arc::clone(&shutdown);
+        let write_metrics = Arc::clone(&metrics);
         let writer_handle = tokio::spawn(async move {
             loop {
                 let msg = tokio::select! {
@@ -474,6 +596,9 @@ impl HybridSession {
                     );
                     break;
                 }
+                write_metrics
+                    .tcp_tx_messages
+                    .fetch_add(1, Ordering::Relaxed);
             }
         });
 
@@ -483,6 +608,8 @@ impl HybridSession {
         let read_closed = Arc::clone(&closed);
         let read_shutdown = Arc::clone(&shutdown);
         let read_last_ms = Arc::clone(&last_rx_ms);
+        let read_pong_tx = critical_tx.clone();
+        let read_metrics = Arc::clone(&metrics);
         let reader_handle = tokio::spawn(async move {
             loop {
                 let payload = tokio::select! {
@@ -505,9 +632,19 @@ impl HybridSession {
                     start_instant.elapsed().as_millis() as u64,
                     Ordering::Release,
                 );
+                read_metrics.tcp_rx_messages.fetch_add(1, Ordering::Relaxed);
 
                 match postcard::from_bytes::<ControlMessage>(&payload) {
                     Ok(ControlMessage::Heartbeat { .. }) => {}
+                    Ok(ControlMessage::Ping { seq, sent_us }) => {
+                        let _ = read_pong_tx.try_send(ControlMessage::Pong {
+                            seq,
+                            echo_us: sent_us,
+                        });
+                    }
+                    Ok(ControlMessage::Pong { echo_us, .. }) => {
+                        read_metrics.record_pong(echo_us);
+                    }
                     Ok(msg) => {
                         if read_events.send(SessionEvent::Control(msg)).is_err() {
                             break;
@@ -531,6 +668,7 @@ impl HybridSession {
         let udp_events = events_tx.clone();
         let udp_shutdown = Arc::clone(&shutdown);
         let udp_last_ms = Arc::clone(&last_rx_ms);
+        let udp_metrics = Arc::clone(&metrics);
         let udp_handle = tokio::spawn(async move {
             let mut buf = [0u8; 256];
             let mut replay = ReplayGuard::new();
@@ -550,6 +688,15 @@ impl HybridSession {
                                     start_instant.elapsed().as_millis() as u64,
                                     Ordering::Release,
                                 );
+                                udp_metrics.udp_rx_packets.fetch_add(1, Ordering::Relaxed);
+                                let prev = udp_metrics
+                                    .last_udp_rx_seq
+                                    .swap(dgram.seq, Ordering::Relaxed);
+                                if prev > 0 && dgram.seq > prev + 1 {
+                                    udp_metrics
+                                        .udp_dropped_packets
+                                        .fetch_add(dgram.seq - prev - 1, Ordering::Relaxed);
+                                }
                                 if udp_events.send(SessionEvent::FastDelta(dgram)).is_err() {
                                     break;
                                 }
@@ -578,16 +725,18 @@ impl HybridSession {
             }
         });
 
-        // 4. Heartbeat & watchdog task
+        // 4. Heartbeat, RTT probe & watchdog task
         let hb_tx = critical_tx.clone();
         let hb_events = events_tx;
         let hb_closed = Arc::clone(&closed);
         let hb_shutdown = Arc::clone(&shutdown);
         let hb_last_ms = Arc::clone(&last_rx_ms);
+        let hb_metrics = Arc::clone(&metrics);
         let hb_handle = tokio::spawn(async move {
             let mut ticker = tokio::time::interval(config.heartbeat_interval);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let timeout_ms = config.watchdog_timeout.as_millis() as u64;
+            let mut tick_count: u64 = 0;
             loop {
                 tokio::select! {
                     () = hb_shutdown.notified() => break,
@@ -604,6 +753,12 @@ impl HybridSession {
                             break;
                         }
                         let _ = hb_tx.try_send(ControlMessage::Heartbeat { timestamp_ms: now_ms });
+                        if tick_count.is_multiple_of(2) {
+                            let seq = hb_metrics.ping_seq.fetch_add(1, Ordering::Relaxed);
+                            let sent_us = start_instant.elapsed().as_micros() as u64;
+                            let _ = hb_tx.try_send(ControlMessage::Ping { seq, sent_us });
+                        }
+                        tick_count = tick_count.saturating_add(1);
                     }
                 }
             }
@@ -613,12 +768,14 @@ impl HybridSession {
             peer_id,
             peer_name,
             remote_udp_addr,
+            network_quality: config.network_quality,
             udp_socket,
             udp_tx_cipher,
             critical_tx,
             normal_tx,
             bulk_tx,
             events_rx,
+            metrics,
             closed,
             shutdown,
             tasks: Mutex::new(vec![writer_handle, reader_handle, udp_handle, hb_handle]),
@@ -643,7 +800,10 @@ impl TransportSession for HybridSession {
         }
         let packet = self.udp_tx_cipher.encrypt(datagram)?;
         match self.udp_socket.try_send_to(&packet, self.remote_udp_addr) {
-            Ok(_) => Ok(()),
+            Ok(_) => {
+                self.metrics.udp_tx_packets.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
             Err(e)
                 if matches!(
                     e.kind(),

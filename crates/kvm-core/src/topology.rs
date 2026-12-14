@@ -84,6 +84,27 @@ impl MonitorTopology {
         &self.links
     }
 
+    /// Returns the primary monitor for `peer_id` (containing `(0, 0)` if present, else first).
+    fn primary_monitor(&self, peer_id: PeerId) -> Option<&MonitorRect> {
+        self.find_monitor_at(peer_id, 0, 0).or_else(|| {
+            self.monitors
+                .iter()
+                .find_map(|(id, mon)| (*id == peer_id).then_some(mon))
+        })
+    }
+
+    /// Bottom-right pixel corner of `peer_id`'s primary monitor for parking an inactive cursor.
+    pub fn primary_park_corner(&self, peer_id: PeerId) -> Option<(i32, i32)> {
+        let mon = self.primary_monitor(peer_id)?;
+        Some((mon.x + mon.width.max(1) - 1, mon.y + mon.height.max(1) - 1))
+    }
+
+    /// Center coordinate of `peer_id`'s primary monitor for restoring local cursor focus.
+    pub fn primary_center(&self, peer_id: PeerId) -> Option<(i32, i32)> {
+        let mon = self.primary_monitor(peer_id)?;
+        Some((mon.x + mon.width.max(1) / 2, mon.y + mon.height.max(1) / 2))
+    }
+
     pub fn find_monitor_at(&self, peer_id: PeerId, x: i32, y: i32) -> Option<&MonitorRect> {
         self.monitors.iter().find_map(|(id, mon)| {
             if *id != peer_id {
@@ -125,6 +146,26 @@ impl MonitorTopology {
         cursor_x: i32,
         cursor_y: i32,
     ) -> Option<EdgeTransition> {
+        self.resolve_edge_crossing_inset(
+            source_peer,
+            source_monitor_id,
+            edge,
+            cursor_x,
+            cursor_y,
+            1,
+        )
+    }
+
+    /// Resolves a screen-edge crossing with a configurable inward `inset_px` on the target monitor.
+    pub fn resolve_edge_crossing_inset(
+        &self,
+        source_peer: PeerId,
+        source_monitor_id: &str,
+        edge: ScreenEdge,
+        cursor_x: i32,
+        cursor_y: i32,
+        inset_px: i32,
+    ) -> Option<EdgeTransition> {
         let link = self.links.iter().find(|l| {
             l.source_peer == source_peer
                 && l.source_monitor_id == source_monitor_id
@@ -142,7 +183,8 @@ impl MonitorTopology {
             .find(|(p, m)| *p == link.target_peer && m.id == link.target_monitor_id)
             .map(|(_, m)| m)?;
 
-        let (x, y) = map_edge_coordinates(source_mon, target_mon, edge, cursor_x, cursor_y);
+        let (x, y) =
+            map_edge_coordinates_inset(source_mon, target_mon, edge, cursor_x, cursor_y, inset_px);
         Some(EdgeTransition {
             target_peer: link.target_peer,
             target_monitor_id: link.target_monitor_id.clone(),
@@ -160,27 +202,42 @@ pub fn map_edge_coordinates(
     cursor_x: i32,
     cursor_y: i32,
 ) -> (i32, i32) {
+    map_edge_coordinates_inset(source, target, exited_edge, cursor_x, cursor_y, 1)
+}
+
+/// Maps cursor position `(cursor_x, cursor_y)` proportionally from `source` edge onto `target`,
+/// placing the warped cursor `inset_px` inside the target edge to prevent immediate bounce-back.
+pub fn map_edge_coordinates_inset(
+    source: &MonitorRect,
+    target: &MonitorRect,
+    exited_edge: ScreenEdge,
+    cursor_x: i32,
+    cursor_y: i32,
+    inset_px: i32,
+) -> (i32, i32) {
     let target_max_x = target.x + target.width.max(1) - 1;
     let target_max_y = target.y + target.height.max(1) - 1;
+    let inset_x = inset_px.max(0).min(target.width.max(1) - 1);
+    let inset_y = inset_px.max(0).min(target.height.max(1) - 1);
 
     match exited_edge {
         ScreenEdge::Right => {
             let y =
                 map_axis_proportional(cursor_y, source.y, source.height, target.y, target.height);
-            (target.x + 1.min(target.width.max(1) - 1), y)
+            (target.x + inset_x, y)
         }
         ScreenEdge::Left => {
             let y =
                 map_axis_proportional(cursor_y, source.y, source.height, target.y, target.height);
-            ((target_max_x - 1).max(target.x), y)
+            ((target_max_x - inset_x).max(target.x), y)
         }
         ScreenEdge::Bottom => {
             let x = map_axis_proportional(cursor_x, source.x, source.width, target.x, target.width);
-            (x, target.y + 1.min(target.height.max(1) - 1))
+            (x, target.y + inset_y)
         }
         ScreenEdge::Top => {
             let x = map_axis_proportional(cursor_x, source.x, source.width, target.x, target.width);
-            (x, (target_max_y - 1).max(target.y))
+            (x, (target_max_y - inset_y).max(target.y))
         }
     }
 }
@@ -361,6 +418,38 @@ impl EdgeDetector {
         let transition =
             topology.resolve_edge_crossing(local_peer, &mon.id, edge, cursor_x, cursor_y)?;
         self.armed = false;
+        Some((edge, transition))
+    }
+
+    /// Evaluates whether a remotely controlled cursor on `local_peer` has pushed outward
+    /// against a linked return edge back toward `target_peer`, preventing edge bounce.
+    #[allow(clippy::too_many_arguments)]
+    pub fn check_return_edge(
+        &self,
+        topology: &MonitorTopology,
+        local_peer: PeerId,
+        target_peer: PeerId,
+        cursor_x: i32,
+        cursor_y: i32,
+        dx: i32,
+        dy: i32,
+    ) -> Option<(ScreenEdge, EdgeTransition)> {
+        let mon = topology.find_monitor_at(local_peer, cursor_x, cursor_y)?;
+        let edge = monitor_edge_hit(mon, cursor_x, cursor_y, 2, self.corner_deadzone_px)?;
+        let pushing_outward = match edge {
+            ScreenEdge::Left => dx < 0,
+            ScreenEdge::Right => dx > 0,
+            ScreenEdge::Top => dy < 0,
+            ScreenEdge::Bottom => dy > 0,
+        };
+        if !pushing_outward {
+            return None;
+        }
+        let transition = topology
+            .resolve_edge_crossing_inset(local_peer, &mon.id, edge, cursor_x, cursor_y, 6)?;
+        if transition.target_peer != target_peer {
+            return None;
+        }
         Some((edge, transition))
     }
 }

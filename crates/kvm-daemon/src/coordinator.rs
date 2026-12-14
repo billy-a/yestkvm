@@ -8,7 +8,7 @@ use kvm_core::{
 use kvm_input_capture::logic::vk_to_modifier;
 use kvm_input_capture::{CaptureConfig, CapturedInputEvent, InputCapture};
 use kvm_input_emulation::{EmulatedInputEvent, InputEmulation};
-use kvm_ipc::OverlayIpcEvent;
+use kvm_ipc::{DiagnosticsSnapshot, OverlayIpcEvent};
 use kvm_proto::{
     CoalescerPump, ControlMessage, FocusOutcome, HybridSession, SessionEvent, TransportSession,
 };
@@ -16,6 +16,7 @@ use kvm_window_mgr::WindowManager;
 use kvm_window_mgr::mock::MockWindowManager;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 use tokio::task::JoinHandle;
 
 /// Coordinates bidirectional input capture, 8000Hz mouse coalescing, OS emulation,
@@ -40,6 +41,9 @@ pub struct SessionCoordinator {
     outbound_modifiers: ModifierState,
     inbound_modifiers: ModifierState,
     forwarding_active: bool,
+    remote_controlling_us: bool,
+    entered_at: Option<Instant>,
+    return_grace: Duration,
     unified_alt_tab: bool,
 }
 
@@ -131,6 +135,9 @@ impl SessionCoordinator {
             outbound_modifiers: ModifierState::new(),
             inbound_modifiers: ModifierState::new(),
             forwarding_active: initial_forwarding,
+            remote_controlling_us: false,
+            entered_at: None,
+            return_grace: Duration::from_millis(120),
             unified_alt_tab: true,
         })
     }
@@ -179,6 +186,95 @@ impl SessionCoordinator {
         self.unified_alt_tab
     }
 
+    pub fn is_remote_controlling_us(&self) -> bool {
+        self.remote_controlling_us
+    }
+
+    pub fn set_return_grace(&mut self, grace: Duration) {
+        self.return_grace = grace;
+    }
+
+    /// Triggers a live microsecond RTT probe on the transport session.
+    pub fn probe_latency(&self) {
+        self.session.send_ping_now();
+    }
+
+    /// Reclaims local mouse/keyboard focus cleanly, parking or resetting remote state.
+    pub fn panic_reclaim(&mut self) {
+        self.switcher.cancel_overlay();
+        self.capture.set_overlay_active(false);
+        self.emit_overlay_event(OverlayIpcEvent::Hide);
+        self.edge_detector.mark_returned();
+        self.set_forwarding_active(false);
+        self.remote_controlling_us = false;
+        self.entered_at = None;
+        if let Some((cx, cy)) = self.topology.primary_center(self.switcher.local_peer_id()) {
+            let _ = self
+                .emulation
+                .emit(EmulatedInputEvent::MouseMoveAbs { x: cx, y: cy });
+        }
+    }
+
+    fn park_local_cursor(&mut self) {
+        if let Some((px, py)) = self
+            .topology
+            .primary_park_corner(self.switcher.local_peer_id())
+        {
+            let _ = self
+                .emulation
+                .emit(EmulatedInputEvent::MouseMoveAbs { x: px, y: py });
+        }
+    }
+
+    /// Incorporates newly captured local thumbnails, notifies local UI, and syncs to remote peer.
+    pub fn apply_local_thumbnails(&mut self, captured: Vec<(WindowId, Vec<u8>)>) {
+        let (loaded, updated_snapshot) = self.switcher.apply_local_thumbnails(captured);
+        for (hash, width, height, rgba) in loaded {
+            self.emit_overlay_event(OverlayIpcEvent::IconLoaded {
+                hash,
+                width,
+                height,
+                rgba,
+            });
+        }
+        if let Some(msg) = updated_snapshot {
+            let _ = self.session.send_control(msg);
+        }
+    }
+
+    /// Exports live RTT, packet, clipboard, input, and cache telemetry for diagnostics views.
+    pub fn diagnostics_snapshot(&self, remote_peer_name: &str) -> DiagnosticsSnapshot {
+        let net = self.session.metrics_snapshot();
+        let input_state = if self.forwarding_active {
+            format!("Controlling {remote_peer_name}")
+        } else if self.remote_controlling_us {
+            format!("Controlled by {remote_peer_name}")
+        } else {
+            "Local PC".into()
+        };
+        DiagnosticsSnapshot {
+            rtt_us: net.rtt_us,
+            rtt_min_us: net.rtt_min_us,
+            rtt_avg_us: net.rtt_avg_us,
+            jitter_us: net.jitter_us,
+            udp_tx_packets: net.udp_tx_packets,
+            udp_rx_packets: net.udp_rx_packets,
+            udp_dropped_packets: net.udp_dropped_packets,
+            tcp_tx_messages: net.tcp_tx_messages,
+            tcp_rx_messages: net.tcp_rx_messages,
+            uptime_secs: net.uptime_secs,
+            remote_endpoint: net.remote_endpoint,
+            input_state,
+            network_quality: net.network_quality,
+            clipboard_tx_count: self.clipboard_engine.sent_count(),
+            clipboard_rx_count: self.clipboard_engine.received_count(),
+            clipboard_last_event: self.clipboard_engine.last_event().to_string(),
+            tracked_windows: self.switcher.aggregator().len(),
+            cached_icons: self.switcher.cached_icon_count(),
+            cached_thumbnails: self.switcher.cached_thumbnail_count(),
+        }
+    }
+
     /// Gracefully closes the underlying hybrid transport session so standby can resume.
     pub fn close_session(&self) {
         self.session.close();
@@ -210,6 +306,23 @@ impl SessionCoordinator {
 
     pub fn add_monitor_link(&mut self, link: MonitorLink) {
         self.topology.add_link(link);
+    }
+
+    /// Adds a monitor edge link locally together with its reciprocal return edge and syncs
+    /// the reciprocal link to the remote peer so cursor movement behaves like 1 PC / 2 monitors.
+    pub fn set_monitor_link_and_sync(&mut self, link: MonitorLink) {
+        self.topology.add_link(link.clone());
+        let reciprocal = MonitorLink {
+            source_peer: link.target_peer,
+            source_monitor_id: link.target_monitor_id.clone(),
+            source_edge: link.source_edge.opposite(),
+            target_peer: link.source_peer,
+            target_monitor_id: link.source_monitor_id,
+        };
+        self.topology.add_link(reciprocal.clone());
+        let _ = self
+            .session
+            .send_control(ControlMessage::MonitorLinkSync { link: reciprocal });
     }
 
     pub fn dpi_scaler(&self) -> &DpiDeltaScaler {
@@ -276,7 +389,10 @@ impl SessionCoordinator {
             x: transition.x,
             y: transition.y,
         });
+        self.remote_controlling_us = false;
+        self.entered_at = None;
         self.set_forwarding_active(true);
+        self.park_local_cursor();
         Some((edge, transition))
     }
 
@@ -287,11 +403,22 @@ impl SessionCoordinator {
         window_id: WindowId,
     ) -> FocusOutcome {
         if target_peer == self.switcher.local_peer_id() {
-            let (outcome, _) = self.switcher.focus_local(window_id, false);
+            let was_remote = self.forwarding_active;
+            self.edge_detector.mark_returned();
             self.set_forwarding_active(false);
+            let (outcome, center) = self.switcher.focus_local(window_id, was_remote);
+            if was_remote
+                && let Some((cx, cy)) = center.or_else(|| self.topology.primary_center(target_peer))
+            {
+                let _ = self
+                    .emulation
+                    .emit(EmulatedInputEvent::MouseMoveAbs { x: cx, y: cy });
+            }
             outcome
         } else {
             let _ = self.pump.flush_now();
+            self.edge_detector.mark_returned();
+            self.park_local_cursor();
             let _ = self.session.send_control(ControlMessage::FocusWindowReq {
                 window_id,
                 warp_cursor: true,
@@ -335,6 +462,31 @@ impl SessionCoordinator {
                             self.emulation
                                 .emit(EmulatedInputEvent::MouseMoveDelta { dx, dy })
                                 .map_err(|e| format!("emulate delta: {e}"))?;
+                        }
+                        if self.remote_controlling_us
+                            && self
+                                .entered_at
+                                .is_none_or(|t| t.elapsed() >= self.return_grace)
+                            && let Some((cx, cy)) = self.switcher.cursor_pos()
+                            && let Some((edge, transition)) = self.edge_detector.check_return_edge(
+                                &self.topology,
+                                self.switcher.local_peer_id(),
+                                self.session.peer_id(),
+                                cx,
+                                cy,
+                                dx,
+                                dy,
+                            )
+                        {
+                            self.remote_controlling_us = false;
+                            self.entered_at = None;
+                            self.release_local_inbound_modifiers();
+                            self.park_local_cursor();
+                            let _ = self.session.send_control(ControlMessage::ScreenEdgeReturn {
+                                edge,
+                                x: transition.x,
+                                y: transition.y,
+                            });
                         }
                         Ok(None)
                     }
@@ -425,13 +577,26 @@ impl SessionCoordinator {
             }
             CapturedInputEvent::PanicReclaim => {
                 tracing::warn!("panic reclaim chord triggered; returning input focus to local PC");
-                self.switcher.cancel_overlay();
-                self.capture.set_overlay_active(false);
-                self.emit_overlay_event(OverlayIpcEvent::Hide);
-                self.set_forwarding_active(false);
+                self.panic_reclaim();
             }
             CapturedInputEvent::OverlayTrigger => {
-                let _ = self.sync_local_windows();
+                if self.forwarding_active {
+                    self.release_remote_modifiers();
+                }
+                // Cancel local OS menu-bar activation so releasing Alt leaves apps clean.
+                let _ = self.emulation.emit(EmulatedInputEvent::Key {
+                    scan_code: 0,
+                    virtual_key: 0xE8,
+                    pressed: true,
+                });
+                let _ = self.emulation.emit(EmulatedInputEvent::Key {
+                    scan_code: 0,
+                    virtual_key: 0xE8,
+                    pressed: false,
+                });
+                if !self.switcher.has_local_windows() {
+                    let _ = self.sync_local_windows();
+                }
                 self.switcher.open_overlay();
                 self.capture.set_overlay_active(true);
                 let overlay = self.switcher.overlay();
@@ -458,16 +623,29 @@ impl SessionCoordinator {
                 self.emit_overlay_event(OverlayIpcEvent::Hide);
                 if let Some(target) = self.switcher.commit_overlay() {
                     if target.peer_id == self.switcher.local_peer_id() {
-                        let (outcome, _) = self.switcher.focus_local(target.window_id, false);
+                        let was_remote = self.forwarding_active;
+                        self.edge_detector.mark_returned();
+                        self.set_forwarding_active(false);
+                        let (outcome, center) =
+                            self.switcher.focus_local(target.window_id, was_remote);
                         if outcome == FocusOutcome::ElevatedDenied {
                             tracing::warn!(
                                 app = %target.app_name,
                                 "UIPI blocked focus escalation to elevated local window; run yestkvm as Administrator for UIPI control"
                             );
                         }
-                        self.set_forwarding_active(false);
+                        if was_remote
+                            && let Some((cx, cy)) =
+                                center.or_else(|| self.topology.primary_center(target.peer_id))
+                        {
+                            let _ = self
+                                .emulation
+                                .emit(EmulatedInputEvent::MouseMoveAbs { x: cx, y: cy });
+                        }
                     } else {
                         let _ = self.pump.flush_now();
+                        self.edge_detector.mark_returned();
+                        self.park_local_cursor();
                         let _ = self.session.send_control(ControlMessage::FocusWindowReq {
                             window_id: target.window_id,
                             warp_cursor: true,
@@ -519,12 +697,20 @@ impl SessionCoordinator {
                     .map_err(|e| format!("warp cursor on screen edge enter: {e}"))?;
                 self.forwarding_active = false;
                 self.capture.set_forwarding_active(false);
+                self.remote_controlling_us = true;
+                self.entered_at = Some(Instant::now());
+                self.edge_detector.mark_returned();
             }
             ControlMessage::ScreenEdgeLeave => {
+                self.remote_controlling_us = false;
+                self.entered_at = None;
                 self.release_local_inbound_modifiers();
+                self.park_local_cursor();
             }
             ControlMessage::ScreenEdgeReturn { edge: _, x, y } => {
                 self.set_forwarding_active(false);
+                self.remote_controlling_us = false;
+                self.entered_at = None;
                 self.edge_detector.mark_returned();
                 self.emulation
                     .emit(EmulatedInputEvent::MouseMoveAbs { x, y })
@@ -538,6 +724,17 @@ impl SessionCoordinator {
                 };
                 self.topology.set_peer_monitors(effective_peer, monitors);
                 self.refresh_dpi_scaler();
+            }
+            ControlMessage::MonitorLinkSync { link } => {
+                let reciprocal = MonitorLink {
+                    source_peer: link.target_peer,
+                    source_monitor_id: link.target_monitor_id.clone(),
+                    source_edge: link.source_edge.opposite(),
+                    target_peer: link.source_peer,
+                    target_monitor_id: link.source_monitor_id.clone(),
+                };
+                self.topology.add_link(link);
+                self.topology.add_link(reciprocal);
             }
             msg @ (ControlMessage::ClipboardOffer { .. }
             | ControlMessage::ClipboardChunk { .. }) => {
@@ -595,11 +792,20 @@ impl SessionCoordinator {
                 window_id,
                 warp_cursor,
             } => {
+                self.forwarding_active = false;
+                self.capture.set_forwarding_active(false);
+                self.remote_controlling_us = true;
+                self.entered_at = Some(Instant::now());
+                self.edge_detector.mark_returned();
                 let (outcome, center) = self.switcher.focus_local(window_id, warp_cursor);
-                if let (FocusOutcome::Focused, Some((cx, cy))) = (outcome, center) {
-                    self.emulation
-                        .emit(EmulatedInputEvent::MouseMoveAbs { x: cx, y: cy })
-                        .map_err(|e| format!("warp cursor to focused window: {e}"))?;
+                if warp_cursor {
+                    let target_pos = center
+                        .or_else(|| self.topology.primary_center(self.switcher.local_peer_id()));
+                    if let Some((cx, cy)) = target_pos {
+                        self.emulation
+                            .emit(EmulatedInputEvent::MouseMoveAbs { x: cx, y: cy })
+                            .map_err(|e| format!("warp cursor to focused window: {e}"))?;
+                    }
                 }
                 let _ = self
                     .session
@@ -615,7 +821,10 @@ impl SessionCoordinator {
                     tracing::debug!(?window_id, ?outcome, "remote focus handoff complete");
                 }
             }
-            ControlMessage::WindowDelta { .. } | ControlMessage::Heartbeat { .. } => {}
+            ControlMessage::WindowDelta { .. }
+            | ControlMessage::Heartbeat { .. }
+            | ControlMessage::Ping { .. }
+            | ControlMessage::Pong { .. } => {}
         }
         Ok(())
     }

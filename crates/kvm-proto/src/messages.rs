@@ -1,4 +1,4 @@
-use kvm_core::{MonitorRect, PeerId, ScreenEdge, WindowId, WindowInfo};
+use kvm_core::{MonitorLink, MonitorRect, PeerId, ScreenEdge, WindowId, WindowInfo};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -181,6 +181,9 @@ pub enum ControlMessage {
         peer_id: PeerId,
         monitors: Vec<MonitorRect>,
     },
+    MonitorLinkSync {
+        link: MonitorLink,
+    },
     ClipboardOffer {
         offer_id: u64,
         mime: String,
@@ -193,6 +196,14 @@ pub enum ControlMessage {
     },
     Heartbeat {
         timestamp_ms: u64,
+    },
+    Ping {
+        seq: u64,
+        sent_us: u64,
+    },
+    Pong {
+        seq: u64,
+        echo_us: u64,
     },
 }
 
@@ -208,11 +219,14 @@ impl ControlMessage {
             | Self::ScreenEdgeEnter { .. }
             | Self::ScreenEdgeLeave
             | Self::ScreenEdgeReturn { .. }
-            | Self::Heartbeat { .. } => ControlPriority::Critical,
+            | Self::Heartbeat { .. }
+            | Self::Ping { .. }
+            | Self::Pong { .. } => ControlPriority::Critical,
             Self::WindowListSnapshot { .. }
             | Self::WindowDelta { .. }
             | Self::IconRequest { .. }
-            | Self::MonitorTopologySync { .. } => ControlPriority::Normal,
+            | Self::MonitorTopologySync { .. }
+            | Self::MonitorLinkSync { .. } => ControlPriority::Normal,
             Self::IconChunk { .. } | Self::ClipboardOffer { .. } | Self::ClipboardChunk { .. } => {
                 ControlPriority::Bulk
             }

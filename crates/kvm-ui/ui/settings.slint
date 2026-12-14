@@ -12,7 +12,7 @@ export struct PairedPeerRow {
 export component SettingsWindow inherits Window {
     title: "yestkvm — Setup & Control Center";
     width: 780px;
-    height: 672px;
+    height: 704px;
     background: #0f1115;
 
     in property <string> version-text: "yestkvm 0.1.0";
@@ -22,7 +22,8 @@ export component SettingsWindow inherits Window {
     in property <string> network-profile: "Unknown";
     in property <string> ports-text: "TCP 24800 / UDP 24801";
     in-out property <bool> clipboard-enabled: true;
-    in-out property <bool> unified-alt-tab: false;
+    in-out property <bool> unified-alt-tab: true;
+    in-out property <int> active-tab: 0;
 
     in property <bool> has-connected-peer: false;
     in property <bool> has-pending-pairing: false;
@@ -34,6 +35,19 @@ export component SettingsWindow inherits Window {
     in property <[PairedPeerRow]> paired-peers: [];
     in property <[string]> monitors: [];
     in property <string> active-edge: "";
+
+    in property <string> diag-rtt-text: "-- ms";
+    in property <int> diag-rtt-level: -1;
+    in property <string> diag-jitter-text: "-- ms";
+    in property <string> diag-input-state: "Standby";
+    in property <string> diag-net-quality: "Ethernet (1000 Hz)";
+    in property <string> diag-udp-stats: "TX: 0 • RX: 0 • Drop: 0";
+    in property <string> diag-tcp-stats: "TX: 0 • RX: 0";
+    in property <string> diag-uptime-text: "00:00";
+    in property <string> diag-remote-endpoint: "Not connected";
+    in property <string> diag-clipboard-stats: "Sent: 0 • Recv: 0";
+    in property <string> diag-clipboard-last: "Ready";
+    in property <string> diag-window-stats: "0 windows • 0 previews • 0 icons";
 
     in-out property <string> manual-endpoint: "";
     in property <string> banner-message: "";
@@ -50,6 +64,9 @@ export component SettingsWindow inherits Window {
     callback open-network-settings();
     callback refresh-requested();
     callback open-overlay-requested();
+    callback probe-latency();
+    callback panic-reclaim();
+    callback minimize-to-tray();
 
     VerticalLayout {
         padding: 18px;
@@ -112,6 +129,26 @@ export component SettingsWindow inherits Window {
                 spacing: 8px;
 
                 Rectangle {
+                    width: 76px;
+                    height: 32px;
+                    border-radius: 6px;
+                    background: #161920;
+                    border-width: 1px;
+                    border-color: #262b36;
+                    TouchArea {
+                        clicked => { root.minimize-to-tray(); }
+                    }
+                    Text {
+                        text: "To Tray";
+                        color: #cbd5e1;
+                        font-size: 12px;
+                        font-weight: 600;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+
+                Rectangle {
                     width: 78px;
                     height: 32px;
                     border-radius: 6px;
@@ -152,6 +189,59 @@ export component SettingsWindow inherits Window {
                 }
             }
         }
+
+        // Top Navigation Tabs (Setup & Control | Monitor & Diagnostics)
+        HorizontalLayout {
+            spacing: 8px;
+
+            Rectangle {
+                horizontal-stretch: 1;
+                height: 32px;
+                border-radius: 7px;
+                background: root.active-tab == 0 ? #1f2937 : #161920;
+                border-width: 1px;
+                border-color: root.active-tab == 0 ? #d97706 : #262b36;
+                TouchArea {
+                    clicked => { root.active-tab = 0; }
+                }
+                Text {
+                    text: "Setup & Control";
+                    color: root.active-tab == 0 ? #fbbf24 : #94a3b8;
+                    font-size: 12px;
+                    font-weight: 700;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+
+            Rectangle {
+                horizontal-stretch: 1;
+                height: 32px;
+                border-radius: 7px;
+                background: root.active-tab == 1 ? #1f2937 : #161920;
+                border-width: 1px;
+                border-color: root.active-tab == 1 ? #38bdf8 : #262b36;
+                TouchArea {
+                    clicked => {
+                        root.active-tab = 1;
+                        root.refresh-requested();
+                    }
+                }
+                Text {
+                    text: "Monitor & Diagnostics • " + (root.has-connected-peer ? root.diag-rtt-text : "Standby");
+                    color: root.active-tab == 1 ? #7dd3fc : #94a3b8;
+                    font-size: 12px;
+                    font-weight: 700;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+        }
+
+        // TAB 0: Setup & Control
+        if root.active-tab == 0: VerticalLayout {
+            vertical-stretch: 1;
+            spacing: 10px;
 
         // Local Identity & Network Summary Card
         Rectangle {
@@ -662,7 +752,7 @@ export component SettingsWindow inherits Window {
                     alignment: space-between;
 
                     Text {
-                        text: "2. Screen Edge Link (other PC side relative to This PC)";
+                        text: "2. Screen Edge Link (auto-syncs opposite return edge to other PC)";
                         color: #e2e8f0;
                         font-size: 12px;
                         font-weight: 600;
@@ -731,59 +821,328 @@ export component SettingsWindow inherits Window {
                     alignment: space-between;
 
                     Text {
-                        text: "Alt+Tab Switcher Mode (keep Native Windows Alt+Tab or use Cross-PC Grid)";
+                        text: "Unified Cross-PC Alt+Tab (ON = Windows-style cross-PC cards & previews • OFF = Windows default)";
                         color: #e2e8f0;
-                        font-size: 12px;
+                        font-size: 11px;
                         font-weight: 600;
                         vertical-alignment: center;
+                        overflow: elide;
+                    }
+
+                    Rectangle {
+                        width: 72px;
+                        height: 24px;
+                        border-radius: 12px;
+                        background: root.unified-alt-tab ? #b45309 : #262b36;
+                        border-width: 1px;
+                        border-color: root.unified-alt-tab ? #fbbf24 : #475569;
+                        TouchArea {
+                            clicked => {
+                                root.unified-alt-tab = !root.unified-alt-tab;
+                                root.toggle-unified-alt-tab(root.unified-alt-tab);
+                            }
+                        }
+                        Text {
+                            text: root.unified-alt-tab ? "ON" : "OFF";
+                            color: #f8fafc;
+                            font-size: 10px;
+                            font-weight: 700;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+            }
+        }
+        } // end TAB 0
+
+        // TAB 1: Monitor & Diagnostics
+        if root.active-tab == 1: VerticalLayout {
+            vertical-stretch: 1;
+            spacing: 10px;
+
+            // KPI Summary Row
+            HorizontalLayout {
+                spacing: 10px;
+
+                Rectangle {
+                    horizontal-stretch: 1;
+                    height: 68px;
+                    border-radius: 9px;
+                    background: #161920;
+                    border-width: 1px;
+                    border-color: root.diag-rtt-level == 0 ? #059669 : (root.diag-rtt-level == 1 ? #d97706 : (root.diag-rtt-level == 2 ? #dc2626 : #262b36));
+
+                    VerticalLayout {
+                        alignment: center;
+                        padding: 10px;
+                        spacing: 3px;
+                        Text {
+                            text: "PING (RTT)";
+                            color: #94a3b8;
+                            font-size: 10px;
+                            font-weight: 700;
+                        }
+                        Text {
+                            text: root.diag-rtt-text;
+                            color: root.diag-rtt-level == 0 ? #34d399 : (root.diag-rtt-level == 1 ? #fbbf24 : (root.diag-rtt-level == 2 ? #f87171 : #cbd5e1));
+                            font-size: 16px;
+                            font-weight: 700;
+                        }
+                    }
+                }
+
+                Rectangle {
+                    horizontal-stretch: 1;
+                    height: 68px;
+                    border-radius: 9px;
+                    background: #161920;
+                    border-width: 1px;
+                    border-color: #262b36;
+
+                    VerticalLayout {
+                        alignment: center;
+                        padding: 10px;
+                        spacing: 3px;
+                        Text {
+                            text: "JITTER";
+                            color: #94a3b8;
+                            font-size: 10px;
+                            font-weight: 700;
+                        }
+                        Text {
+                            text: root.diag-jitter-text;
+                            color: #e2e8f0;
+                            font-size: 16px;
+                            font-weight: 700;
+                        }
+                    }
+                }
+
+                Rectangle {
+                    horizontal-stretch: 1;
+                    height: 68px;
+                    border-radius: 9px;
+                    background: #161920;
+                    border-width: 1px;
+                    border-color: #262b36;
+
+                    VerticalLayout {
+                        alignment: center;
+                        padding: 10px;
+                        spacing: 3px;
+                        Text {
+                            text: "INPUT FOCUS";
+                            color: #94a3b8;
+                            font-size: 10px;
+                            font-weight: 700;
+                        }
+                        Text {
+                            text: root.diag-input-state;
+                            color: #7dd3fc;
+                            font-size: 13px;
+                            font-weight: 700;
+                            overflow: elide;
+                        }
+                    }
+                }
+
+                Rectangle {
+                    horizontal-stretch: 1;
+                    height: 68px;
+                    border-radius: 9px;
+                    background: #161920;
+                    border-width: 1px;
+                    border-color: #262b36;
+
+                    VerticalLayout {
+                        alignment: center;
+                        padding: 10px;
+                        spacing: 3px;
+                        Text {
+                            text: "MOUSE RATE";
+                            color: #94a3b8;
+                            font-size: 10px;
+                            font-weight: 700;
+                        }
+                        Text {
+                            text: root.diag-net-quality;
+                            color: #e2e8f0;
+                            font-size: 12px;
+                            font-weight: 700;
+                            overflow: elide;
+                        }
+                    }
+                }
+            }
+
+            // Transport & Packet Telemetry Card
+            Rectangle {
+                border-radius: 9px;
+                background: #161920;
+                border-width: 1px;
+                border-color: #262b36;
+
+                VerticalLayout {
+                    padding: 12px;
+                    spacing: 6px;
+
+                    Text {
+                        text: "Transport & Packet Telemetry";
+                        color: #38bdf8;
+                        font-size: 12px;
+                        font-weight: 700;
                     }
 
                     HorizontalLayout {
-                        spacing: 4px;
-                        Rectangle {
-                            width: 92px;
-                            height: 26px;
-                            border-radius: 5px;
-                            background: !root.unified-alt-tab ? #0369a1 : #0f1115;
-                            border-width: 1px;
-                            border-color: !root.unified-alt-tab ? #38bdf8 : #2d3444;
-                            TouchArea {
-                                clicked => {
-                                    root.unified-alt-tab = false;
-                                    root.toggle-unified-alt-tab(false);
-                                }
-                            }
-                            Text {
-                                text: "Native OS";
-                                color: !root.unified-alt-tab ? #f8fafc : #94a3b8;
-                                font-size: 11px;
-                                font-weight: 700;
-                                horizontal-alignment: center;
-                                vertical-alignment: center;
-                            }
+                        alignment: space-between;
+                        Text {
+                            text: "Remote Peer UDP: " + root.diag-remote-endpoint;
+                            color: #cbd5e1;
+                            font-size: 11px;
                         }
-                        Rectangle {
-                            width: 124px;
-                            height: 26px;
-                            border-radius: 5px;
-                            background: root.unified-alt-tab ? #d97706 : #0f1115;
-                            border-width: 1px;
-                            border-color: root.unified-alt-tab ? #fbbf24 : #2d3444;
-                            TouchArea {
-                                clicked => {
-                                    root.unified-alt-tab = true;
-                                    root.toggle-unified-alt-tab(true);
-                                }
-                            }
-                            Text {
-                                text: "Unified Cross-PC";
-                                color: root.unified-alt-tab ? #0f1115 : #cbd5e1;
-                                font-size: 11px;
-                                font-weight: 700;
-                                horizontal-alignment: center;
-                                vertical-alignment: center;
-                            }
+                        Text {
+                            text: "Uptime: " + root.diag-uptime-text;
+                            color: #94a3b8;
+                            font-size: 11px;
                         }
+                    }
+
+                    HorizontalLayout {
+                        alignment: space-between;
+                        Text {
+                            text: "Fast Path (UDP ChaCha20): " + root.diag-udp-stats;
+                            color: #e2e8f0;
+                            font-size: 12px;
+                            font-weight: 600;
+                        }
+                        Text {
+                            text: "TCP Control: " + root.diag-tcp-stats;
+                            color: #cbd5e1;
+                            font-size: 11px;
+                        }
+                    }
+                }
+            }
+
+            // Sync Health & Displays Card
+            Rectangle {
+                vertical-stretch: 1;
+                border-radius: 9px;
+                background: #161920;
+                border-width: 1px;
+                border-color: #262b36;
+
+                VerticalLayout {
+                    alignment: start;
+                    padding: 12px;
+                    spacing: 6px;
+
+                    Text {
+                        text: "Clipboard, Window Previews & Displays";
+                        color: #f59e0b;
+                        font-size: 12px;
+                        font-weight: 700;
+                    }
+
+                    HorizontalLayout {
+                        alignment: space-between;
+                        Text {
+                            text: "Shared Clipboard: " + root.diag-clipboard-stats;
+                            color: #e2e8f0;
+                            font-size: 11px;
+                        }
+                        Text {
+                            text: "Last: " + root.diag-clipboard-last;
+                            color: #94a3b8;
+                            font-size: 11px;
+                            overflow: elide;
+                        }
+                    }
+
+                    Text {
+                        text: "Switcher Cache: " + root.diag-window-stats;
+                        color: #cbd5e1;
+                        font-size: 11px;
+                    }
+
+                    for m in root.monitors: Rectangle {
+                        height: 24px;
+                        border-radius: 5px;
+                        background: #0f1115;
+                        border-width: 1px;
+                        border-color: #222732;
+                        Text {
+                            x: 8px;
+                            width: parent.width - 16px;
+                            text: m;
+                            color: #cbd5e1;
+                            font-size: 11px;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                    }
+                }
+            }
+
+            // Diagnostic Actions Row
+            HorizontalLayout {
+                spacing: 8px;
+
+                Rectangle {
+                    horizontal-stretch: 1;
+                    height: 32px;
+                    border-radius: 6px;
+                    background: #0369a1;
+                    TouchArea {
+                        clicked => {
+                            root.probe-latency();
+                            root.refresh-requested();
+                        }
+                    }
+                    Text {
+                        text: "Ping Now";
+                        color: #f8fafc;
+                        font-size: 12px;
+                        font-weight: 700;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+
+                Rectangle {
+                    horizontal-stretch: 1;
+                    height: 32px;
+                    border-radius: 6px;
+                    background: #7f1d1d;
+                    TouchArea {
+                        clicked => { root.panic-reclaim(); }
+                    }
+                    Text {
+                        text: "Panic Reclaim";
+                        color: #fecaca;
+                        font-size: 12px;
+                        font-weight: 700;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+
+                Rectangle {
+                    horizontal-stretch: 1;
+                    height: 32px;
+                    border-radius: 6px;
+                    background: #78350f;
+                    TouchArea {
+                        clicked => { root.open-overlay-requested(); }
+                    }
+                    Text {
+                        text: "Preview Alt+Tab";
+                        color: #fef3c7;
+                        font-size: 12px;
+                        font-weight: 700;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
                     }
                 }
             }
@@ -808,7 +1167,7 @@ export component SettingsWindow inherits Window {
         }
 
         Text {
-            text: "Shortcuts: Alt+Tab = Switch Windows Across PCs • Ctrl+Alt+Backspace or 2x Scroll Lock = Panic Reclaim";
+            text: "Close [X] hides to taskbar tray • Ctrl+Alt+Backspace or 2x Scroll Lock = Panic Reclaim";
             color: #64748b;
             font-size: 11px;
             horizontal-alignment: center;

@@ -1,10 +1,11 @@
 use kvm_core::{
     DpiDeltaScaler, DpiScale, EdgeDetector, LockFreeDeltaCoalescer, MonitorLink, MonitorRect,
-    MonitorTopology, NetworkQuality, PeerId, UnifiedWindowAggregator, WindowId, WindowInfo,
+    MonitorTopology, NetworkQuality, PeerId, ScreenEdge, UnifiedWindowAggregator, WindowId,
+    WindowInfo,
 };
 use kvm_daemon::{
     ClipboardPayload, ClipboardSyncEngine, MockClipboardProvider, SessionCoordinator,
-    UnifiedSwitcherEngine,
+    UnifiedSwitcherEngine, encode_icon_blob, encode_thumbnail_blob,
 };
 use kvm_discovery::{
     DeviceIdentity, DiscoveryEvent, InMemorySecretStore, MdnsPeerDiscovery, NetworkProfileStatus,
@@ -16,8 +17,8 @@ use kvm_input_capture::{CaptureConfig, CapturedInputEvent, InputCapture};
 use kvm_input_emulation::mock::MockInputEmulation;
 use kvm_input_emulation::{EmulatedInputEvent, InputEmulation};
 use kvm_ipc::{
-    DEFAULT_IPC_ENDPOINT, DaemonConfigSummary, DiscoveredPeerItem, IpcRequest, IpcResponse,
-    IpcServer, OverlayIpcEvent, PeerMonitorItem, PeerSummary, PendingPairingInfo,
+    DEFAULT_IPC_ENDPOINT, DaemonConfigSummary, DiagnosticsSnapshot, DiscoveredPeerItem, IpcRequest,
+    IpcResponse, IpcServer, OverlayIpcEvent, PeerMonitorItem, PeerSummary, PendingPairingInfo,
     SetupStateSnapshot,
 };
 use kvm_proto::{
@@ -26,12 +27,107 @@ use kvm_proto::{
 };
 use kvm_window_mgr::mock::MockWindowManager;
 use kvm_window_mgr::{FocusResult, WindowManager};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs, UdpSocket};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, mpsc, oneshot};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+const fn default_true() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct PersistedPrefs {
+    #[serde(default = "default_true")]
+    unified_alt_tab: bool,
+    #[serde(default = "default_true")]
+    clipboard_enabled: bool,
+    #[serde(default)]
+    preferred_edge: Option<ScreenEdge>,
+}
+
+impl Default for PersistedPrefs {
+    fn default() -> Self {
+        Self {
+            unified_alt_tab: true,
+            clipboard_enabled: true,
+            preferred_edge: None,
+        }
+    }
+}
+
+fn prefs_file_path() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        std::env::var_os("LOCALAPPDATA")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(|dir| PathBuf::from(dir).join("yestkvm").join("config.json"))
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+            .map(|dir| dir.join("yestkvm").join("config.json"))
+    }
+}
+
+fn load_persisted_prefs(ephemeral: bool) -> PersistedPrefs {
+    if ephemeral {
+        return PersistedPrefs::default();
+    }
+    let Some(path) = prefs_file_path() else {
+        return PersistedPrefs::default();
+    };
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return PersistedPrefs::default();
+    };
+    serde_json::from_str(&raw).unwrap_or_default()
+}
+
+fn save_persisted_prefs(ephemeral: bool, prefs: &PersistedPrefs) {
+    if ephemeral {
+        return;
+    }
+    let Some(path) = prefs_file_path() else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(prefs) {
+        let _ = std::fs::write(path, json);
+    }
+}
+
+#[cfg(target_os = "windows")]
+struct HighResTimerGuard(u32);
+
+#[cfg(target_os = "windows")]
+impl HighResTimerGuard {
+    fn new(period_ms: u32) -> Self {
+        // SAFETY: Requests 1 ms multimedia timer period during active KVM forwarding.
+        unsafe {
+            let _ = windows::Win32::Media::timeBeginPeriod(period_ms);
+        }
+        Self(period_ms)
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for HighResTimerGuard {
+    fn drop(&mut self) {
+        // SAFETY: Restores default OS timer resolution cleanly on session teardown.
+        unsafe {
+            let _ = windows::Win32::Media::timeEndPeriod(self.0);
+        }
+    }
+}
 
 struct DaemonArgs {
     version: bool,
@@ -43,8 +139,8 @@ struct DaemonArgs {
     ephemeral: bool,
     pair: bool,
     forward: bool,
-    clipboard_enabled: bool,
-    unified_alt_tab: bool,
+    clipboard_enabled: Option<bool>,
+    unified_alt_tab: Option<bool>,
 }
 
 impl Default for DaemonArgs {
@@ -59,8 +155,8 @@ impl Default for DaemonArgs {
             ephemeral: false,
             pair: false,
             forward: false,
-            clipboard_enabled: true,
-            unified_alt_tab: false,
+            clipboard_enabled: None,
+            unified_alt_tab: None,
         }
     }
 }
@@ -145,8 +241,9 @@ fn parse_args() -> Result<DaemonArgs, String> {
             "--ephemeral" => cfg.ephemeral = true,
             "--pair" => cfg.pair = true,
             "--forward" => cfg.forward = true,
-            "--no-clipboard" => cfg.clipboard_enabled = false,
-            "--unified-alt-tab" => cfg.unified_alt_tab = true,
+            "--no-clipboard" => cfg.clipboard_enabled = Some(false),
+            "--unified-alt-tab" => cfg.unified_alt_tab = Some(true),
+            "--no-unified-alt-tab" => cfg.unified_alt_tab = Some(false),
             "--listen" => {
                 let raw = args.next().ok_or("--listen requires a port")?;
                 cfg.listen_port = raw.parse().map_err(|_| format!("invalid port: {raw}"))?;
@@ -202,6 +299,7 @@ fn verify_self_check() -> Result<usize, String> {
         app_name: "yestkvm".into(),
         title: "Self-Test".into(),
         icon_hash: Some(IconCache::compute_hash(b"icon")),
+        thumbnail_hash: None,
         is_elevated: false,
         last_active_ms: 1,
     }]);
@@ -306,7 +404,7 @@ fn create_platform_window_mgr(local_peer_id: PeerId, name: &str) -> Box<dyn Wind
 fn create_platform_clipboard() -> Box<dyn kvm_daemon::ClipboardProvider> {
     #[cfg(target_os = "windows")]
     {
-        Box::new(kvm_daemon::WindowsClipboardProvider)
+        Box::new(kvm_daemon::WindowsClipboardProvider::new())
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -377,6 +475,8 @@ enum DaemonCommand {
         hash: [u8; 32],
         reply: oneshot::Sender<Option<(u32, u32, Vec<u8>)>>,
     },
+    ProbeLatency,
+    PanicReclaim,
     Disconnect,
 }
 
@@ -388,6 +488,9 @@ struct PendingPairingState {
     info: PendingPairingInfo,
     decision_tx: Option<flume::Sender<bool>>,
 }
+
+type CachedRgba = (u32, u32, Vec<u8>);
+type ImageCacheMap = Arc<Mutex<HashMap<[u8; 32], CachedRgba>>>;
 
 struct IpcSnapshotState {
     local_peer_id: PeerId,
@@ -404,6 +507,10 @@ struct IpcSnapshotState {
     pending_pairing: Option<PendingPairingState>,
     last_error: Option<String>,
     config: DaemonConfigSummary,
+    diagnostics: DiagnosticsSnapshot,
+    preferred_edge: Option<ScreenEdge>,
+    ephemeral: bool,
+    standby_image_cache: ImageCacheMap,
     cmd_tx: Option<mpsc::Sender<DaemonCommand>>,
     standby_tx: Option<mpsc::Sender<StandbyCommand>>,
 }
@@ -413,6 +520,8 @@ impl IpcSnapshotState {
         local_peer_id: PeerId,
         local_addresses: Vec<String>,
         config: DaemonConfigSummary,
+        preferred_edge: Option<ScreenEdge>,
+        ephemeral: bool,
     ) -> Self {
         Self {
             local_peer_id,
@@ -429,10 +538,29 @@ impl IpcSnapshotState {
             pending_pairing: None,
             last_error: None,
             config,
+            diagnostics: DiagnosticsSnapshot::default(),
+            preferred_edge,
+            ephemeral,
+            standby_image_cache: Arc::new(Mutex::new(HashMap::new())),
             cmd_tx: None,
             standby_tx: None,
         }
     }
+}
+
+fn persist_state_prefs(state_ref: &Arc<Mutex<IpcSnapshotState>>) {
+    let (ephemeral, prefs) = {
+        let guard = state_ref.lock().expect("ipc snapshot mutex");
+        (
+            guard.ephemeral,
+            PersistedPrefs {
+                unified_alt_tab: guard.config.unified_alt_tab,
+                clipboard_enabled: guard.config.clipboard_enabled,
+                preferred_edge: guard.preferred_edge,
+            },
+        )
+    };
+    save_persisted_prefs(ephemeral, &prefs);
 }
 
 fn collect_peer_summaries(state: &IpcSnapshotState, store: &dyn SecretStore) -> Vec<PeerSummary> {
@@ -502,6 +630,7 @@ fn build_setup_state(state: &IpcSnapshotState, store: &dyn SecretStore) -> Setup
         monitors: state.monitors.clone(),
         links: state.links.clone(),
         last_error: state.last_error.clone(),
+        diagnostics: state.diagnostics.clone(),
     }
 }
 
@@ -565,6 +694,37 @@ fn spawn_local_ipc_server(
                                     };
                                     let _ = conn
                                         .send(&IpcResponse::SetupState(Box::new(snapshot)))
+                                        .await;
+                                }
+                                Ok(IpcRequest::ProbeLatency) => {
+                                    let cmd_tx = {
+                                        state_ref.lock().expect("ipc snapshot mutex").cmd_tx.clone()
+                                    };
+                                    let resp = if let Some(tx) = cmd_tx {
+                                        let _ = tx.send(DaemonCommand::ProbeLatency).await;
+                                        IpcResponse::Ok {
+                                            message: "Sent live ping probe to peer.".into(),
+                                        }
+                                    } else {
+                                        IpcResponse::Error(
+                                            "Connect to a peer first to measure ping/latency."
+                                                .into(),
+                                        )
+                                    };
+                                    let _ = conn.send(&resp).await;
+                                }
+                                Ok(IpcRequest::PanicReclaim) => {
+                                    let cmd_tx = {
+                                        state_ref.lock().expect("ipc snapshot mutex").cmd_tx.clone()
+                                    };
+                                    if let Some(tx) = cmd_tx {
+                                        let _ = tx.send(DaemonCommand::PanicReclaim).await;
+                                    }
+                                    let _ = conn
+                                        .send(&IpcResponse::Ok {
+                                            message: "Reclaimed mouse & keyboard focus on This PC."
+                                                .into(),
+                                        })
                                         .await;
                                 }
                                 Ok(IpcRequest::ConnectPeer { endpoint }) => {
@@ -693,6 +853,7 @@ fn spawn_local_ipc_server(
                                         guard.config.clipboard_enabled = enabled;
                                         (guard.cmd_tx.clone(), guard.config.clone())
                                     };
+                                    persist_state_prefs(&state_ref);
                                     if let Some(tx) = cmd_tx {
                                         let (reply_tx, reply_rx) = oneshot::channel();
                                         if tx
@@ -717,6 +878,7 @@ fn spawn_local_ipc_server(
                                         guard.config.unified_alt_tab = enabled;
                                         (guard.cmd_tx.clone(), guard.config.clone())
                                     };
+                                    persist_state_prefs(&state_ref);
                                     if let Some(tx) = cmd_tx {
                                         let (reply_tx, reply_rx) = oneshot::channel();
                                         if tx
@@ -735,18 +897,64 @@ fn spawn_local_ipc_server(
                                     let _ = conn.send(&IpcResponse::Config(cfg)).await;
                                 }
                                 Ok(IpcRequest::ListWindows { filter }) => {
-                                    let (cached_windows, local_peer_id, display_name) = {
+                                    let (
+                                        cached_windows,
+                                        local_peer_id,
+                                        display_name,
+                                        standby_cache,
+                                    ) = {
                                         let guard = state_ref.lock().expect("ipc snapshot mutex");
                                         (
                                             guard.windows.clone(),
                                             guard.local_peer_id,
                                             guard.config.display_name.clone(),
+                                            Arc::clone(&guard.standby_image_cache),
                                         )
                                     };
                                     let windows = if cached_windows.is_empty() {
-                                        create_platform_window_mgr(local_peer_id, &display_name)
-                                            .list_windows()
-                                            .unwrap_or_default()
+                                        tokio::task::spawn_blocking(move || {
+                                            let mgr = create_platform_window_mgr(
+                                                local_peer_id,
+                                                &display_name,
+                                            );
+                                            let mut list = mgr.list_windows().unwrap_or_default();
+                                            let mut imgs = HashMap::new();
+                                            for (idx, win) in list.iter_mut().enumerate() {
+                                                if let Ok(Some(bmp)) =
+                                                    mgr.extract_icon(win.window_id)
+                                                {
+                                                    let blob = encode_icon_blob(&bmp);
+                                                    let hash = IconCache::compute_hash(&blob);
+                                                    win.icon_hash = Some(hash);
+                                                    imgs.insert(
+                                                        hash,
+                                                        (bmp.width, bmp.height, bmp.rgba),
+                                                    );
+                                                }
+                                                if idx < 12
+                                                    && let Ok(Some(thumb)) = mgr.capture_thumbnail(
+                                                        win.window_id,
+                                                        204,
+                                                        116,
+                                                    )
+                                                    && let Some(blob) =
+                                                        encode_thumbnail_blob(&thumb)
+                                                {
+                                                    let hash = IconCache::compute_hash(&blob);
+                                                    win.thumbnail_hash = Some(hash);
+                                                    imgs.insert(
+                                                        hash,
+                                                        (thumb.width, thumb.height, thumb.rgba),
+                                                    );
+                                                }
+                                            }
+                                            *standby_cache
+                                                .lock()
+                                                .expect("standby image cache mutex") = imgs;
+                                            list
+                                        })
+                                        .await
+                                        .unwrap_or_default()
                                     } else {
                                         cached_windows
                                     };
@@ -848,6 +1056,7 @@ fn spawn_local_ipc_server(
                                     let cmd_tx = {
                                         let mut guard =
                                             state_ref.lock().expect("ipc snapshot mutex");
+                                        guard.preferred_edge = Some(link.source_edge);
                                         guard.links.retain(|existing| {
                                             !(existing.source_peer == link.source_peer
                                                 && existing.source_monitor_id
@@ -857,6 +1066,7 @@ fn spawn_local_ipc_server(
                                         guard.links.push(link.clone());
                                         guard.cmd_tx.clone()
                                     };
+                                    persist_state_prefs(&state_ref);
                                     if let Some(tx) = cmd_tx {
                                         let (reply_tx, reply_rx) = oneshot::channel();
                                         let _ = tx
@@ -920,8 +1130,12 @@ fn spawn_local_ipc_server(
                                     let _ = conn.send(&resp).await;
                                 }
                                 Ok(IpcRequest::GetIcon { hash }) => {
-                                    let cmd_tx = {
-                                        state_ref.lock().expect("ipc snapshot mutex").cmd_tx.clone()
+                                    let (cmd_tx, standby_cache) = {
+                                        let guard = state_ref.lock().expect("ipc snapshot mutex");
+                                        (
+                                            guard.cmd_tx.clone(),
+                                            Arc::clone(&guard.standby_image_cache),
+                                        )
                                     };
                                     let mut icon_resp =
                                         IpcResponse::Error("icon unavailable".into());
@@ -943,6 +1157,18 @@ fn spawn_local_ipc_server(
                                                 rgba,
                                             };
                                         }
+                                    } else if let Some((width, height, rgba)) = standby_cache
+                                        .lock()
+                                        .expect("standby image cache mutex")
+                                        .get(&hash)
+                                        .cloned()
+                                    {
+                                        icon_resp = IpcResponse::Icon {
+                                            hash,
+                                            width,
+                                            height,
+                                            rgba,
+                                        };
                                     }
                                     let _ = conn.send(&icon_resp).await;
                                 }
@@ -985,6 +1211,10 @@ async fn async_main(args: DaemonArgs) {
         );
     }
 
+    let prefs = load_persisted_prefs(args.ephemeral);
+    let effective_clipboard = args.clipboard_enabled.unwrap_or(prefs.clipboard_enabled);
+    let effective_unified = args.unified_alt_tab.unwrap_or(prefs.unified_alt_tab);
+
     let store = Arc::new(Mutex::new(open_secret_store(args.ephemeral)));
     let identity = {
         let mut guard = store.lock().expect("secret store mutex");
@@ -996,7 +1226,8 @@ async fn async_main(args: DaemonArgs) {
         name = %args.display_name,
         listen_port = args.listen_port,
         udp_port = args.udp_port,
-        clipboard = args.clipboard_enabled,
+        clipboard = effective_clipboard,
+        unified_alt_tab = effective_unified,
         profile = ?profile,
         "yestkvm-daemon starting"
     );
@@ -1006,12 +1237,17 @@ async fn async_main(args: DaemonArgs) {
         display_name: args.display_name.clone(),
         listen_port: args.listen_port,
         udp_port: args.udp_port,
-        clipboard_enabled: args.clipboard_enabled,
-        unified_alt_tab: args.unified_alt_tab,
+        clipboard_enabled: effective_clipboard,
+        unified_alt_tab: effective_unified,
         network_profile: format!("{profile:?}"),
     };
-    let mut initial_state =
-        IpcSnapshotState::new(local_peer_id, local_addresses, daemon_cfg.clone());
+    let mut initial_state = IpcSnapshotState::new(
+        local_peer_id,
+        local_addresses,
+        daemon_cfg.clone(),
+        prefs.preferred_edge,
+        args.ephemeral,
+    );
     if let Ok(local_mons) =
         create_platform_window_mgr(local_peer_id, &args.display_name).list_monitors()
     {
@@ -1079,7 +1315,7 @@ async fn async_main(args: DaemonArgs) {
     }
 
     let config = HybridConfig {
-        network_quality: NetworkQuality::WifiGood,
+        network_quality: NetworkQuality::Ethernet,
         ..HybridConfig::default()
     };
 
@@ -1310,6 +1546,88 @@ async fn async_main(args: DaemonArgs) {
     let _ = discovery.stop();
 }
 
+fn sync_ipc_snapshot(
+    ipc_state: &Arc<Mutex<IpcSnapshotState>>,
+    coordinator: &SessionCoordinator,
+    local_peer_id: PeerId,
+    remote_peer_id: PeerId,
+    remote_name: &str,
+) {
+    if let Ok(mut guard) = ipc_state.lock() {
+        let _ = local_peer_id;
+        guard.connected_peer = Some(remote_peer_id);
+        guard.active_peer = coordinator.is_forwarding_active().then_some(remote_peer_id);
+        guard.config.clipboard_enabled = coordinator.is_clipboard_enabled();
+        guard.config.unified_alt_tab = coordinator.is_unified_alt_tab();
+        guard.windows = coordinator
+            .switcher()
+            .aggregator()
+            .query("")
+            .into_iter()
+            .cloned()
+            .collect();
+        guard.monitors = coordinator
+            .topology()
+            .all_monitors()
+            .iter()
+            .map(|(peer_id, monitor)| PeerMonitorItem {
+                peer_id: *peer_id,
+                monitor: monitor.clone(),
+            })
+            .collect();
+        guard.links = coordinator.topology().links().to_vec();
+        guard.diagnostics = coordinator.diagnostics_snapshot(remote_name);
+    }
+}
+
+fn spawn_thumbnail_capture(
+    ids: Vec<WindowId>,
+    local_peer_id: PeerId,
+    display_name: String,
+    thumb_tx: mpsc::Sender<Vec<(WindowId, Vec<u8>)>>,
+) {
+    tokio::task::spawn_blocking(move || {
+        let mgr = create_platform_window_mgr(local_peer_id, &display_name);
+        let mut out = Vec::new();
+        for id in ids.into_iter().take(12) {
+            if let Ok(Some(bmp)) = mgr.capture_thumbnail(id, 204, 116)
+                && let Some(blob) = encode_thumbnail_blob(&bmp)
+            {
+                out.push((id, blob));
+            }
+        }
+        let _ = thumb_tx.blocking_send(out);
+    });
+}
+
+fn maybe_apply_preferred_edge(
+    coordinator: &mut SessionCoordinator,
+    local_peer_id: PeerId,
+    remote_peer_id: PeerId,
+    preferred_edge: Option<ScreenEdge>,
+) -> bool {
+    let Some(edge) = preferred_edge else {
+        return false;
+    };
+    if !coordinator.topology().links().is_empty() {
+        return true;
+    }
+    let local_mon = coordinator.topology().peer_monitors(local_peer_id);
+    let remote_mon = coordinator.topology().peer_monitors(remote_peer_id);
+    if let (Some(src), Some(dst)) = (local_mon.first(), remote_mon.first()) {
+        coordinator.set_monitor_link_and_sync(MonitorLink {
+            source_peer: local_peer_id,
+            source_monitor_id: src.id.clone(),
+            source_edge: edge,
+            target_peer: remote_peer_id,
+            target_monitor_id: dst.id.clone(),
+        });
+        true
+    } else {
+        false
+    }
+}
+
 async fn run_active_session(
     session: HybridSession,
     local_peer_id: PeerId,
@@ -1319,6 +1637,9 @@ async fn run_active_session(
     ipc_state: &Arc<Mutex<IpcSnapshotState>>,
     store: &Arc<Mutex<Box<dyn SecretStore>>>,
 ) {
+    #[cfg(target_os = "windows")]
+    let _timer_guard = HighResTimerGuard::new(1);
+
     let remote_peer_id = session.peer_id();
     let remote_name = session.peer_name().to_string();
     {
@@ -1332,6 +1653,23 @@ async fn run_active_session(
         );
     }
 
+    let (cmd_tx, mut cmd_rx) = mpsc::channel::<DaemonCommand>(64);
+    let (initial_clipboard, current_unified, preferred_edge, saved_links) = {
+        let mut guard = ipc_state.lock().expect("ipc snapshot mutex");
+        guard.cmd_tx = Some(cmd_tx);
+        guard.connected_peer = Some(remote_peer_id);
+        guard.connected_peer_name = Some(remote_name.clone());
+        guard.pending_pairing = None;
+        guard.last_error = None;
+        guard.connection_status = format!("Connected to {remote_name}");
+        (
+            guard.config.clipboard_enabled,
+            guard.config.unified_alt_tab,
+            guard.preferred_edge,
+            guard.links.clone(),
+        )
+    };
+
     let session = Arc::new(session);
     let mut coordinator = SessionCoordinator::start_full(
         session,
@@ -1343,9 +1681,14 @@ async fn run_active_session(
         Some(overlay_tx.clone()),
         config.network_quality,
         args.forward,
-        args.clipboard_enabled,
+        initial_clipboard,
     )
     .expect("start SessionCoordinator");
+    coordinator.set_unified_alt_tab(current_unified);
+
+    for link in saved_links {
+        coordinator.add_monitor_link(link);
+    }
 
     if let Err(err) = coordinator.sync_local_windows() {
         tracing::warn!(%err, "initial local window sync failed");
@@ -1353,41 +1696,56 @@ async fn run_active_session(
     if let Err(err) = coordinator.sync_local_monitors() {
         tracing::warn!(%err, "initial local monitor sync failed");
     }
-
-    let (cmd_tx, mut cmd_rx) = mpsc::channel::<DaemonCommand>(64);
-    let current_unified = {
-        let mut guard = ipc_state.lock().expect("ipc snapshot mutex");
-        for link in guard.links.clone() {
-            coordinator.add_monitor_link(link);
-        }
-        guard.cmd_tx = Some(cmd_tx);
-        guard.connected_peer = Some(remote_peer_id);
-        guard.connected_peer_name = Some(remote_name.clone());
-        guard.pending_pairing = None;
-        guard.last_error = None;
-        guard.connection_status = format!("Connected to {remote_name}");
-        guard.config.unified_alt_tab
-    };
-    coordinator.set_unified_alt_tab(current_unified);
+    sync_ipc_snapshot(
+        ipc_state,
+        &coordinator,
+        local_peer_id,
+        remote_peer_id,
+        &remote_name,
+    );
 
     #[cfg(target_os = "windows")]
     let watcher_res = kvm_window_mgr::windows::WindowsWindowWatcher::start();
     #[cfg(not(target_os = "windows"))]
     let watcher_res: Result<((), flume::Receiver<kvm_window_mgr::WindowChangeEvent>), ()> = Err(());
 
-    let watcher_rx = match watcher_res {
-        Ok((_watcher, rx)) => {
-            // Keep watcher alive until runtime exits.
-            std::mem::forget(_watcher);
-            Some(rx)
-        }
-        Err(_) => None,
+    let (_watcher_guard, watcher_rx) = match watcher_res {
+        Ok((watcher, rx)) => (Some(watcher), Some(rx)),
+        Err(_) => (None, None),
     };
+
+    let (thumb_tx, mut thumb_rx) = mpsc::channel::<Vec<(WindowId, Vec<u8>)>>(4);
+    let mut thumb_in_flight = false;
+    let initial_ids = coordinator.switcher().local_window_ids();
+    if !initial_ids.is_empty() {
+        thumb_in_flight = true;
+        spawn_thumbnail_capture(
+            initial_ids,
+            local_peer_id,
+            args.display_name.clone(),
+            thumb_tx.clone(),
+        );
+    }
+
+    let mut preferred_edge_applied = maybe_apply_preferred_edge(
+        &mut coordinator,
+        local_peer_id,
+        remote_peer_id,
+        preferred_edge,
+    );
+    let mut windows_dirty = false;
+    let mut last_window_sync = Instant::now();
 
     let mut clipboard_tick = tokio::time::interval(Duration::from_millis(250));
     clipboard_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut edge_tick = tokio::time::interval(Duration::from_millis(16));
     edge_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut ipc_sync_tick = tokio::time::interval(Duration::from_millis(250));
+    ipc_sync_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut debounce_tick = tokio::time::interval(Duration::from_millis(200));
+    debounce_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut thumb_tick = tokio::time::interval(Duration::from_millis(2500));
+    thumb_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
         tokio::select! {
@@ -1397,7 +1755,16 @@ async fn run_active_session(
                         tracing::info!(%reason, "session ended cleanly");
                         break;
                     }
-                    Ok(None) => {}
+                    Ok(None) => {
+                        if !preferred_edge_applied {
+                            preferred_edge_applied = maybe_apply_preferred_edge(
+                                &mut coordinator,
+                                local_peer_id,
+                                remote_peer_id,
+                                preferred_edge,
+                            );
+                        }
+                    }
                     Err(err) => {
                         tracing::error!(%err, "session terminated with error");
                         let mut guard = ipc_state.lock().expect("ipc snapshot mutex");
@@ -1408,6 +1775,17 @@ async fn run_active_session(
             }
             Some(cmd) = cmd_rx.recv() => {
                 handle_daemon_command(cmd, &mut coordinator, ipc_state);
+                sync_ipc_snapshot(
+                    ipc_state,
+                    &coordinator,
+                    local_peer_id,
+                    remote_peer_id,
+                    &remote_name,
+                );
+            }
+            Some(captured_thumbs) = thumb_rx.recv() => {
+                thumb_in_flight = false;
+                coordinator.apply_local_thumbnails(captured_thumbs);
             }
             _ = clipboard_tick.tick() => {
                 if let Err(err) = coordinator.sync_clipboard_now() {
@@ -1430,33 +1808,35 @@ async fn run_active_session(
                     if let Some(rx) = &watcher_rx {
                         while rx.try_recv().is_ok() {}
                     }
-                    let _ = coordinator.sync_local_windows();
+                    windows_dirty = true;
                 }
             }
-        }
-
-        if let Ok(mut guard) = ipc_state.lock() {
-            guard.connected_peer = Some(remote_peer_id);
-            guard.active_peer = coordinator.is_forwarding_active().then_some(remote_peer_id);
-            guard.config.clipboard_enabled = coordinator.is_clipboard_enabled();
-            guard.config.unified_alt_tab = coordinator.is_unified_alt_tab();
-            guard.windows = coordinator
-                .switcher()
-                .aggregator()
-                .query("")
-                .into_iter()
-                .cloned()
-                .collect();
-            guard.monitors = coordinator
-                .topology()
-                .all_monitors()
-                .iter()
-                .map(|(peer_id, monitor)| PeerMonitorItem {
-                    peer_id: *peer_id,
-                    monitor: monitor.clone(),
-                })
-                .collect();
-            guard.links = coordinator.topology().links().to_vec();
+            _ = debounce_tick.tick(), if windows_dirty && last_window_sync.elapsed() >= Duration::from_millis(600) => {
+                windows_dirty = false;
+                last_window_sync = Instant::now();
+                let _ = coordinator.sync_local_windows();
+            }
+            _ = thumb_tick.tick(), if !thumb_in_flight => {
+                let ids = coordinator.switcher().local_window_ids();
+                if !ids.is_empty() {
+                    thumb_in_flight = true;
+                    spawn_thumbnail_capture(
+                        ids,
+                        local_peer_id,
+                        args.display_name.clone(),
+                        thumb_tx.clone(),
+                    );
+                }
+            }
+            _ = ipc_sync_tick.tick() => {
+                sync_ipc_snapshot(
+                    ipc_state,
+                    &coordinator,
+                    local_peer_id,
+                    remote_peer_id,
+                    &remote_name,
+                );
+            }
         }
     }
 
@@ -1467,6 +1847,7 @@ async fn run_active_session(
         guard.active_peer = None;
         guard.windows.clear();
         guard.monitors.retain(|m| m.peer_id == local_peer_id);
+        guard.diagnostics = DiagnosticsSnapshot::default();
     }
 }
 
@@ -1503,11 +1884,17 @@ fn handle_daemon_command(
             let _ = reply.send(cfg);
         }
         DaemonCommand::SetMonitorLink { link, reply } => {
-            coordinator.add_monitor_link(link);
+            coordinator.set_monitor_link_and_sync(link);
             let _ = reply.send(());
         }
         DaemonCommand::GetIcon { hash, reply } => {
             let _ = reply.send(coordinator.switcher().get_cached_icon(&hash));
+        }
+        DaemonCommand::ProbeLatency => {
+            coordinator.probe_latency();
+        }
+        DaemonCommand::PanicReclaim => {
+            coordinator.panic_reclaim();
         }
         DaemonCommand::Disconnect => {
             coordinator.close_session();

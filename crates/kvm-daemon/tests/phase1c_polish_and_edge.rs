@@ -1,4 +1,6 @@
-use kvm_core::{DpiScale, MonitorLink, MonitorRect, NetworkQuality, PeerId, ScreenEdge};
+use kvm_core::{
+    DpiScale, MonitorLink, MonitorRect, NetworkQuality, PeerId, ScreenEdge, WindowId, WindowInfo,
+};
 use kvm_daemon::clipboard::encode_rgba_png;
 use kvm_daemon::{
     CLIPBOARD_CHUNK_SIZE, ClipboardPayload, ClipboardProvider, MockClipboardProvider,
@@ -8,8 +10,8 @@ use kvm_discovery::{DeviceIdentity, InMemorySecretStore};
 use kvm_input_capture::mock::MockInputCapture;
 use kvm_input_emulation::{EmulatedInputEvent, EmulationError, InputEmulation};
 use kvm_ipc::{
-    DaemonConfigSummary, DiscoveredPeerItem, IpcClient, IpcRequest, IpcResponse, IpcServer,
-    PeerMonitorItem, PendingPairingInfo, SetupStateSnapshot,
+    DaemonConfigSummary, DiagnosticsSnapshot, DiscoveredPeerItem, IpcClient, IpcRequest,
+    IpcResponse, IpcServer, PeerMonitorItem, PendingPairingInfo, SetupStateSnapshot,
 };
 use kvm_proto::{HybridConfig, HybridListener, HybridSession, PeerAuthPolicy};
 use kvm_window_mgr::macos_logic::{
@@ -119,6 +121,10 @@ impl WindowManager for SharedWindowMgr {
 
     fn list_monitors(&self) -> Result<Vec<MonitorRect>, WindowMgrError> {
         self.0.list_monitors()
+    }
+
+    fn cursor_pos(&self) -> Option<(i32, i32)> {
+        self.0.cursor_pos()
     }
 }
 
@@ -620,6 +626,7 @@ async fn setup_center_ipc_roundtrips_state_connect_pairing_and_disconnect() {
                         monitors: vec![],
                         links: vec![],
                         last_error: None,
+                        diagnostics: DiagnosticsSnapshot::default(),
                     }))
                 }
                 IpcRequest::ConnectPeer { endpoint } => {
@@ -697,4 +704,147 @@ async fn setup_center_ipc_roundtrips_state_connect_pairing_and_disconnect() {
     );
 
     srv_task.await.unwrap();
+}
+
+#[tokio::test]
+async fn reciprocal_edge_sync_return_edge_and_ping_rtt_work_over_loopback() {
+    let (id_a, sess_a, id_b, sess_b) = make_paired_sessions().await;
+
+    let wm_a = Arc::new(MockWindowManager::new(vec![WindowInfo {
+        peer_id: id_a,
+        peer_name: "PC-1".into(),
+        window_id: WindowId(10),
+        app_name: "Editor".into(),
+        title: "main.rs".into(),
+        icon_hash: None,
+        thumbnail_hash: None,
+        is_elevated: false,
+        last_active_ms: 100,
+    }]));
+    wm_a.set_monitors(vec![MonitorRect {
+        id: "M1".into(),
+        x: 0,
+        y: 0,
+        width: 1920,
+        height: 1080,
+        dpi_scale: DpiScale(100),
+    }]);
+    wm_a.set_window_center(WindowId(10), (500, 300));
+
+    let wm_b = Arc::new(MockWindowManager::new(vec![WindowInfo {
+        peer_id: id_b,
+        peer_name: "PC-2".into(),
+        window_id: WindowId(20),
+        app_name: "Browser".into(),
+        title: "Docs".into(),
+        icon_hash: None,
+        thumbnail_hash: None,
+        is_elevated: false,
+        last_active_ms: 200,
+    }]));
+    wm_b.set_monitors(vec![MonitorRect {
+        id: "M2".into(),
+        x: 0,
+        y: 0,
+        width: 1920,
+        height: 1080,
+        dpi_scale: DpiScale(100),
+    }]);
+    wm_b.set_window_center(WindowId(20), (800, 400));
+
+    let mut coord_a = SessionCoordinator::start_full(
+        Arc::clone(&sess_a),
+        id_a,
+        Box::new(MockInputCapture::new()),
+        Box::new(SharedEmu(Arc::new(Mutex::new(Vec::new())))),
+        Box::new(SharedWindowMgr(Arc::clone(&wm_a))),
+        Box::new(MockClipboardProvider::default()),
+        None,
+        NetworkQuality::Ethernet,
+        false,
+        true,
+    )
+    .unwrap();
+    let mut coord_b = SessionCoordinator::start_full(
+        Arc::clone(&sess_b),
+        id_b,
+        Box::new(MockInputCapture::new()),
+        Box::new(SharedEmu(Arc::new(Mutex::new(Vec::new())))),
+        Box::new(SharedWindowMgr(Arc::clone(&wm_b))),
+        Box::new(MockClipboardProvider::default()),
+        None,
+        NetworkQuality::Ethernet,
+        false,
+        true,
+    )
+    .unwrap();
+    coord_b.set_return_grace(Duration::ZERO);
+
+    coord_a.sync_local_monitors().unwrap();
+    coord_b.sync_local_monitors().unwrap();
+    let sync_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < sync_deadline {
+        if !coord_a.topology().peer_monitors(id_b).is_empty()
+            && !coord_b.topology().peer_monitors(id_a).is_empty()
+        {
+            break;
+        }
+        let _ = tokio::time::timeout(Duration::from_millis(20), coord_a.step()).await;
+        let _ = tokio::time::timeout(Duration::from_millis(20), coord_b.step()).await;
+    }
+
+    // 1. Linking Right on PC-1 automatically replicates opposite Left link on PC-2.
+    coord_a.set_monitor_link_and_sync(MonitorLink {
+        source_peer: id_a,
+        source_monitor_id: "M1".into(),
+        source_edge: ScreenEdge::Right,
+        target_peer: id_b,
+        target_monitor_id: "M2".into(),
+    });
+    let link_deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+    while tokio::time::Instant::now() < link_deadline && coord_b.topology().links().len() < 2 {
+        let _ = tokio::time::timeout(Duration::from_millis(20), coord_a.step()).await;
+        let _ = tokio::time::timeout(Duration::from_millis(20), coord_b.step()).await;
+    }
+    assert_eq!(coord_b.topology().links().len(), 2);
+
+    // 2. Live Ping/Pong populates RTT and TCP telemetry over loopback.
+    coord_a.probe_latency();
+    let rtt_deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+    while tokio::time::Instant::now() < rtt_deadline && sess_a.metrics_snapshot().rtt_us == 0 {
+        let _ = tokio::time::timeout(Duration::from_millis(20), coord_a.step()).await;
+        let _ = tokio::time::timeout(Duration::from_millis(20), coord_b.step()).await;
+    }
+    let metrics = sess_a.metrics_snapshot();
+    assert!(metrics.rtt_us > 0, "expected Pong to populate rtt_us");
+    assert!(metrics.tcp_tx_messages > 0);
+
+    // 3. Alt+Tab focus handoff to PC-2 activates remote control on PC-2 and forwarding on PC-1,
+    // and focusing a local PC-1 window restores local control cleanly.
+    coord_a.focus_window_via_ipc(id_b, WindowId(20));
+    let focus_deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+    while tokio::time::Instant::now() < focus_deadline && !coord_b.is_remote_controlling_us() {
+        let _ = tokio::time::timeout(Duration::from_millis(20), coord_a.step()).await;
+        let _ = tokio::time::timeout(Duration::from_millis(20), coord_b.step()).await;
+    }
+    assert!(coord_a.is_forwarding_active());
+    assert!(coord_b.is_remote_controlling_us());
+
+    // 4. Moving cursor outward on PC-2's Left edge emits ScreenEdgeReturn back to PC-1!
+    wm_b.set_cursor_pos(Some((0, 540)));
+    coord_a.coalescer().push_delta(-8, 0);
+    let ret_deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+    while tokio::time::Instant::now() < ret_deadline && coord_a.is_forwarding_active() {
+        let _ = tokio::time::timeout(Duration::from_millis(20), coord_a.step()).await;
+        let _ = tokio::time::timeout(Duration::from_millis(20), coord_b.step()).await;
+    }
+    assert!(!coord_a.is_forwarding_active());
+    assert!(!coord_b.is_remote_controlling_us());
+
+    // 5. Re-focusing remote window then switching back to local window disarms edge bounce cleanly.
+    coord_a.focus_window_via_ipc(id_b, WindowId(20));
+    assert!(coord_a.is_forwarding_active());
+    coord_a.focus_window_via_ipc(id_a, WindowId(10));
+    assert!(!coord_a.is_forwarding_active());
+    assert!(!coord_a.edge_detector_mut().is_armed());
 }

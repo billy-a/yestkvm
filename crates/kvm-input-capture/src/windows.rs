@@ -6,8 +6,8 @@
 //! 3. Raw Input registered ONLY for mouse (`HID_USAGE_GENERIC_MOUSE`), never keyboard.
 
 use crate::logic::{
-    OverlayKeyAction, PanicChordDetector, VK_LSHIFT, VK_RSHIFT, VK_SHIFT, VK_TAB,
-    YESTKVM_INJECT_TAG, classify_overlay_key, decode_raw_mouse_buttons,
+    OverlayKeyAction, PanicChordDetector, VK_LMENU, VK_LSHIFT, VK_MENU, VK_RMENU, VK_RSHIFT,
+    VK_SHIFT, VK_TAB, YESTKVM_INJECT_TAG, classify_overlay_key, decode_raw_mouse_buttons,
 };
 use crate::{CaptureConfig, CaptureError, CapturedInputEvent, InputCapture};
 use kvm_core::LockFreeDeltaCoalescer;
@@ -16,7 +16,9 @@ use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 use std::thread::JoinHandle;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::System::Threading::{
+    GetCurrentThread, GetCurrentThreadId, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+};
 use windows::Win32::UI::Input::{
     GetRawInputData, HRAWINPUT, MOUSE_MOVE_ABSOLUTE, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER,
     RID_INPUT, RIDEV_INPUTSINK, RIM_TYPEMOUSE, RegisterRawInputDevices,
@@ -307,6 +309,11 @@ fn run_win32_loop(
     // SAFETY: Reads OS thread ID for `PostThreadMessageW(WM_QUIT)`.
     let tid = unsafe { GetCurrentThreadId() };
     thread_id_out.store(tid, Ordering::Release);
+    // Elevate hook thread so Windows never delays `WH_KEYBOARD_LL` or Raw Input on busy CPUs.
+    // SAFETY: `GetCurrentThread` returns a valid pseudo-handle for this dedicated OS thread.
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    }
     let _ = init_tx.send(Ok(()));
 
     let mut msg = MSG::default();
@@ -376,6 +383,11 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
                 state.overlay_active.store(false, Ordering::Release);
             }
             let _ = state.events_tx.try_send(ev);
+        }
+        if !pressed && matches!(kb.vkCode, VK_MENU | VK_LMENU | VK_RMENU) {
+            // Always forward physical Alt key-up so Windows never gets stuck thinking Alt is held.
+            // SAFETY: Passing key-up through restores clean local modifier state.
+            return unsafe { CallNextHookEx(None, code, wparam, lparam) };
         }
         return WindowsInputCapture::swallow_result();
     }

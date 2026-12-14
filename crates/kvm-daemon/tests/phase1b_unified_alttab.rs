@@ -165,6 +165,7 @@ async fn cross_pc_window_sync_deduplicates_icons_via_sha256() {
         app_name: "Chrome".into(),
         title: "Docs".into(),
         icon_hash: None,
+        thumbnail_hash: None,
         is_elevated: false,
         last_active_ms: 50,
     }]);
@@ -258,6 +259,7 @@ async fn unified_alttab_fuzzy_search_and_remote_focus_handoff() {
         app_name: "VS Code".into(),
         title: "coalescer.rs".into(),
         icon_hash: None,
+        thumbnail_hash: None,
         is_elevated: false,
         last_active_ms: 500,
     }]);
@@ -270,6 +272,7 @@ async fn unified_alttab_fuzzy_search_and_remote_focus_handoff() {
             app_name: "Terminal".into(),
             title: "cargo check".into(),
             icon_hash: None,
+            thumbnail_hash: None,
             is_elevated: false,
             last_active_ms: 100,
         },
@@ -280,6 +283,7 @@ async fn unified_alttab_fuzzy_search_and_remote_focus_handoff() {
             app_name: "Chrome".into(),
             title: "Pull Request #42".into(),
             icon_hash: None,
+            thumbnail_hash: None,
             is_elevated: false,
             last_active_ms: 300,
         },
@@ -422,6 +426,7 @@ async fn uipi_elevated_window_returns_elevated_denied_and_surfaces_badge() {
         app_name: "Taskmgr".into(),
         title: "Task Manager (Administrator)".into(),
         icon_hash: None,
+        thumbnail_hash: None,
         is_elevated: true,
         last_active_ms: 999,
     }]);
@@ -537,6 +542,7 @@ async fn local_ipc_named_pipe_serves_status_windows_and_overlay_events() {
             app_name: "VS Code".into(),
             title: "coalescer.rs".into(),
             icon_hash: None,
+            thumbnail_hash: None,
             is_elevated: false,
             last_active_ms: 42,
         }]))

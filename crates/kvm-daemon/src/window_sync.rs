@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet};
 
 const ICON_CHUNK_SIZE: usize = 16 * 1024;
 const MAX_ICON_BLOB_BYTES: usize = 512 * 1024;
+const THUMB_MAGIC: &[u8; 4] = b"PNG\x01";
 
 #[derive(Default)]
 struct PendingIconTransfer {
@@ -21,7 +22,9 @@ pub struct UnifiedSwitcherEngine {
     window_mgr: Box<dyn WindowManager>,
     aggregator: UnifiedWindowAggregator,
     icon_cache: IconCache,
+    thumbnail_cache: IconCache,
     known_window_icons: HashMap<WindowId, [u8; 32]>,
+    known_window_thumbs: HashMap<WindowId, [u8; 32]>,
     pending_icons: HashMap<[u8; 32], PendingIconTransfer>,
     requested_icons: HashSet<[u8; 32]>,
     overlay: OverlaySessionState,
@@ -34,7 +37,9 @@ impl UnifiedSwitcherEngine {
             window_mgr,
             aggregator: UnifiedWindowAggregator::new(),
             icon_cache: IconCache::new(256),
+            thumbnail_cache: IconCache::new(64),
             known_window_icons: HashMap::new(),
+            known_window_thumbs: HashMap::new(),
             pending_icons: HashMap::new(),
             requested_icons: HashSet::new(),
             overlay: OverlaySessionState::new(),
@@ -43,6 +48,30 @@ impl UnifiedSwitcherEngine {
 
     pub const fn local_peer_id(&self) -> PeerId {
         self.local_peer_id
+    }
+
+    pub fn cached_icon_count(&self) -> usize {
+        self.icon_cache.len()
+    }
+
+    pub fn cached_thumbnail_count(&self) -> usize {
+        self.thumbnail_cache.len()
+    }
+
+    pub fn cursor_pos(&self) -> Option<(i32, i32)> {
+        self.window_mgr.cursor_pos()
+    }
+
+    pub fn local_window_ids(&self) -> Vec<WindowId> {
+        self.aggregator
+            .peer_windows(self.local_peer_id)
+            .into_iter()
+            .map(|w| w.window_id)
+            .collect()
+    }
+
+    pub fn has_local_windows(&self) -> bool {
+        !self.aggregator.peer_windows(self.local_peer_id).is_empty()
     }
 
     pub fn list_local_monitors(&self) -> Result<Vec<kvm_core::MonitorRect>, String> {
@@ -76,6 +105,14 @@ impl UnifiedSwitcherEngine {
 
         for win in &mut windows {
             win.peer_id = self.local_peer_id;
+            if let Some(thash) = win.thumbnail_hash {
+                self.known_window_thumbs.insert(win.window_id, thash);
+            } else if let Some(&cached_thumb) = self.known_window_thumbs.get(&win.window_id)
+                && self.thumbnail_cache.contains(&cached_thumb)
+            {
+                win.thumbnail_hash = Some(cached_thumb);
+            }
+
             if let Some(hash) = win.icon_hash {
                 self.known_window_icons.insert(win.window_id, hash);
                 continue;
@@ -96,6 +133,8 @@ impl UnifiedSwitcherEngine {
 
         self.known_window_icons
             .retain(|id, _| windows.iter().any(|w| w.window_id == *id));
+        self.known_window_thumbs
+            .retain(|id, _| windows.iter().any(|w| w.window_id == *id));
 
         self.aggregator
             .replace_peer_windows(self.local_peer_id, windows.clone());
@@ -109,7 +148,45 @@ impl UnifiedSwitcherEngine {
         })
     }
 
-    /// Incorporates a remote peer's window list and requests any uncached SHA-256 icons.
+    /// Incorporates asynchronously captured local window preview blobs and returns newly
+    /// decoded RGBA images for local UI push plus an updated `WindowListSnapshot` when hashes changed.
+    #[allow(clippy::type_complexity)]
+    pub fn apply_local_thumbnails(
+        &mut self,
+        captured: Vec<(WindowId, Vec<u8>)>,
+    ) -> (Vec<([u8; 32], u32, u32, Vec<u8>)>, Option<ControlMessage>) {
+        let mut loaded = Vec::new();
+        let mut changed = false;
+        for (win_id, blob) in captured {
+            let hash = IconCache::compute_hash(&blob);
+            let prev = self.known_window_thumbs.get(&win_id).copied();
+            if prev != Some(hash) {
+                if let Some((w, h, rgba)) = decode_icon_blob(&blob) {
+                    loaded.push((hash, w, h, rgba));
+                }
+                self.thumbnail_cache.insert_and_hash(blob);
+                self.known_window_thumbs.insert(win_id, hash);
+                self.aggregator
+                    .set_thumbnail_hash(self.local_peer_id, win_id, hash);
+                changed = true;
+            }
+        }
+
+        if !changed {
+            return (loaded, None);
+        }
+
+        if self.overlay.active {
+            self.overlay.refresh_query(&self.aggregator);
+        }
+        let snapshot = ControlMessage::WindowListSnapshot {
+            peer_id: self.local_peer_id,
+            windows: self.aggregator.peer_windows(self.local_peer_id),
+        };
+        (loaded, Some(snapshot))
+    }
+
+    /// Incorporates a remote peer's window list and requests any uncached SHA-256 icons or thumbnails.
     pub fn apply_remote_snapshot(
         &mut self,
         peer_id: PeerId,
@@ -117,11 +194,13 @@ impl UnifiedSwitcherEngine {
     ) -> Vec<ControlMessage> {
         let mut requests = Vec::new();
         for win in &windows {
-            if let Some(hash) = win.icon_hash
-                && !self.icon_cache.contains(&hash)
-                && self.requested_icons.insert(hash)
-            {
-                requests.push(ControlMessage::IconRequest { hash });
+            for hash in [win.icon_hash, win.thumbnail_hash].into_iter().flatten() {
+                if !self.icon_cache.contains(&hash)
+                    && !self.thumbnail_cache.contains(&hash)
+                    && self.requested_icons.insert(hash)
+                {
+                    requests.push(ControlMessage::IconRequest { hash });
+                }
             }
         }
 
@@ -140,9 +219,13 @@ impl UnifiedSwitcherEngine {
         }
     }
 
-    /// Splits a cached icon blob into bounded `ControlPriority::Bulk` chunks.
+    /// Splits a cached icon or thumbnail blob into bounded `ControlPriority::Bulk` chunks.
     pub fn handle_icon_request(&self, hash: [u8; 32]) -> Vec<ControlMessage> {
-        let Some(blob) = self.icon_cache.get(&hash) else {
+        let Some(blob) = self
+            .icon_cache
+            .get(&hash)
+            .or_else(|| self.thumbnail_cache.get(&hash))
+        else {
             return Vec::new();
         };
         let total_len = blob.len() as u32;
@@ -221,13 +304,21 @@ impl UnifiedSwitcherEngine {
         }
 
         let (width, height, rgba) = decode_icon_blob(&assembled)?;
-        let stored_hash = self.icon_cache.insert_and_hash(assembled);
+        let is_thumb = assembled.starts_with(THUMB_MAGIC) || width > 64 || height > 64;
+        let stored_hash = if is_thumb {
+            self.thumbnail_cache.insert_and_hash(assembled)
+        } else {
+            self.icon_cache.insert_and_hash(assembled)
+        };
         debug_assert_eq!(stored_hash, hash);
         Some((width, height, rgba))
     }
 
     pub fn get_cached_icon(&self, hash: &[u8; 32]) -> Option<(u32, u32, Vec<u8>)> {
-        let blob = self.icon_cache.get(hash)?;
+        let blob = self
+            .icon_cache
+            .get(hash)
+            .or_else(|| self.thumbnail_cache.get(hash))?;
         decode_icon_blob(blob)
     }
 
@@ -285,8 +376,20 @@ pub fn encode_icon_blob(bitmap: &IconBitmap) -> Vec<u8> {
     out
 }
 
-/// Decodes `[width: 4B BE][height: 4B BE][rgba...]` back into dimensions + RGBA pixels.
+/// Encodes `[b"PNG\x01"][png bytes]` for compact cross-PC thumbnail caching.
+pub fn encode_thumbnail_blob(bitmap: &IconBitmap) -> Option<Vec<u8>> {
+    let png = crate::clipboard::encode_rgba_png(bitmap.width, bitmap.height, &bitmap.rgba).ok()?;
+    let mut out = Vec::with_capacity(THUMB_MAGIC.len() + png.len());
+    out.extend_from_slice(THUMB_MAGIC);
+    out.extend_from_slice(&png);
+    (out.len() <= MAX_ICON_BLOB_BYTES).then_some(out)
+}
+
+/// Decodes either PNG-compressed thumbnails or `[width: 4B BE][height: 4B BE][rgba...]`.
 pub fn decode_icon_blob(blob: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    if let Some(png_bytes) = blob.strip_prefix(THUMB_MAGIC) {
+        return crate::clipboard::decode_png_rgba(png_bytes).ok();
+    }
     if blob.len() < 8 {
         return None;
     }

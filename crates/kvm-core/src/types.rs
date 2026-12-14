@@ -54,6 +54,9 @@ pub struct WindowInfo {
     pub title: String,
     /// SHA-256 digest of the normalized RGBA/PNG icon bitmap; pixels are fetched only on cache miss.
     pub icon_hash: Option<[u8; 32]>,
+    /// SHA-256 digest of the scaled live window preview thumbnail; fetched on cache miss.
+    #[serde(default)]
+    pub thumbnail_hash: Option<[u8; 32]>,
     /// True when UIPI (Windows elevated Admin process) blocks standard-privilege focus control.
     pub is_elevated: bool,
     /// Monotonic or epoch millisecond timestamp of last activation for cross-PC MRU ordering.
@@ -103,6 +106,18 @@ pub enum ScreenEdge {
     Right,
     Top,
     Bottom,
+}
+
+impl ScreenEdge {
+    /// Returns the reciprocal edge on the neighboring display (`Left <-> Right`, `Top <-> Bottom`).
+    pub const fn opposite(self) -> Self {
+        match self {
+            Self::Left => Self::Right,
+            Self::Right => Self::Left,
+            Self::Top => Self::Bottom,
+            Self::Bottom => Self::Top,
+        }
+    }
 }
 
 /// High-level state of the local KVM coordinator.

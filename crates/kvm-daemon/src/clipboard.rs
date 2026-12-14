@@ -90,6 +90,7 @@ pub fn encode_rgba_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, 
         let mut encoder = png::Encoder::new(&mut out, width, height);
         encoder.set_color(png::ColorType::Rgba);
         encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_compression(png::Compression::Fast);
         let mut writer = encoder
             .write_header()
             .map_err(|e| format!("PNG header error: {e}"))?;
@@ -235,6 +236,9 @@ pub struct ClipboardSyncEngine {
     last_seen_local_hash: Option<[u8; 32]>,
     last_applied_remote_hash: Option<[u8; 32]>,
     incoming: HashMap<u64, IncomingOffer>,
+    sent_count: u64,
+    received_count: u64,
+    last_event: String,
 }
 
 impl Default for ClipboardSyncEngine {
@@ -252,6 +256,9 @@ impl ClipboardSyncEngine {
             last_seen_local_hash: None,
             last_applied_remote_hash: None,
             incoming: HashMap::new(),
+            sent_count: 0,
+            received_count: 0,
+            last_event: "Ready".into(),
         }
     }
 
@@ -259,10 +266,25 @@ impl ClipboardSyncEngine {
         self.enabled
     }
 
+    pub fn sent_count(&self) -> u64 {
+        self.sent_count
+    }
+
+    pub fn received_count(&self) -> u64 {
+        self.received_count
+    }
+
+    pub fn last_event(&self) -> &str {
+        &self.last_event
+    }
+
     pub fn set_enabled(&mut self, enabled: bool) {
         self.enabled = enabled;
         if !enabled {
             self.incoming.clear();
+            self.last_event = "Paused".into();
+        } else {
+            self.last_event = "Ready".into();
         }
     }
 
@@ -299,6 +321,11 @@ impl ClipboardSyncEngine {
 
         self.last_seen_local_hash = Some(hash);
         self.last_applied_remote_hash = None;
+        self.sent_count = self.sent_count.saturating_add(1);
+        self.last_event = match &payload {
+            ClipboardPayload::Text(t) => format!("Sent {} chars", t.chars().count()),
+            ClipboardPayload::Png(b) => format!("Sent PNG ({} KB)", b.len().div_ceil(1024)),
+        };
 
         let offer_id = self.next_offer_id;
         self.next_offer_id = self.next_offer_id.wrapping_add(1).max(1);
@@ -403,6 +430,13 @@ impl ClipboardSyncEngine {
                 self.last_seen_local_hash = Some(hash);
                 provider.write(&payload)?;
                 self.last_sequence_num = provider.sequence_number();
+                self.received_count = self.received_count.saturating_add(1);
+                self.last_event = match &payload {
+                    ClipboardPayload::Text(t) => format!("Received {} chars", t.chars().count()),
+                    ClipboardPayload::Png(b) => {
+                        format!("Received PNG ({} KB)", b.len().div_ceil(1024))
+                    }
+                };
                 Ok(true)
             }
             _ => Ok(false),
@@ -415,23 +449,106 @@ mod windows_backend {
     use super::{
         ClipboardPayload, ClipboardProvider, MAX_CLIPBOARD_BYTES, decode_png_rgba, encode_rgba_png,
     };
-    use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicIsize, AtomicU32, AtomicU64, Ordering};
+    use std::thread::JoinHandle;
+    use windows::Win32::Foundation::{
+        GlobalFree, HANDLE, HGLOBAL, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM,
+    };
     use windows::Win32::Graphics::Gdi::{BI_BITFIELDS, BI_RGB, BITMAPINFOHEADER};
     use windows::Win32::System::DataExchange::{
-        CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
-        IsClipboardFormatAvailable, OpenClipboard, SetClipboardData,
+        AddClipboardFormatListener, CloseClipboard, EmptyClipboard, GetClipboardData,
+        GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard,
+        RegisterClipboardFormatW, RemoveClipboardFormatListener, SetClipboardData,
     };
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::System::Memory::{
         GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
     };
+    use windows::Win32::System::Threading::GetCurrentThreadId;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
+        HWND_MESSAGE, MSG, PostMessageW, PostThreadMessageW, RegisterClassW, TranslateMessage,
+        WINDOW_EX_STYLE, WM_APP, WM_CLIPBOARDUPDATE, WM_QUIT, WNDCLASSW, WS_OVERLAPPED,
+    };
+    use windows::core::{PCWSTR, w};
 
     const CF_DIB_FMT: u32 = 8;
     const CF_UNICODETEXT_FMT: u32 = 13;
-    const OPEN_RETRY_COUNT: usize = 5;
+    const OPEN_RETRY_COUNT: usize = 10;
+    const WM_APP_CLIP_CMD: u32 = WM_APP + 1;
 
-    /// Windows native clipboard backend supporting `CF_UNICODETEXT` and `CF_DIB` <-> PNG.
-    #[derive(Default)]
-    pub struct WindowsClipboardProvider;
+    static CLIP_EVENT_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    enum ClipCmd {
+        Read(flume::Sender<Result<Option<ClipboardPayload>, String>>),
+        Write(ClipboardPayload, flume::Sender<Result<(), String>>),
+    }
+
+    /// Windows native clipboard backend backed by a dedicated `HWND_MESSAGE` owner thread so
+    /// `OpenClipboard(Some(hwnd))` / `EmptyClipboard` / `SetClipboardData` and `CF_DIB`+`PNG`
+    /// replication work reliably across all applications.
+    pub struct WindowsClipboardProvider {
+        cmd_tx: flume::Sender<ClipCmd>,
+        hwnd_raw: Arc<AtomicIsize>,
+        thread_id: Arc<AtomicU32>,
+        worker: Option<JoinHandle<()>>,
+    }
+
+    impl WindowsClipboardProvider {
+        pub fn new() -> Self {
+            let (cmd_tx, cmd_rx) = flume::unbounded();
+            let (init_tx, init_rx) = flume::bounded::<()>(1);
+            let hwnd_raw = Arc::new(AtomicIsize::new(0));
+            let thread_id = Arc::new(AtomicU32::new(0));
+            let hwnd_clone = Arc::clone(&hwnd_raw);
+            let tid_clone = Arc::clone(&thread_id);
+
+            let worker = std::thread::Builder::new()
+                .name("yestkvm-win32-clipboard".into())
+                .spawn(move || {
+                    run_clipboard_thread(cmd_rx, hwnd_clone, tid_clone, init_tx);
+                })
+                .ok();
+
+            if worker.is_some() {
+                let _ = init_rx.recv();
+            }
+
+            Self {
+                cmd_tx,
+                hwnd_raw,
+                thread_id,
+                worker,
+            }
+        }
+
+        fn owner_hwnd(&self) -> Option<HWND> {
+            let raw = self.hwnd_raw.load(Ordering::Acquire);
+            (raw != 0).then_some(HWND(raw as *mut core::ffi::c_void))
+        }
+    }
+
+    impl Default for WindowsClipboardProvider {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    impl Drop for WindowsClipboardProvider {
+        fn drop(&mut self) {
+            let tid = self.thread_id.swap(0, Ordering::AcqRel);
+            if tid != 0 {
+                // SAFETY: Signals blocking `GetMessageW` loop on clipboard owner thread to exit.
+                unsafe {
+                    let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0));
+                }
+            }
+            if let Some(worker) = self.worker.take() {
+                let _ = worker.join();
+            }
+        }
+    }
 
     struct ClipboardGuard;
 
@@ -444,17 +561,123 @@ mod windows_backend {
         }
     }
 
-    fn open_clipboard_with_retry() -> Result<ClipboardGuard, String> {
+    fn open_clipboard_with_retry(owner: HWND) -> Result<ClipboardGuard, String> {
         for attempt in 0..OPEN_RETRY_COUNT {
-            // SAFETY: Opens desktop clipboard for short read/write transaction.
-            if unsafe { OpenClipboard(Some(HWND::default())) }.is_ok() {
+            // SAFETY: Opens desktop clipboard owned by `owner` for short read/write transaction.
+            if unsafe { OpenClipboard(Some(owner)) }.is_ok() {
                 return Ok(ClipboardGuard);
             }
             if attempt + 1 < OPEN_RETRY_COUNT {
-                std::thread::sleep(std::time::Duration::from_millis(2));
+                std::thread::sleep(std::time::Duration::from_millis(5));
             }
         }
         Err("OpenClipboard failed after retries".into())
+    }
+
+    fn run_clipboard_thread(
+        cmd_rx: flume::Receiver<ClipCmd>,
+        hwnd_out: Arc<AtomicIsize>,
+        tid_out: Arc<AtomicU32>,
+        init_tx: flume::Sender<()>,
+    ) {
+        let Ok(hmod) = (unsafe { GetModuleHandleW(PCWSTR::null()) }) else {
+            let _ = init_tx.send(());
+            return;
+        };
+        let hinstance = HINSTANCE(hmod.0);
+        let class_name = w!("yestkvm_clipboard_owner");
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(clipboard_wnd_proc),
+            hInstance: hinstance,
+            lpszClassName: class_name,
+            ..Default::default()
+        };
+        // SAFETY: Valid static class definition on dedicated clipboard thread.
+        unsafe { RegisterClassW(&wc) };
+
+        // SAFETY: Creates dedicated `HWND_MESSAGE` owner window for Win32 clipboard transactions.
+        let Ok(hwnd) = (unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                class_name,
+                w!("yestkvm-clipboard"),
+                WS_OVERLAPPED,
+                0,
+                0,
+                0,
+                0,
+                Some(HWND_MESSAGE),
+                None,
+                Some(hinstance),
+                None,
+            )
+        }) else {
+            let _ = init_tx.send(());
+            return;
+        };
+
+        struct WindowCleanup(HWND);
+        impl Drop for WindowCleanup {
+            fn drop(&mut self) {
+                // SAFETY: Unregisters listener and destroys owner `HWND` on thread exit.
+                unsafe {
+                    let _ = RemoveClipboardFormatListener(self.0);
+                    let _ = DestroyWindow(self.0);
+                }
+            }
+        }
+        let _cleanup = WindowCleanup(hwnd);
+        // SAFETY: Registers `hwnd` for `WM_CLIPBOARDUPDATE` notifications.
+        let _ = unsafe { AddClipboardFormatListener(hwnd) };
+        let png_fmt = unsafe { RegisterClipboardFormatW(w!("PNG")) };
+
+        hwnd_out.store(hwnd.0 as isize, Ordering::Release);
+        tid_out.store(unsafe { GetCurrentThreadId() }, Ordering::Release);
+        let _ = init_tx.send(());
+
+        let mut msg = MSG::default();
+        loop {
+            // SAFETY: Blocking `GetMessageW` on dedicated clipboard owner thread.
+            let status = unsafe { GetMessageW(&mut msg, None, 0, 0) };
+            if status.0 <= 0 {
+                break;
+            }
+            if msg.message == WM_APP_CLIP_CMD {
+                while let Ok(cmd) = cmd_rx.try_recv() {
+                    match cmd {
+                        ClipCmd::Read(reply) => {
+                            let _ = reply.send(read_clipboard_on_owner(hwnd, png_fmt));
+                        }
+                        ClipCmd::Write(payload, reply) => {
+                            let _ = reply.send(write_clipboard_on_owner(hwnd, png_fmt, &payload));
+                        }
+                    }
+                }
+                continue;
+            }
+            // SAFETY: Standard Win32 message dispatch.
+            unsafe {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+
+        hwnd_out.store(0, Ordering::Release);
+        tid_out.store(0, Ordering::Release);
+    }
+
+    unsafe extern "system" fn clipboard_wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        if msg == WM_CLIPBOARDUPDATE {
+            CLIP_EVENT_SEQ.fetch_add(1, Ordering::AcqRel);
+            return LRESULT(0);
+        }
+        // SAFETY: Default handling for non-clipboard window messages.
+        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
     }
 
     fn read_dib_as_png(bytes: &[u8]) -> Result<Vec<u8>, String> {
@@ -593,10 +816,6 @@ mod windows_backend {
     }
 
     fn write_clipboard_global(format: u32, bytes: &[u8]) -> Result<(), String> {
-        let _guard = open_clipboard_with_retry()?;
-        // SAFETY: Clears previous clipboard contents while open.
-        unsafe { EmptyClipboard() }.map_err(|e| format!("EmptyClipboard failed: {e}"))?;
-
         // SAFETY: Allocates movable global block sized to `bytes.len()`.
         let hglobal = unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes.len()) }
             .map_err(|e| format!("GlobalAlloc failed: {e}"))?;
@@ -628,86 +847,154 @@ mod windows_backend {
         }
     }
 
-    impl ClipboardProvider for WindowsClipboardProvider {
-        fn sequence_number(&self) -> u64 {
-            // SAFETY: Thread-safe read of global clipboard change counter.
-            u64::from(unsafe { GetClipboardSequenceNumber() })
+    fn read_clipboard_hglobal_bytes(format: u32, max_bytes: usize) -> Option<Vec<u8>> {
+        let handle = unsafe { GetClipboardData(format) }.ok()?;
+        let hglobal = HGLOBAL(handle.0);
+        let size = unsafe { GlobalSize(hglobal) };
+        if size == 0 || size > max_bytes {
+            return None;
+        }
+        let ptr = unsafe { GlobalLock(hglobal) };
+        if ptr.is_null() {
+            return None;
+        }
+        // SAFETY: `ptr` spans `size` bytes while locked.
+        let bytes = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), size) }.to_vec();
+        unsafe {
+            let _ = GlobalUnlock(hglobal);
+        }
+        Some(bytes)
+    }
+
+    fn read_clipboard_on_owner(
+        owner: HWND,
+        png_fmt: u32,
+    ) -> Result<Option<ClipboardPayload>, String> {
+        let has_text = unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT_FMT) }.is_ok();
+        let has_png =
+            !has_text && png_fmt != 0 && unsafe { IsClipboardFormatAvailable(png_fmt) }.is_ok();
+        let has_dib =
+            !has_text && !has_png && unsafe { IsClipboardFormatAvailable(CF_DIB_FMT) }.is_ok();
+        if !has_text && !has_png && !has_dib {
+            return Ok(None);
         }
 
-        fn read(&self) -> Result<Option<ClipboardPayload>, String> {
-            let has_text = unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT_FMT) }.is_ok();
-            let has_dib = !has_text && unsafe { IsClipboardFormatAvailable(CF_DIB_FMT) }.is_ok();
-            if !has_text && !has_dib {
-                return Ok(None);
-            }
-
-            let _guard = open_clipboard_with_retry()?;
-            if has_text {
-                let Ok(handle) = (unsafe { GetClipboardData(CF_UNICODETEXT_FMT) }) else {
-                    return Ok(None);
-                };
-                let hglobal = HGLOBAL(handle.0);
-                let size = unsafe { GlobalSize(hglobal) }.min(MAX_CLIPBOARD_BYTES * 2);
-                let ptr = unsafe { GlobalLock(hglobal) };
-                if ptr.is_null() || size < 2 {
-                    if !ptr.is_null() {
-                        unsafe {
-                            let _ = GlobalUnlock(hglobal);
-                        }
-                    }
-                    return Ok(None);
-                }
-                // SAFETY: `ptr` spans at least `size / 2` valid UTF-16 code units while locked.
-                let slice = unsafe { std::slice::from_raw_parts(ptr.cast::<u16>(), size / 2) };
-                let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
-                let text = String::from_utf16_lossy(&slice[..end]);
-                unsafe {
-                    let _ = GlobalUnlock(hglobal);
-                }
-                if text.len() > MAX_CLIPBOARD_BYTES {
-                    return Ok(None);
-                }
-                return Ok(Some(ClipboardPayload::Text(text)));
-            }
-
-            let Ok(handle) = (unsafe { GetClipboardData(CF_DIB_FMT) }) else {
+        let _guard = open_clipboard_with_retry(owner)?;
+        if has_text {
+            let Ok(handle) = (unsafe { GetClipboardData(CF_UNICODETEXT_FMT) }) else {
                 return Ok(None);
             };
             let hglobal = HGLOBAL(handle.0);
-            let size = unsafe { GlobalSize(hglobal) };
-            if size == 0 || size > MAX_CLIPBOARD_BYTES * 4 {
-                return Ok(None);
-            }
+            let size = unsafe { GlobalSize(hglobal) }.min(MAX_CLIPBOARD_BYTES * 2);
             let ptr = unsafe { GlobalLock(hglobal) };
-            if ptr.is_null() {
+            if ptr.is_null() || size < 2 {
+                if !ptr.is_null() {
+                    unsafe {
+                        let _ = GlobalUnlock(hglobal);
+                    }
+                }
                 return Ok(None);
             }
-            // SAFETY: `ptr` spans `size` bytes while locked.
-            let dib_bytes = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), size) }.to_vec();
+            // SAFETY: `ptr` spans at least `size / 2` valid UTF-16 code units while locked.
+            let slice = unsafe { std::slice::from_raw_parts(ptr.cast::<u16>(), size / 2) };
+            let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+            let text = String::from_utf16_lossy(&slice[..end]);
             unsafe {
                 let _ = GlobalUnlock(hglobal);
             }
+            if text.len() > MAX_CLIPBOARD_BYTES {
+                return Ok(None);
+            }
+            return Ok(Some(ClipboardPayload::Text(text)));
+        }
+
+        if has_png
+            && let Some(png_bytes) = read_clipboard_hglobal_bytes(png_fmt, MAX_CLIPBOARD_BYTES)
+            && decode_png_rgba(&png_bytes).is_ok()
+        {
+            return Ok(Some(ClipboardPayload::Png(png_bytes)));
+        }
+
+        if let Some(dib_bytes) = read_clipboard_hglobal_bytes(CF_DIB_FMT, MAX_CLIPBOARD_BYTES * 4) {
             let png = read_dib_as_png(&dib_bytes)?;
-            Ok(Some(ClipboardPayload::Png(png)))
+            return Ok(Some(ClipboardPayload::Png(png)));
+        }
+
+        Ok(None)
+    }
+
+    fn write_clipboard_on_owner(
+        owner: HWND,
+        png_fmt: u32,
+        payload: &ClipboardPayload,
+    ) -> Result<(), String> {
+        let _guard = open_clipboard_with_retry(owner)?;
+        // SAFETY: Clears previous clipboard contents while open on owned HWND.
+        unsafe { EmptyClipboard() }.map_err(|e| format!("EmptyClipboard failed: {e}"))?;
+
+        match payload {
+            ClipboardPayload::Text(text) => {
+                let mut utf16: Vec<u16> = text.encode_utf16().collect();
+                utf16.push(0);
+                let byte_len = utf16.len() * 2;
+                let mut bytes = Vec::with_capacity(byte_len);
+                for unit in utf16 {
+                    bytes.extend_from_slice(&unit.to_le_bytes());
+                }
+                write_clipboard_global(CF_UNICODETEXT_FMT, &bytes)
+            }
+            ClipboardPayload::Png(png_bytes) => {
+                let dib = build_dib_from_png(png_bytes)?;
+                write_clipboard_global(CF_DIB_FMT, &dib)?;
+                if png_fmt != 0 {
+                    let _ = write_clipboard_global(png_fmt, png_bytes);
+                }
+                Ok(())
+            }
+        }
+    }
+
+    impl ClipboardProvider for WindowsClipboardProvider {
+        fn sequence_number(&self) -> u64 {
+            // SAFETY: Thread-safe read of global clipboard change counter.
+            let os_seq = u64::from(unsafe { GetClipboardSequenceNumber() });
+            if os_seq != 0 {
+                os_seq
+            } else {
+                CLIP_EVENT_SEQ.load(Ordering::Acquire)
+            }
+        }
+
+        fn read(&self) -> Result<Option<ClipboardPayload>, String> {
+            let Some(hwnd) = self.owner_hwnd() else {
+                return Err("Win32 clipboard owner window unavailable".into());
+            };
+            let (tx, rx) = flume::bounded(1);
+            self.cmd_tx
+                .send(ClipCmd::Read(tx))
+                .map_err(|_| "Win32 clipboard worker stopped".to_string())?;
+            // SAFETY: Wakes the dedicated owner thread's blocking `GetMessageW` loop.
+            unsafe {
+                let _ = PostMessageW(Some(hwnd), WM_APP_CLIP_CMD, WPARAM(0), LPARAM(0));
+            }
+            rx.recv()
+                .map_err(|_| "Win32 clipboard worker dropped reply".to_string())?
         }
 
         fn write(&self, payload: &ClipboardPayload) -> Result<(), String> {
-            match payload {
-                ClipboardPayload::Text(text) => {
-                    let mut utf16: Vec<u16> = text.encode_utf16().collect();
-                    utf16.push(0);
-                    let byte_len = utf16.len() * 2;
-                    let mut bytes = Vec::with_capacity(byte_len);
-                    for unit in utf16 {
-                        bytes.extend_from_slice(&unit.to_le_bytes());
-                    }
-                    write_clipboard_global(CF_UNICODETEXT_FMT, &bytes)
-                }
-                ClipboardPayload::Png(png_bytes) => {
-                    let dib = build_dib_from_png(png_bytes)?;
-                    write_clipboard_global(CF_DIB_FMT, &dib)
-                }
+            let Some(hwnd) = self.owner_hwnd() else {
+                return Err("Win32 clipboard owner window unavailable".into());
+            };
+            let (tx, rx) = flume::bounded(1);
+            self.cmd_tx
+                .send(ClipCmd::Write(payload.clone(), tx))
+                .map_err(|_| "Win32 clipboard worker stopped".to_string())?;
+            // SAFETY: Wakes the dedicated owner thread's blocking `GetMessageW` loop.
+            unsafe {
+                let _ = PostMessageW(Some(hwnd), WM_APP_CLIP_CMD, WPARAM(0), LPARAM(0));
             }
+            rx.recv()
+                .map_err(|_| "Win32 clipboard worker dropped reply".to_string())?
         }
     }
 }

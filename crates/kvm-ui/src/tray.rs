@@ -1,30 +1,55 @@
 //! Cross-platform system tray integration and procedural RGBA badge generator.
 
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
-use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
+use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
-/// User actions emitted from the system tray context menu.
+/// Live connection state reflected on the taskbar tray badge color.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum TrayStatus {
+    Standby,
+    Connected,
+    Controlling,
+}
+
+impl TrayStatus {
+    const fn accent_rgba(self) -> [u8; 4] {
+        match self {
+            Self::Standby => [245, 158, 11, 255],     // Amber
+            Self::Connected => [52, 211, 153, 255],   // Emerald
+            Self::Controlling => [96, 205, 255, 255], // Fluent Blue
+        }
+    }
+}
+
+/// User actions emitted from the taskbar tray icon or context menu.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum TrayAction {
+    ToggleWindow,
     OpenSettings,
+    OpenDiagnostics,
     ShowOverlay,
+    ToggleUnifiedAltTab,
     ToggleClipboard,
     Quit,
 }
 
 /// Active tray icon and menu handle kept alive on the UI thread.
 pub struct TrayHandle {
-    _tray: TrayIcon,
+    tray: TrayIcon,
     open_settings_id: MenuId,
+    open_diag_id: MenuId,
     show_overlay_id: MenuId,
+    toggle_unified_id: MenuId,
     toggle_clipboard_id: MenuId,
     quit_id: MenuId,
+    last_status: std::cell::Cell<TrayStatus>,
 }
 
-/// Generates a crisp `size x size` RGBA tray badge (`#1c1917` tile + `#f59e0b` border & KVM emblem).
-pub fn generate_tray_icon_rgba(size: u32) -> Vec<u8> {
+/// Generates a crisp `size x size` RGBA tray badge tinted by [`TrayStatus`].
+pub fn generate_tray_icon_rgba_for_status(size: u32, status: TrayStatus) -> Vec<u8> {
     let mut rgba = vec![0u8; (size as usize) * (size as usize) * 4];
     let center = (size as i32) / 2;
+    let accent = status.accent_rgba();
 
     for y in 0..size {
         for x in 0..size {
@@ -42,7 +67,7 @@ pub fn generate_tray_icon_rgba(size: u32) -> Vec<u8> {
             let pixel = if corner_cut {
                 [0, 0, 0, 0]
             } else if border || left_bar || upper_diag || lower_diag || right_node {
-                [245, 158, 11, 255] // Amber-500
+                accent
             } else {
                 [28, 25, 23, 255] // Stone-900
             };
@@ -54,26 +79,38 @@ pub fn generate_tray_icon_rgba(size: u32) -> Vec<u8> {
     rgba
 }
 
+/// Generates the default standby `size x size` RGBA tray badge.
+pub fn generate_tray_icon_rgba(size: u32) -> Vec<u8> {
+    generate_tray_icon_rgba_for_status(size, TrayStatus::Standby)
+}
+
 impl TrayHandle {
     pub fn create() -> Result<Self, String> {
         let icon_rgba = generate_tray_icon_rgba(32);
         let icon = Icon::from_rgba(icon_rgba, 32, 32)
             .map_err(|e| format!("construct tray icon bitmap: {e}"))?;
 
-        let open_settings = MenuItem::new("Open Settings...", true, None);
-        let show_overlay = MenuItem::new("Show Unified Alt+Tab", true, None);
-        let toggle_clipboard = MenuItem::new("Toggle Clipboard Sync", true, None);
-        let quit = MenuItem::new("Quit yestkvm UI", true, None);
+        let open_settings = MenuItem::new("Open Control Center...", true, None);
+        let open_diag = MenuItem::new("Monitor & Diagnostics...", true, None);
+        let show_overlay = MenuItem::new("Preview Alt+Tab Switcher", true, None);
+        let toggle_unified = MenuItem::new("Toggle Unified Alt+Tab", true, None);
+        let toggle_clipboard = MenuItem::new("Toggle Shared Clipboard", true, None);
+        let quit = MenuItem::new("Quit yestkvm", true, None);
 
         let open_settings_id = open_settings.id().clone();
+        let open_diag_id = open_diag.id().clone();
         let show_overlay_id = show_overlay.id().clone();
+        let toggle_unified_id = toggle_unified.id().clone();
         let toggle_clipboard_id = toggle_clipboard.id().clone();
         let quit_id = quit.id().clone();
 
         let menu = Menu::new();
         menu.append_items(&[
             &open_settings,
+            &open_diag,
             &show_overlay,
+            &PredefinedMenuItem::separator(),
+            &toggle_unified,
             &toggle_clipboard,
             &PredefinedMenuItem::separator(),
             &quit,
@@ -82,28 +119,65 @@ impl TrayHandle {
 
         let tray = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
-            .with_tooltip("yestkvm — Open-Source Software KVM (GPL-3.0)")
+            .with_menu_on_left_click(false)
+            .with_tooltip("yestkvm — Standby (Click to Show/Hide)")
             .with_icon(icon)
             .build()
             .map_err(|e| format!("build system tray icon: {e}"))?;
 
         Ok(Self {
-            _tray: tray,
+            tray,
             open_settings_id,
+            open_diag_id,
             show_overlay_id,
+            toggle_unified_id,
             toggle_clipboard_id,
             quit_id,
+            last_status: std::cell::Cell::new(TrayStatus::Standby),
         })
     }
 
-    /// Polls pending tray menu clicks without blocking the Slint UI loop.
+    /// Updates tray icon badge tint and hover tooltip when connection/focus state changes.
+    pub fn set_status(&self, status: TrayStatus, tooltip: &str) {
+        if self.last_status.get() != status {
+            self.last_status.set(status);
+            let rgba = generate_tray_icon_rgba_for_status(32, status);
+            if let Ok(icon) = Icon::from_rgba(rgba, 32, 32) {
+                let _ = self.tray.set_icon(Some(icon));
+            }
+        }
+        let _ = self.tray.set_tooltip(Some(tooltip));
+    }
+
+    /// Polls pending tray clicks and menu selections without blocking the Slint UI loop.
     pub fn poll_action(&self) -> Option<TrayAction> {
+        while let Ok(ev) = TrayIconEvent::receiver().try_recv() {
+            match ev {
+                TrayIconEvent::Click {
+                    button: MouseButton::Left,
+                    button_state: MouseButtonState::Up,
+                    ..
+                }
+                | TrayIconEvent::DoubleClick {
+                    button: MouseButton::Left,
+                    ..
+                } => return Some(TrayAction::ToggleWindow),
+                _ => {}
+            }
+        }
+
         while let Ok(event) = MenuEvent::receiver().try_recv() {
             if event.id == self.open_settings_id {
                 return Some(TrayAction::OpenSettings);
             }
+            if event.id == self.open_diag_id {
+                return Some(TrayAction::OpenDiagnostics);
+            }
             if event.id == self.show_overlay_id {
                 return Some(TrayAction::ShowOverlay);
+            }
+            if event.id == self.toggle_unified_id {
+                return Some(TrayAction::ToggleUnifiedAltTab);
             }
             if event.id == self.toggle_clipboard_id {
                 return Some(TrayAction::ToggleClipboard);
@@ -131,5 +205,8 @@ mod tests {
             .filter(|px| **px == [245, 158, 11, 255])
             .count();
         assert!(amber_count > 100);
+
+        let connected = generate_tray_icon_rgba_for_status(32, TrayStatus::Connected);
+        assert!(connected.as_chunks::<4>().0.contains(&[52, 211, 153, 255]));
     }
 }
