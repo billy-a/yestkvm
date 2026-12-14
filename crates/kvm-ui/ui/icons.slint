@@ -1,7 +1,7 @@
 component VectorIcon inherits Path {
-    in property <color> color: #112226;
-    in property <length> size: 16px;
-    in property <length> stroke-w: 1.9px;
+    in property <color> color: #20272b;
+    in property <length> size: 15px;
+    in property <length> stroke-w: 1.8px;
 
     width: root.size;
     height: root.size;
@@ -17,10 +17,6 @@ component VectorIcon inherits Path {
     stroke-line-cap: round;
     stroke-line-join: round;
     anti-alias: true;
-}
-
-export component IconBrandKvm inherits VectorIcon {
-    commands: "M 2 5 L 9 5 L 9 15 L 2 15 Z M 15 5 L 22 5 L 22 15 L 15 15 Z M 4 19 L 7 19 M 17 19 L 20 19 M 9 10 L 15 10 M 13 8 L 15 10 L 13 12";
 }
 
 export component IconLink inherits VectorIcon {
@@ -77,6 +73,10 @@ export component IconClipboard inherits VectorIcon {
 
 export component IconAlert inherits VectorIcon {
     commands: "M 12 3 L 22 20 L 2 20 Z M 12 9.5 L 12 14 M 12 17 L 12.01 17";
+}
+
+export component IconCheck inherits VectorIcon {
+    commands: "M 5 13 L 9.5 17.5 L 19 7";
 }
 
 export component IconClose inherits VectorIcon {

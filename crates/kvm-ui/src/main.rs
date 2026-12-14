@@ -71,6 +71,9 @@ struct UiCache {
     banner_expires_at: Option<std::time::Instant>,
     last_synced_sensitivity_pct: Option<u16>,
     device_filter: String,
+    event_log: Vec<String>,
+    last_logged_status: Option<String>,
+    last_logged_profile: Option<String>,
     desired_tray: (TrayStatus, String),
     desired_checks: (bool, bool, bool),
     desired_p2p: (bool, bool),
@@ -95,14 +98,41 @@ impl Default for UiCache {
             banner_expires_at: None,
             last_synced_sensitivity_pct: None,
             device_filter: String::new(),
+            event_log: Vec::new(),
+            last_logged_status: None,
+            last_logged_profile: None,
             desired_tray: (
                 TrayStatus::Standby,
-                "yestkvm — Standby (Click to Show/Hide)".into(),
+                "Yest KVM — Standby (Click to Show/Hide)".into(),
             ),
             desired_checks: (true, true, false),
             desired_p2p: (false, false),
         }
     }
+}
+
+fn push_diag_log(cache: &mut UiCache, uptime_secs: u64, line: String) {
+    if cache
+        .event_log
+        .first()
+        .is_some_and(|prev| prev.ends_with(&line))
+    {
+        return;
+    }
+    let formatted = format!("[{:02}:{:02}] {line}", uptime_secs / 60, uptime_secs % 60);
+    cache.event_log.insert(0, formatted);
+    cache.event_log.truncate(12);
+}
+
+fn validate_connect_endpoint(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Enter a peer IP address or IP:port (for example 192.168.0.137).".into());
+    }
+    if trimmed.chars().any(char::is_whitespace) {
+        return Err("Endpoint address cannot contain spaces.".into());
+    }
+    Ok(trimmed.to_string())
 }
 
 const OVERLAY_MAX_VISIBLE: usize = 8;
@@ -563,10 +593,10 @@ fn apply_setup_snapshot(
         .unwrap_or("127.0.0.1");
     let tray_tooltip = match &snap.connected_peer {
         Some(peer) => format!(
-            "yestkvm — {} ({}, {rtt_text})",
+            "Yest KVM — {} ({}, {rtt_text})",
             d.input_state, peer.display_name
         ),
-        None => format!("yestkvm — Standby ({primary_ip}:{})", snap.listen_port),
+        None => format!("Yest KVM — Standby ({primary_ip}:{})", snap.listen_port),
     };
     cache.desired_tray = (tray_status, tray_tooltip);
     cache.desired_checks = (
@@ -582,6 +612,9 @@ fn apply_setup_snapshot(
     s.set_version_text(format!("v{VERSION}").into());
     s.set_status_text(snap.connection_status.as_str().into());
     s.set_peer_name(snap.display_name.as_str().into());
+    s.set_local_ip_text(primary_ip.into());
+    s.set_tcp_port_text(snap.listen_port.to_string().into());
+    s.set_udp_port_text(snap.udp_port.to_string().into());
     s.set_local_address_text(
         format_local_address_badge(&snap.display_name, &snap.local_addresses, snap.listen_port)
             .into(),
@@ -751,8 +784,35 @@ fn apply_setup_snapshot(
         .unwrap_or("");
     s.set_active_edge(active_edge.into());
 
+    s.set_diag_last_error(snap.last_error.as_deref().unwrap_or("").into());
+    if cache.last_logged_status.as_deref() != Some(snap.connection_status.as_str()) {
+        cache.last_logged_status = Some(snap.connection_status.clone());
+        push_diag_log(
+            cache,
+            d.uptime_secs,
+            format!("STATUS {}", snap.connection_status),
+        );
+    }
+    if cache.last_logged_profile.as_deref() != Some(snap.network_profile.as_str()) {
+        cache.last_logged_profile = Some(snap.network_profile.clone());
+        if snap.network_profile == "Public" {
+            push_diag_log(
+                cache,
+                d.uptime_secs,
+                "WARN Network profile is Public — set to Private for LAN pairing".into(),
+            );
+        } else {
+            push_diag_log(
+                cache,
+                d.uptime_secs,
+                format!("NET Profile detected: {}", snap.network_profile),
+            );
+        }
+    }
+
     if snap.last_error.is_some() && snap.last_error != cache.last_error_seen {
         if let Some(err) = &snap.last_error {
+            push_diag_log(cache, d.uptime_secs, format!("ERROR {err}"));
             s.set_banner_message(err.as_str().into());
             s.set_banner_is_error(true);
             cache.banner_expires_at = None;
@@ -769,6 +829,13 @@ fn apply_setup_snapshot(
             cache.banner_expires_at = None;
         }
     }
+
+    let log_rows: Vec<SharedString> = cache
+        .event_log
+        .iter()
+        .map(|entry| SharedString::from(entry.as_str()))
+        .collect();
+    s.set_diag_log_lines(ModelRc::from(Rc::new(VecModel::from(log_rows))));
 
     cache.latest_setup = Some(snap.clone());
 }
@@ -1339,6 +1406,20 @@ fn hide_overlay_window(ui: &UnifiedOverlay, overlay_visible: &Arc<AtomicBool>) {
     let _ = ui.hide();
 }
 
+/// Applies the Windows 11 white titlebar and split big/small Y-Bridge icons when `SettingsWindow`
+/// has a native HWND.
+#[cfg(target_os = "windows")]
+fn style_settings_window_chrome(settings: &SettingsWindow) -> bool {
+    let Some(hwnd) = win32_overlay::extract_hwnd(settings.window()) else {
+        return false;
+    };
+    win32_overlay::apply_windows_light_titlebar(hwnd);
+    let (bw, bh, app_icon) = tray::load_brand_app_icon_rgba();
+    let (sw, sh, small_icon) = tray::load_brand_logo_light_small_rgba();
+    win32_overlay::set_window_icon_split_rgba(hwnd, &app_icon, bw, bh, &small_icon, sw, sh);
+    true
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let start_minimized = match classify_launch_mode(&args) {
@@ -1433,6 +1514,11 @@ fn main() {
     // as the primary window rather than the hidden Alt+Tab overlay.
     let settings_visible = Arc::new(AtomicBool::new(!start_minimized));
     let settings = SettingsWindow::new().expect("initialize Slint SettingsWindow");
+    {
+        let (lw, lh, lrgba) = tray::load_brand_logo_light_rgba();
+        let buf = SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(&lrgba, lw, lh);
+        settings.set_brand_logo(Image::from_rgba8(buf));
+    }
     settings.window().on_close_requested({
         let weak_s = settings.as_weak();
         let vis = Arc::clone(&settings_visible);
@@ -1447,6 +1533,14 @@ fn main() {
     if !start_minimized {
         let _ = settings.show();
     }
+    #[cfg(target_os = "windows")]
+    let initial_styled = if !start_minimized {
+        style_settings_window_chrome(&settings)
+    } else {
+        false
+    };
+    #[cfg(not(target_os = "windows"))]
+    let initial_styled = false;
 
     // Defer realizing UnifiedOverlay until inside the running Slint event loop so
     // explorer.exe never registers a phantom "yestkvm Task Switcher" window at startup.
@@ -1454,7 +1548,7 @@ fn main() {
     let overlay_shown_once = Arc::new(AtomicBool::new(false));
     let overlay = UnifiedOverlay::new().expect("initialize Slint UnifiedOverlay window");
 
-    let settings_styled = std::rc::Rc::new(std::cell::Cell::new(false));
+    let settings_styled = std::rc::Rc::new(std::cell::Cell::new(initial_styled));
     #[cfg(target_os = "windows")]
     {
         let weak_style_s = settings.as_weak();
@@ -1465,11 +1559,8 @@ fn main() {
         slint::Timer::single_shot(std::time::Duration::from_millis(16), move || {
             if !styled_flag.get()
                 && let Some(s) = weak_style_s.upgrade()
-                && let Some(hwnd) = win32_overlay::extract_hwnd(s.window())
+                && style_settings_window_chrome(&s)
             {
-                win32_overlay::apply_brand_titlebar(hwnd);
-                let icon_rgba = tray::generate_tray_icon_rgba(32);
-                win32_overlay::set_window_icon_rgba(hwnd, &icon_rgba, 32, 32);
                 styled_flag.set(true);
             }
             if !shown_once_boot.swap(true, Ordering::AcqRel)
@@ -1811,9 +1902,20 @@ fn main() {
 
     settings.on_connect_peer({
         let tx = cmd_tx.clone();
-        move |endpoint| {
-            let _ = tx.send(UiCommand::ConnectPeer(endpoint.to_string()));
-            let _ = tx.send(UiCommand::RefreshSetupState);
+        let weak_s = settings.as_weak();
+        move |endpoint| match validate_connect_endpoint(&endpoint) {
+            Ok(clean) => {
+                if let Some(s) = weak_s.upgrade() {
+                    s.set_connect_error_text("".into());
+                }
+                let _ = tx.send(UiCommand::ConnectPeer(clean));
+                let _ = tx.send(UiCommand::RefreshSetupState);
+            }
+            Err(msg) => {
+                if let Some(s) = weak_s.upgrade() {
+                    s.set_connect_error_text(msg.into());
+                }
+            }
         }
     });
 
@@ -1991,11 +2093,8 @@ fn main() {
                 {
                     if !styled_flag.get()
                         && let Some(s) = weak_s.upgrade()
-                        && let Some(hwnd) = win32_overlay::extract_hwnd(s.window())
+                        && style_settings_window_chrome(&s)
                     {
-                        win32_overlay::apply_brand_titlebar(hwnd);
-                        let icon_rgba = tray::generate_tray_icon_rgba(32);
-                        win32_overlay::set_window_icon_rgba(hwnd, &icon_rgba, 32, 32);
                         styled_flag.set(true);
                     }
                     if !vis_o.load(Ordering::Acquire)
@@ -2242,6 +2341,20 @@ mod tests {
             "laptop",
             &["USER-PC", "192.168.0.137:24800"]
         ));
+    }
+
+    #[test]
+    fn validate_connect_endpoint_rejects_empty_and_whitespace() {
+        assert_eq!(
+            validate_connect_endpoint(" 192.168.0.137 "),
+            Ok("192.168.0.137".into())
+        );
+        assert_eq!(
+            validate_connect_endpoint("192.168.0.137:24800"),
+            Ok("192.168.0.137:24800".into())
+        );
+        assert!(validate_connect_endpoint("   ").is_err());
+        assert!(validate_connect_endpoint("192.168.0.137 24800").is_err());
     }
 
     #[test]

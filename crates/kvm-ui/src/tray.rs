@@ -1,9 +1,15 @@
-//! Cross-platform system tray integration and procedural RGBA badge generator.
+//! Cross-platform system tray integration and embedded Y-Bridge brand icon loader.
 
+use std::io::Cursor;
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
-/// Live connection state reflected on the taskbar tray badge color.
+const BRAND_LOGO_LIGHT_PNG: &[u8] = include_bytes!("../assets/yest-logo-light.png");
+const BRAND_LOGO_LIGHT_SMALL_PNG: &[u8] = include_bytes!("../assets/yest-logo-light-32.png");
+const BRAND_LOGO_TRAY_PNG: &[u8] = include_bytes!("../assets/yest-logo-32.png");
+const BRAND_APP_ICON_PNG: &[u8] = include_bytes!("../assets/yest-app-icon-48.png");
+
+/// Live connection state reflected by an optional status dot on the standalone Y-Bridge tray icon.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum TrayStatus {
     Standby,
@@ -12,21 +18,90 @@ pub enum TrayStatus {
 }
 
 impl TrayStatus {
-    const fn accent_rgba(self) -> [u8; 4] {
+    const fn status_dot_rgba(self) -> Option<[u8; 4]> {
         match self {
-            Self::Standby => [201, 160, 90, 255],      // Signature Gold
-            Self::Connected => [78, 196, 212, 255],    // Teal Bright
-            Self::Controlling => [251, 244, 228, 255], // Gold Soft
+            Self::Standby => None,
+            Self::Connected => Some([22, 163, 74, 255]), // Emerald indicator
+            Self::Controlling => Some([34, 181, 186, 255]), // Bright teal indicator
         }
     }
+}
 
-    const fn background_rgba(self) -> [u8; 4] {
-        match self {
-            Self::Standby => [17, 34, 38, 255],       // Deep Abyssal Teal
-            Self::Connected => [18, 50, 58, 255],     // Dark Teal Soft
-            Self::Controlling => [31, 138, 150, 255], // Signature Teal
+fn decode_embedded_png_rgba(png_bytes: &[u8]) -> (u32, u32, Vec<u8>) {
+    let mut decoder = png::Decoder::new(Cursor::new(png_bytes));
+    decoder.set_transformations(
+        png::Transformations::EXPAND | png::Transformations::STRIP_16 | png::Transformations::ALPHA,
+    );
+    let mut reader = decoder
+        .read_info()
+        .expect("decode embedded brand PNG header");
+    let output_len = reader
+        .output_buffer_size()
+        .expect("embedded brand PNG buffer size");
+    let mut buf = vec![0u8; output_len];
+    let info = reader
+        .next_frame(&mut buf)
+        .expect("decode embedded brand PNG frame");
+    buf.truncate(info.buffer_size());
+
+    let rgba = match info.color_type {
+        png::ColorType::Rgba => buf,
+        png::ColorType::Rgb => {
+            let mut expanded = Vec::with_capacity((info.width * info.height * 4) as usize);
+            for chunk in buf.as_chunks::<3>().0 {
+                expanded.extend_from_slice(&[chunk[0], chunk[1], chunk[2], 255]);
+            }
+            expanded
+        }
+        png::ColorType::GrayscaleAlpha => {
+            let mut expanded = Vec::with_capacity((info.width * info.height * 4) as usize);
+            for chunk in buf.as_chunks::<2>().0 {
+                expanded.extend_from_slice(&[chunk[0], chunk[0], chunk[0], chunk[1]]);
+            }
+            expanded
+        }
+        png::ColorType::Grayscale => {
+            let mut expanded = Vec::with_capacity((info.width * info.height * 4) as usize);
+            for &g in &buf {
+                expanded.extend_from_slice(&[g, g, g, 255]);
+            }
+            expanded
+        }
+        other => panic!("unsupported embedded PNG color type: {other:?}"),
+    };
+    (info.width, info.height, rgba)
+}
+
+fn resize_rgba_nearest(src: &[u8], sw: u32, sh: u32, tw: u32, th: u32) -> Vec<u8> {
+    if sw == tw && sh == th {
+        return src.to_vec();
+    }
+    let mut out = vec![0u8; (tw as usize) * (th as usize) * 4];
+    for y in 0..th {
+        let sy = ((y as u64 * sh as u64) / th as u64).min(sh.saturating_sub(1) as u64) as u32;
+        for x in 0..tw {
+            let sx = ((x as u64 * sw as u64) / tw as u64).min(sw.saturating_sub(1) as u64) as u32;
+            let src_idx = ((sy * sw + sx) as usize) * 4;
+            let dst_idx = ((y * tw + x) as usize) * 4;
+            out[dst_idx..dst_idx + 4].copy_from_slice(&src[src_idx..src_idx + 4]);
         }
     }
+    out
+}
+
+/// Decodes the embedded light-background Y-Bridge brand logo (`96x96` RGBA8).
+pub fn load_brand_logo_light_rgba() -> (u32, u32, Vec<u8>) {
+    decode_embedded_png_rgba(BRAND_LOGO_LIGHT_PNG)
+}
+
+/// Decodes the embedded light-background Y-Bridge titlebar icon (`32x32` RGBA8).
+pub fn load_brand_logo_light_small_rgba() -> (u32, u32, Vec<u8>) {
+    decode_embedded_png_rgba(BRAND_LOGO_LIGHT_SMALL_PNG)
+}
+
+/// Decodes the embedded Y-Bridge rounded-squircle desktop app icon (`48x48` RGBA8).
+pub fn load_brand_app_icon_rgba() -> (u32, u32, Vec<u8>) {
+    decode_embedded_png_rgba(BRAND_APP_ICON_PNG)
 }
 
 /// User actions emitted from the taskbar tray icon or context menu.
@@ -59,36 +134,34 @@ pub struct TrayHandle {
     last_p2p: std::cell::Cell<(bool, bool)>,
 }
 
-/// Generates a crisp `size x size` RGBA tray badge tinted by [`TrayStatus`].
+/// Generates a crisp `size x size` RGBA tray icon from the standalone Y-Bridge mark,
+/// adding a subtle bottom-right status dot when actively connected or controlling.
 pub fn generate_tray_icon_rgba_for_status(size: u32, status: TrayStatus) -> Vec<u8> {
-    let mut rgba = vec![0u8; (size as usize) * (size as usize) * 4];
-    let center = (size as i32) / 2;
-    let accent = status.accent_rgba();
-    let tile_bg = status.background_rgba();
+    let (sw, sh, decoded) = decode_embedded_png_rgba(BRAND_LOGO_TRAY_PNG);
+    let mut rgba = resize_rgba_nearest(&decoded, sw, sh, size.max(1), size.max(1));
 
-    for y in 0..size {
-        for x in 0..size {
-            let border = x < 2 || x >= size - 2 || y < 2 || y >= size - 2;
-            let corner_cut = (x == 0 || x == size - 1) && (y == 0 || y == size - 1);
-            // Stylized KVM dual-screen glyph inside the badge.
-            let left_bar = (6..=8).contains(&x) && (7..size - 7).contains(&y);
-            let upper_diag =
-                (9..=22).contains(&x) && (y as i32 - (center - (x as i32 - 9) / 2)).abs() <= 1;
-            let lower_diag =
-                (9..=22).contains(&x) && (y as i32 - (center + (x as i32 - 9) / 2)).abs() <= 1;
-            let right_node =
-                (22..=25).contains(&x) && ((center - 6)..=(center + 6)).contains(&(y as i32));
+    if let Some(dot) = status.status_dot_rgba()
+        && size >= 16
+    {
+        let scale = size as f32 / 32.0;
+        let cx = 25.0 * scale;
+        let cy = 25.0 * scale;
+        let inner_r = 3.2 * scale;
+        let outer_r = 4.3 * scale;
+        let halo = [24, 40, 44, 255];
 
-            let pixel = if corner_cut {
-                [0, 0, 0, 0]
-            } else if border || left_bar || upper_diag || lower_diag || right_node {
-                accent
-            } else {
-                tile_bg
-            };
-
-            let idx = ((y * size + x) as usize) * 4;
-            rgba[idx..idx + 4].copy_from_slice(&pixel);
+        for y in 0..size {
+            for x in 0..size {
+                let dx = x as f32 + 0.5 - cx;
+                let dy = y as f32 + 0.5 - cy;
+                let dist = (dx * dx + dy * dy).sqrt();
+                let idx = ((y * size + x) as usize) * 4;
+                if dist <= inner_r {
+                    rgba[idx..idx + 4].copy_from_slice(&dot);
+                } else if dist <= outer_r {
+                    rgba[idx..idx + 4].copy_from_slice(&halo);
+                }
+            }
         }
     }
     rgba
@@ -105,19 +178,14 @@ impl TrayHandle {
         let icon = Icon::from_rgba(icon_rgba, 32, 32)
             .map_err(|e| format!("construct tray icon bitmap: {e}"))?;
 
-        let diag_label = if cfg!(target_os = "windows") {
-            "Monitor && Diagnostics..."
-        } else {
-            "Monitor & Diagnostics..."
-        };
-        let open_settings = MenuItem::new("Open Control Center...", true, None);
-        let open_diag = MenuItem::new(diag_label, true, None);
+        let open_settings = MenuItem::new("Open Yest KVM...", true, None);
+        let open_diag = MenuItem::new("Diagnostics...", true, None);
         let show_overlay = MenuItem::new("Preview Alt+Tab Switcher", true, None);
         let unified_item = CheckMenuItem::new("Unified Alt+Tab", true, true, None);
         let clipboard_item = CheckMenuItem::new("Shared Clipboard", true, true, None);
         let auto_dpi_item = CheckMenuItem::new("Auto DPI Mouse Scaling", true, false, None);
-        let p2p_item = CheckMenuItem::new("Direct P2P Link (Wi-Fi Direct)", false, false, None);
-        let quit = MenuItem::new("Quit yestkvm", true, None);
+        let p2p_item = CheckMenuItem::new("Direct Wi-Fi P2P Link", false, false, None);
+        let quit = MenuItem::new("Quit Yest KVM", true, None);
 
         let open_settings_id = open_settings.id().clone();
         let open_diag_id = open_diag.id().clone();
@@ -142,7 +210,7 @@ impl TrayHandle {
         let tray = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
             .with_menu_on_left_click(false)
-            .with_tooltip("yestkvm — Standby (Click to Show/Hide)")
+            .with_tooltip("Yest KVM — Standby (Click to Show/Hide)")
             .with_icon(icon)
             .build()
             .map_err(|e| format!("build system tray icon: {e}"))?;
@@ -271,24 +339,74 @@ mod tests {
 
     #[test]
     fn tray_icon_rgba_generates_non_empty_32x32_badge() {
+        let (lw, lh, light_logo) = load_brand_logo_light_rgba();
+        assert_eq!((lw, lh), (96, 96));
+        assert!(
+            light_logo
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|px| px[3] >= 250 && px[0] == 22 && px[1] == 124 && px[2] == 128)
+        );
+        assert!(
+            light_logo
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|px| px[3] >= 250 && px[0] == 32 && px[1] == 39 && px[2] == 43)
+        );
+
+        let (sw, sh, small_logo) = load_brand_logo_light_small_rgba();
+        assert_eq!((sw, sh), (32, 32));
+        assert!(
+            small_logo
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|px| px[3] >= 240 && px[0] == 22 && px[1] == 124 && px[2] == 128)
+        );
+        assert!(
+            small_logo
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|px| px[3] >= 240 && px[0] == 32 && px[1] == 39 && px[2] == 43)
+        );
+
+        let (aw, ah, app_icon) = load_brand_app_icon_rgba();
+        assert_eq!((aw, ah), (48, 48));
+        assert!(
+            app_icon
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|px| px == &[255, 255, 255, 255])
+        );
+        assert!(app_icon.as_chunks::<4>().0.iter().any(|px| {
+            px[3] >= 240
+                && (20..=26).contains(&px[0])
+                && (120..=130).contains(&px[1])
+                && (124..=134).contains(&px[2])
+        }));
+
         let pixels = generate_tray_icon_rgba(32);
         assert_eq!(pixels.len(), 32 * 32 * 4);
-        let teal_bg_count = pixels
+        let teal_count = pixels
             .as_chunks::<4>()
             .0
             .iter()
-            .filter(|px| **px == [17, 34, 38, 255])
+            .filter(|px| px[3] > 200 && px[1] > px[0] && px[2] > px[0])
             .count();
-        assert!(teal_bg_count > 100);
-        let gold_glyph_count = pixels
+        assert!(teal_count > 50);
+        let transparent_count = pixels
             .as_chunks::<4>()
             .0
             .iter()
-            .filter(|px| **px == [201, 160, 90, 255])
+            .filter(|px| px[3] == 0)
             .count();
-        assert!(gold_glyph_count > 100);
+        assert!(transparent_count > 100);
 
         let connected = generate_tray_icon_rgba_for_status(32, TrayStatus::Connected);
-        assert!(connected.as_chunks::<4>().0.contains(&[78, 196, 212, 255]));
+        assert!(connected.as_chunks::<4>().0.contains(&[22, 163, 74, 255]));
     }
 }

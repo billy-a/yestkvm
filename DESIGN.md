@@ -1,94 +1,58 @@
-# DESIGN.md — yestkvm Control Center
+# DESIGN.md — Yest KVM Desktop Application
 
-> Single source of truth for visual direction, design tokens, component standards, and desktop UI craft in `yestkvm`.
+> Single source of truth for visual direction, design tokens, component hierarchy, and native Windows desktop UI craft in **Yest KVM**.
 
 - **Last Verified:** `2026-12-14`
-- **Archetype / Trade:** Software / Tech · Signature Teal & Gold Desktop KVM Workspace (`saas-dashboard` adapted into original top-command-bar workbench)
-- **Primary Surface:** Windows 11 Desktop Utility (`960x680` Control Center + non-activating dark Teal & Gold Alt+Tab switcher overlay)
-- **Primary User Action:** Pair/connect local LAN or Wi-Fi Direct PCs and tune screen edge, cursor speed, and transport diagnostics in one glance
+- **Archetype / Reference Craft:** Windows Native System Utility (inspired by Microsoft PowerToys, Windows 11 Settings, Tailscale, Parsec)
+- **Primary Surface:** Resizable Windows 11 Desktop Utility (`preferred 980x680`, `min 740x540`) + Dark Charcoal Non-Activating Alt+Tab Switcher (`UnifiedOverlay`)
+- **Primary User Action:** Pair or connect local LAN / Wi-Fi Direct PCs cleanly with zero visual noise
 
 ---
 
-## 1. Art Direction & Taste Dials
+## 1. Brand Identity & Logo
 
-- **Direction Name:** **Abyssal Teal & Burnished Gold Workbench**
-- **3-Word Mood:** Precise, Warm, Sovereign
-- **Taste Dials (1–10):**
-  - **Layout Symmetry vs. Asymmetry:** `4` (full-width command header + horizontal workspace tabs + asymmetric 58/42 LAN desk split)
-  - **Spacing & Data Density:** `7` (operational workstation density with clean breathing room and zero marketing filler)
-  - **Motion & Tactile Feel:** `2` (crisp instant hover/active feedback without distracting animation)
-  - **Border & Contrast Crispness:** `6` (1px hairline teal-tinted dividers `#DCE7E9` / `#B7E2E8` over `#F3F7F7` low-glare canvas)
-  - **Corner & Surface Geometry:** `5` (`6–10px` clean cards/buttons, `1px` rules, signature `2px` gold header underline)
-  - **Typographic Personality:** `4` (native Windows UI sans with tabular clarity on IPs, percentages, TOFU codes, and RTT)
-- **Original Identity Statement:** Distinct from TeamViewer/AnyDesk clones — uses a deep abyssal teal top command bar (`#112226`) edged with burnished gold (`#C9A05A`), horizontal task tabs, and a workstation desk header strip instead of a generic blue sidebar.
-- **Explicit Anti-References:** Blue TeamViewer sidebar clones, generic purple-pink AI gradients, fake numeric eyebrow labels (`001`), bloated marketing banners.
+- **Official Product Name:** **Yest KVM** (Git repository remains `yestkvm`)
+- **Brand Mark:** Extracted transparent geometric **Y-Bridge** emblem (`crates/kvm-ui/assets/yest-logo-light.png` `#167C80` + `#20272B` on light header; `yest-logo-light-32.png` tight-padded `32x32` white titlebar `ICON_SMALL`; `yest-app-icon-48.png` rounded white-squircle tile for `ICON_BIG` on taskbar/Alt+Tab; `yest-logo-32.png` `#1E9B9F` + `#FFFFFF` for dark taskbar tray; multi-resolution `yest-kvm.ico` embedded PE resource for GNU and MSVC builds).
+- **Personality:** Professional, Minimal, Technical, Modern, Reliable, Clean.
 
 ---
 
-## 2. Color System (60-30-10 Architecture)
+## 2. Color System
 
-- **Theme Polarity:** Low-Glare Warm-Teal Light Workspace (`Control Center`) + Dark Abyssal Teal & Gold Chrome / Task Switcher (`Command Header`, `Tray`, `UnifiedOverlay`)
+### Light Workspace (Main Settings & Control Window)
 
-| Role | Share | Token (`theme.slint`) | Light Value | Dark Value (Header / Overlay) | Usage |
-| --- | --- | --- | --- | --- | --- |
-| Canvas / Ground | 60% | `Theme.bg-canvas` / `#112226` | `#F3F7F7` | `#112226` | Main workspace backdrop / dark switcher ground |
-| Structural Surface | 30% | `Theme.bg-surface` / `Theme.bg-header` | `#FFFFFF` | `#12323A` | Cards, tab strip, status footer / dark header chips |
-| Teal Accent | 10% | `Theme.teal` | `#1F8A96` (`--teal`) | `#3BB3C2` (`--teal` dark) | Primary `Connect` / `Approve`, active tab, edge pills, P2P switch |
-| Teal Bright | — | `Theme.teal-bright` / `Theme.teal-dark-bright` | `#4EC4D4` (`--teal-bright`) | `#6FD8E6` (`--teal-bright` dark) | Active focus highlights, selected card border in overlay |
-| Teal Soft & Border | — | `Theme.teal-soft` / `Theme.teal-border` | `#E8F6F8` / `#B7E2E8` | `#12323A` / `#1E5862` | Connected peer highlight, active tab wash, container borders |
-| Gold Accent & Ink | — | `Theme.gold` / `Theme.gold-ink` | `#C9A05A` / `#825F1F` | `#C9A05A` / `#E2C084` | Brand monogram, header rule, `Alt+Tab Switcher` CTA, `Apply` cursor speed, remote pill |
-| Gold Soft, Border & Ink | — | `Theme.gold-soft` / `Theme.gold-border` / `Theme.on-gold` | `#FBF4E4` / `#E6CD9B` / `#112226` | `#2A2416` / `#5E4B26` / `#112226` | TOFU pairing banner, firewall warning, display count pill, text on gold |
-| Semantic Status | — | `Theme.success` / `Theme.warning` / `Theme.danger` | `#0D7F6B` / `#825F1F` / `#C53030` | — | Connected status, warnings, isolated destructive `Disconnect` / `Panic Reclaim` |
-
----
-
-## 3. Typography System
-
-- **Primary Family:** Native OS System UI Sans (Slint default font stack, zero network fonts)
-- **Scale & Metrics:**
-  - **Command Title / Card Heading:** `16px` / `14px` weight `700`
-  - **Control Labels & Tabs:** `12px` weight `600–700`
-  - **Helper / Metadata / Shortcuts:** `10–11px` weight `400–600`
-  - **KPI Readout & TOFU Code:** `18px` / `24px` weight `700`
-
----
-
-## 4. Layout, Navigation & Media Rules
-
-- **Navigation Pattern:** `58px` Deep Abyssal Teal Top Command Header (`yestkvm` gold vector KVM emblem, Net profile pill, gold `Alt+Tab Switcher` button, `Refresh`, `Hide to Tray`) + `46px` crisp white Horizontal Workspace Tab Bar with Lucide-style Slint vector icons (`Link & Desk`, `Devices`, `Pointer & P2P`, `Diagnostics`) + `32px` bottom status footer.
-- **Iconography Rules:** Zero letter badges (`K`, `RC`, `DV`) or emoji icons — all icons use uniform `24x24` `Path` vectors from [`icons.slint`](crates/kvm-ui/ui/icons.slint) with `1.9px` rounded strokes and pointer cursors on interactive targets.
-- **First Screen (`Link & Desk`):** Full-width Workstation & Desk Edge bar (4px Teal stripe, local IP:port + `Copy IP`, instant `Left / Right / Top / Bottom` return-edge toggles) above an asymmetric 58/42 split: Nearby & Active PCs on the left, Direct Connect + Wi-Fi P2P + Cursor Speed summary on the right.
-- **Media Policy:** Native Slint vector shapes, procedurally generated Teal/Gold RGBA tray icons, and live DWM window thumbnails only.
-
----
-
-## 5. Component & Interactive State Standards
-
-Every screen cleanly handles all **6 UI states**:
-- `default` — scannable workstation bar, 2-column LAN cards, device directory, pointer presets (`75–200%` + typed `25–400%`), diagnostics
-- `loading` — clear `LINKING...` P2P switch state and connection banners
-- `empty` — helpful guidance cards on empty Nearby PCs, Paired Devices, Filter results, and Alt+Tab window list
-- `error` — inline validation & daemon error banners in `Theme.danger-soft` preserving user input
-- `success` — confirmation toasts in `Theme.teal-soft`, live status pills, and footer telemetry
-- `disabled / recovery` — `OFFLINE` / `UNSUPPORTED` P2P labels, Windows Firewall `Network Settings` recovery action, and isolated `Disconnect` / `Panic Reclaim` buttons
-
----
-
-## 6. Verification & Accessibility Policy
-
-- Light mode inks (`#112226`, `#3E565C`, `#156D77` `Theme.teal-ink` >= `5.8:1` on `#FFFFFF` / `#F3F7F7`) and dark mode inks (`#FFFFFF`, `#9EC5CC` on `#112226`, `#112226` on `#C9A05A` gold = `7.6:1` contrast) maintain `>= 4.5:1` WCAG AA legibility across Windows 11 HiDPI (`150%`) displays.
-- Native `Enter` submit works on both peer IP connection and manual cursor speed inputs.
-
----
-
-## 7. Project Anti-Slop Guardrails
-
-- Zero blue TeamViewer clones, zero purple-pink AI gradients, zero fake numbered `01 / 02` eyebrows, zero heavy stacked drop shadows.
-
----
-
-## 8. Research & Decision Log
-
-| Date | Source / Benchmark | Key Takeaway Applied |
+| Token (`theme.slint`) | Hex | Role |
 | --- | --- | --- |
-| `2026-12-14` | User signature Teal & Gold tokens + `yest-ui-blueprint` + `ui-ux-pro-max-skill` rules | Replaced Cobalt/TeamViewer sidebar with Deep Abyssal Teal (`#112226`) top command header + Burnished Gold (`#C9A05A`) rule/CTAs + `#1F8A96` interactive Teal accents, added `icons.slint` vector icon family replacing all letter badges, added pointer cursors and `#156D77` WCAG AA teal text ink |
+| `Theme.bg-canvas` | `#F4F5F6` | Neutral Windows window canvas |
+| `Theme.bg-surface` | `#FFFFFF` | Header, tab strip, grouped settings panels, footer |
+| `Theme.border-subtle` / `border-strong` | `#E1E5E7` / `#CBD3D7` | Clean 1px section dividers & input outlines |
+| `Theme.accent` / `accent-hover` | `#167C80` / `#126B6F` | Primary actions (`Connect`, `Apply`), active tabs & sliders |
+| `Theme.accent-subtle` | `#E7F2F1` | Active peer row highlight & TOFU pairing strip |
+| `Theme.ink-primary` / `ink-secondary` | `#20272B` / `#68747B` | Headings, control labels, helper copy |
+| `Theme.success` / `warning` / `danger` | `#16794B` / `#9A5B13` / `#C0352B` | Restrained status dots, firewall strip, isolated destructive controls |
+
+### Dark Charcoal Chrome (Alt+Tab Task Switcher Overlay)
+
+| Token (`theme.slint`) | Hex | Role |
+| --- | --- | --- |
+| `Theme.dark-canvas` | `#18282C` | Deep teal-charcoal overlay backing |
+| `Theme.dark-surface` / `elevated` | `#20272B` / `#25363B` | Window card & selected card surfaces |
+| `Theme.dark-border` | `#313E45` | Card outline & thumbnail frame |
+| `Theme.dark-accent` | `#22A2A7` | Selected focus ring, filter bar outline, QPC readout |
+
+---
+
+## 3. Typography & Spacing
+
+- **Primary UI Font:** `Segoe UI Variable Text` (native Windows 11 system UI family)
+- **Technical / Monospace Font:** `Consolas` for LAN IPs, TCP/UDP ports, Peer IDs, latency metrics, percentage readouts, and diagnostic event logs
+- **Spacing Scale & Radii:** Strict `4px` spacing multiples; restrained `6px` containers/buttons (`30px` button height, `32px` filter input height), `5px` inputs, native `40x20px` toggle switches (`WinToggle`), and uniform `24x24` `1.8px` Lucide-style stroke icons from `crates/kvm-ui/ui/icons.slint`.
+
+---
+
+## 4. Layout & Anti-AI-Slop Rules
+
+- Flat `48px` white header (`Y-Bridge` logo + `"Yest KVM"`, version, quiet network state, `Refresh`, `Hide to Tray`) + `41px` underline tabs (`Link & Desk`, `Devices`, `Settings`, `Diagnostics`).
+- **Single-home settings rule:** Zero duplicate controls across tabs — `Desk edge` and `Direct connect by LAN IP` live exclusively on `Link & Desk`; `Cursor speed`, `Automatic multi-DPI scaling`, `Direct Wi-Fi P2P`, `Shared clipboard`, and `Unified cross-PC Alt+Tab switcher` live exclusively on `Settings`; `Preview Alt+Tab` lives on `Diagnostics` and the system tray menu.
+- **Scrollable `Flickable` body:** Responsive down to `740x540` (and up through `1024x768`, `1280x720`, `1440x900`) without clipping or horizontal scrolling.
+- **No AI-dashboard clutter:** Single flat `#FFFFFF` section containers separated by `1px` hairline rules instead of nested cards-within-cards, oversized empty boxes, decorative gradients, or pill-shaped buttons.

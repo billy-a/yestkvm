@@ -1,3 +1,5 @@
+import { Theme } from "theme.slint";
+
 export struct WindowEntry {
     app-name: string,
     title: string,
@@ -18,10 +20,10 @@ component Win11WindowCard inherits Rectangle {
 
     width: 214px;
     height: 162px;
-    border-radius: 8px;
-    background: root.selected ? #12323A : #162B30;
+    border-radius: 7px;
+    background: root.selected ? Theme.dark-surface-elevated : Theme.dark-surface;
     border-width: root.selected ? 2px : 1px;
-    border-color: root.selected ? #4EC4D4 : #1E5862;
+    border-color: root.selected ? Theme.dark-accent : Theme.dark-border;
 
     TouchArea {
         mouse-cursor: pointer;
@@ -32,7 +34,7 @@ component Win11WindowCard inherits Rectangle {
         padding: 8px;
         spacing: 6px;
 
-        // Windows 11-style card header: 16x16 app icon + window title + ADM / PC origin pill
+        // Card header: 16x16 app icon + window title + origin/elevation marker
         HorizontalLayout {
             height: 24px;
             spacing: 6px;
@@ -50,11 +52,11 @@ component Win11WindowCard inherits Rectangle {
                 height: 16px;
                 y: (parent.height - self.height) / 2;
                 border-radius: 3px;
-                background: root.entry.is-local ? #1E5862 : #C9A05A;
+                background: root.entry.is-local ? Theme.dark-border : Theme.dark-accent;
 
                 Text {
                     text: root.entry.initial;
-                    color: root.entry.is-local ? #FFFFFF : #112226;
+                    color: Theme.dark-ink-primary;
                     font-size: 9px;
                     font-weight: 700;
                     horizontal-alignment: center;
@@ -65,7 +67,7 @@ component Win11WindowCard inherits Rectangle {
             Text {
                 horizontal-stretch: 1;
                 text: root.entry.title;
-                color: root.selected ? #ffffff : #e5e5e5;
+                color: root.selected ? Theme.dark-ink-primary : Theme.dark-ink-secondary;
                 font-size: 11px;
                 font-weight: 600;
                 vertical-alignment: center;
@@ -77,11 +79,11 @@ component Win11WindowCard inherits Rectangle {
                 height: 16px;
                 y: (parent.height - self.height) / 2;
                 border-radius: 3px;
-                background: #7f1d1d;
+                background: #5c1f1c;
 
                 Text {
                     text: "ADM";
-                    color: #fecaca;
+                    color: #f8b4ae;
                     font-size: 8px;
                     font-weight: 700;
                     horizontal-alignment: center;
@@ -94,16 +96,16 @@ component Win11WindowCard inherits Rectangle {
                 min-width: 36px;
                 y: (parent.height - self.height) / 2;
                 border-radius: 3px;
-                background: #2A2416;
+                background: Theme.dark-accent-subtle;
                 border-width: 1px;
-                border-color: #5E4B26;
+                border-color: Theme.dark-accent;
 
                 HorizontalLayout {
                     padding-left: 4px;
                     padding-right: 4px;
                     Text {
                         text: root.entry.peer-name;
-                        color: #E2C084;
+                        color: #9de5e8;
                         font-size: 8px;
                         font-weight: 700;
                         vertical-alignment: center;
@@ -113,7 +115,7 @@ component Win11WindowCard inherits Rectangle {
 
             if root.entry.is-local: Text {
                 text: "This PC";
-                color: #87ACB3;
+                color: Theme.dark-ink-muted;
                 font-size: 9px;
                 vertical-alignment: center;
             }
@@ -122,11 +124,11 @@ component Win11WindowCard inherits Rectangle {
         // Live window thumbnail preview (with crisp icon fallback for minimized/DRM windows)
         Rectangle {
             vertical-stretch: 1;
-            border-radius: 6px;
+            border-radius: 5px;
             clip: true;
-            background: #0C181B;
+            background: #141d21;
             border-width: 1px;
-            border-color: #1E5862;
+            border-color: Theme.dark-border;
 
             if root.entry.has-preview: Image {
                 source: root.entry.preview;
@@ -152,12 +154,12 @@ component Win11WindowCard inherits Rectangle {
                     width: 44px;
                     height: 44px;
                     x: (parent.width - self.width) / 2;
-                    border-radius: 9px;
-                    background: root.entry.is-local ? #1E5862 : #C9A05A;
+                    border-radius: 8px;
+                    background: root.entry.is-local ? Theme.dark-border : Theme.dark-accent;
 
                     Text {
                         text: root.entry.initial;
-                        color: root.entry.is-local ? #FFFFFF : #112226;
+                        color: Theme.dark-ink-primary;
                         font-size: 18px;
                         font-weight: 700;
                         horizontal-alignment: center;
@@ -167,7 +169,7 @@ component Win11WindowCard inherits Rectangle {
 
                 Text {
                     text: root.entry.app-name;
-                    color: #9EC5CC;
+                    color: Theme.dark-ink-secondary;
                     font-size: 10px;
                     horizontal-alignment: center;
                     overflow: elide;
@@ -181,10 +183,11 @@ export component UnifiedOverlay inherits Window {
     title: "yestkvm Task Switcher";
     no-frame: true;
     always-on-top: true;
+    default-font-family: "Segoe UI Variable Text";
     preferred-width: 920px;
     preferred-height: 412px;
     in property <int> paint-nonce: 0;
-    background: Math.mod(root.paint-nonce, 2) == 0 ? #112226 : #122327;
+    background: Math.mod(root.paint-nonce, 2) == 0 ? #18282c : #19292d;
 
     in property <string> search-query: "";
     in property <[WindowEntry]> row1: [];
@@ -199,10 +202,10 @@ export component UnifiedOverlay inherits Window {
     Rectangle {
         width: 100%;
         height: 100%;
-        border-radius: 10px;
-        background: Math.mod(root.paint-nonce, 2) == 0 ? #112226 : #122327;
+        border-radius: 8px;
+        background: Math.mod(root.paint-nonce, 2) == 0 ? #18282c : #19292d;
         border-width: 1px;
-        border-color: #1E5862;
+        border-color: Theme.dark-border;
 
         VerticalLayout {
             padding: 16px;
@@ -211,10 +214,10 @@ export component UnifiedOverlay inherits Window {
             // Search bar appears cleanly only when user types to filter
             if root.search-query != "": Rectangle {
                 height: 36px;
-                border-radius: 7px;
-                background: #12323A;
+                border-radius: 6px;
+                background: Theme.dark-surface;
                 border-width: 1px;
-                border-color: #3BB3C2;
+                border-color: Theme.dark-accent;
 
                 HorizontalLayout {
                     padding-left: 12px;
@@ -223,16 +226,16 @@ export component UnifiedOverlay inherits Window {
 
                     Text {
                         text: "Filter:";
-                        color: #6FD8E6;
+                        color: Theme.dark-accent;
                         font-size: 12px;
-                        font-weight: 700;
+                        font-weight: 600;
                         vertical-alignment: center;
                     }
 
                     Text {
                         horizontal-stretch: 1;
                         text: root.search-query;
-                        color: #ffffff;
+                        color: Theme.dark-ink-primary;
                         font-size: 13px;
                         font-weight: 600;
                         vertical-alignment: center;
@@ -247,15 +250,15 @@ export component UnifiedOverlay inherits Window {
                 vertical-stretch: 1;
 
                 if root.row1.length == 0: Rectangle {
-                    height: 96px;
-                    border-radius: 8px;
-                    background: #162B30;
+                    height: 88px;
+                    border-radius: 7px;
+                    background: Theme.dark-surface;
                     border-width: 1px;
-                    border-color: #1E5862;
+                    border-color: Theme.dark-border;
 
                     Text {
                         text: "No matching windows found across connected PCs.";
-                        color: #9EC5CC;
+                        color: Theme.dark-ink-secondary;
                         font-size: 13px;
                         horizontal-alignment: center;
                         vertical-alignment: center;
@@ -296,8 +299,8 @@ export component UnifiedOverlay inherits Window {
                 alignment: space-between;
 
                 Text {
-                    text: "Tab Navigate • Type to Filter • Release Alt or Click to Switch • Esc Cancel";
-                    color: #87ACB3;
+                    text: "Tab Navigate · Type to Filter · Release Alt or Click to Switch · Esc Cancel";
+                    color: Theme.dark-ink-muted;
                     font-size: 10px;
                     vertical-alignment: center;
                 }
@@ -306,13 +309,14 @@ export component UnifiedOverlay inherits Window {
                     spacing: 8px;
                     if root.count-text != "": Text {
                         text: root.count-text;
-                        color: #B7E2E8;
+                        color: Theme.dark-ink-secondary;
                         font-size: 10px;
                         vertical-alignment: center;
                     }
                     if root.latency-text != "": Text {
                         text: root.latency-text;
-                        color: #E2C084;
+                        color: Theme.dark-accent;
+                        font-family: "Consolas";
                         font-size: 10px;
                         font-weight: 700;
                         vertical-alignment: center;

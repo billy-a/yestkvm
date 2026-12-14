@@ -33,7 +33,7 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::Shell::{ITaskbarList, TaskbarList};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateIconIndirect, GWL_EXSTYLE, GetCursorPos, GetForegroundWindow, GetWindowLongPtrW,
+    CreateIconIndirect, GWL_EXSTYLE, GetCursorPos, GetForegroundWindow, GetWindowLongPtrW, HICON,
     HWND_TOPMOST, ICON_BIG, ICON_SMALL, ICONINFO, IsWindowVisible, SW_HIDE, SW_RESTORE,
     SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
     SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_SETICON,
@@ -71,7 +71,6 @@ pub fn extract_hwnd(window: &slint::Window) -> Option<HWND> {
 }
 
 /// Requests light title bar chrome (`DWMWA_USE_IMMERSIVE_DARK_MODE = FALSE`) on Windows 10/11.
-#[allow(dead_code)]
 pub fn apply_light_titlebar(hwnd: HWND) {
     let dark = BOOL(0);
     // SAFETY: Writes 4-byte BOOL into `DwmSetWindowAttribute` for our own window.
@@ -85,7 +84,23 @@ pub fn apply_light_titlebar(hwnd: HWND) {
     }
 }
 
+/// Applies clean Windows 11 light title bar chrome (`#FFFFFF`) matching the Yest KVM header.
+pub fn apply_windows_light_titlebar(hwnd: HWND) {
+    apply_light_titlebar(hwnd);
+    let caption_bgr: u32 = 0x00FF_FFFF;
+    // SAFETY: Writes 4-byte COLORREF into `DWMWA_CAPTION_COLOR`; harmlessly ignored on Windows 10.
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_CAPTION_COLOR,
+            (&raw const caption_bgr).cast(),
+            std::mem::size_of_val(&caption_bgr) as u32,
+        );
+    }
+}
+
 /// Requests dark title bar chrome (`DWMWA_USE_IMMERSIVE_DARK_MODE`) on Windows 10/11.
+#[allow(dead_code)]
 pub fn apply_dark_titlebar(hwnd: HWND) {
     let dark = BOOL(1);
     // SAFETY: Writes 4-byte BOOL into `DwmSetWindowAttribute` for our own window.
@@ -99,7 +114,8 @@ pub fn apply_dark_titlebar(hwnd: HWND) {
     }
 }
 
-/// Applies the signature dark abyssal teal titlebar (`#112226`) matching the command header.
+/// Applies the dark abyssal teal titlebar (`#112226`) when dark chrome is explicitly requested.
+#[allow(dead_code)]
 pub fn apply_brand_titlebar(hwnd: HWND) {
     apply_dark_titlebar(hwnd);
     let caption_bgr: u32 = 0x0026_2211;
@@ -194,21 +210,19 @@ pub fn configure_non_activating_overlay(hwnd: HWND) {
     remove_from_taskbar(hwnd);
 }
 
-/// Assigns an RGBA icon bitmap as the Win32 `WM_SETICON` (`ICON_BIG` & `ICON_SMALL`) for `hwnd`.
-pub fn set_window_icon_rgba(hwnd: HWND, rgba: &[u8], width: u32, height: u32) {
+fn create_hicon_from_rgba(rgba: &[u8], width: u32, height: u32) -> Option<HICON> {
     let expected = (width as usize)
         .saturating_mul(height as usize)
         .saturating_mul(4);
     if width == 0 || height == 0 || rgba.len() != expected {
-        return;
+        return None;
     }
     let mut bgra = Vec::with_capacity(rgba.len());
     for &[r, g, b, a] in rgba.as_chunks::<4>().0 {
         bgra.extend_from_slice(&[b, g, r, a]);
     }
 
-    // SAFETY: Creates temporary GDI color/mask bitmaps, builds an HICON copied to `WM_SETICON`,
-    // and frees the temporary bitmaps immediately. The HICON stays valid for the window lifetime.
+    // SAFETY: Creates temporary GDI color/mask bitmaps, builds an HICON, and frees the bitmaps.
     unsafe {
         let color_bmp = CreateBitmap(
             width as i32,
@@ -218,12 +232,20 @@ pub fn set_window_icon_rgba(hwnd: HWND, rgba: &[u8], width: u32, height: u32) {
             Some(bgra.as_ptr().cast()),
         );
         if color_bmp.is_invalid() {
-            return;
+            return None;
         }
-        let mask_bmp = CreateBitmap(width as i32, height as i32, 1, 1, None);
+        let mask_stride = (width as usize).div_ceil(16) * 2;
+        let mask_bits = vec![0u8; mask_stride * (height as usize)];
+        let mask_bmp = CreateBitmap(
+            width as i32,
+            height as i32,
+            1,
+            1,
+            Some(mask_bits.as_ptr().cast()),
+        );
         if mask_bmp.is_invalid() {
             let _ = DeleteObject(HGDIOBJ(color_bmp.0));
-            return;
+            return None;
         }
         let icon_info = ICONINFO {
             fIcon: BOOL(1),
@@ -235,8 +257,17 @@ pub fn set_window_icon_rgba(hwnd: HWND, rgba: &[u8], width: u32, height: u32) {
         let icon_res = CreateIconIndirect(&raw const icon_info);
         let _ = DeleteObject(HGDIOBJ(color_bmp.0));
         let _ = DeleteObject(HGDIOBJ(mask_bmp.0));
-        if let Ok(hicon) = icon_res {
-            let lparam = windows::Win32::Foundation::LPARAM(hicon.0 as isize);
+        icon_res.ok()
+    }
+}
+
+/// Assigns an RGBA icon bitmap as both `ICON_BIG` and `ICON_SMALL` for `hwnd`.
+#[allow(dead_code)]
+pub fn set_window_icon_rgba(hwnd: HWND, rgba: &[u8], width: u32, height: u32) {
+    if let Some(hicon) = create_hicon_from_rgba(rgba, width, height) {
+        let lparam = windows::Win32::Foundation::LPARAM(hicon.0 as isize);
+        // SAFETY: `hicon` remains valid for the window's lifetime.
+        unsafe {
             let _ = SendMessageW(
                 hwnd,
                 WM_SETICON,
@@ -250,6 +281,52 @@ pub fn set_window_icon_rgba(hwnd: HWND, rgba: &[u8], width: u32, height: u32) {
                 Some(lparam),
             );
         }
+    }
+}
+
+/// Assigns separate `ICON_BIG` (taskbar/Alt+Tab squircle) and `ICON_SMALL` (light caption) icons.
+pub fn set_window_icon_split_rgba(
+    hwnd: HWND,
+    big_rgba: &[u8],
+    big_w: u32,
+    big_h: u32,
+    small_rgba: &[u8],
+    small_w: u32,
+    small_h: u32,
+) {
+    if let Some(big) = create_hicon_from_rgba(big_rgba, big_w, big_h) {
+        // SAFETY: Sends owned HICON handle to `WM_SETICON(ICON_BIG)`.
+        unsafe {
+            let _ = SendMessageW(
+                hwnd,
+                WM_SETICON,
+                Some(windows::Win32::Foundation::WPARAM(ICON_BIG as usize)),
+                Some(windows::Win32::Foundation::LPARAM(big.0 as isize)),
+            );
+        }
+    }
+    if let Some(small) = create_hicon_from_rgba(small_rgba, small_w, small_h) {
+        // SAFETY: Sends owned HICON handle to `WM_SETICON(ICON_SMALL)`.
+        unsafe {
+            let _ = SendMessageW(
+                hwnd,
+                WM_SETICON,
+                Some(windows::Win32::Foundation::WPARAM(ICON_SMALL as usize)),
+                Some(windows::Win32::Foundation::LPARAM(small.0 as isize)),
+            );
+        }
+    }
+    // SAFETY: Forces DWM frame redraw so the updated titlebar icon appears immediately.
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
     }
 }
 
