@@ -12,16 +12,17 @@ export struct PairedPeerRow {
 export component SettingsWindow inherits Window {
     title: "yestkvm — Setup & Control Center";
     width: 780px;
-    height: 680px;
-    background: #1c1917;
+    height: 672px;
+    background: #0f1115;
 
-    in property <string> version-text: "yestkvm 0.1.0 (GPL-3.0-or-later)";
+    in property <string> version-text: "yestkvm 0.1.0";
     in property <string> status-text: "Starting yestkvm daemon...";
     in property <string> peer-name: "Local PC";
     in property <string> local-address-text: "Detecting LAN IP...";
     in property <string> network-profile: "Unknown";
     in property <string> ports-text: "TCP 24800 / UDP 24801";
     in-out property <bool> clipboard-enabled: true;
+    in-out property <bool> unified-alt-tab: false;
 
     in property <bool> has-connected-peer: false;
     in property <bool> has-pending-pairing: false;
@@ -39,37 +40,71 @@ export component SettingsWindow inherits Window {
     in property <bool> banner-is-error: false;
 
     callback toggle-clipboard(bool);
+    callback toggle-unified-alt-tab(bool);
     callback connect-peer(string);
     callback disconnect-peer();
     callback approve-pairing(bool);
     callback unpair-peer(string);
     callback set-quick-edge(string);
+    callback copy-local-address();
     callback open-network-settings();
     callback refresh-requested();
     callback open-overlay-requested();
 
     VerticalLayout {
         padding: 18px;
-        spacing: 11px;
+        spacing: 12px;
 
-        // Top Header & Quick Actions
+        // Top Brand & Status Bar
         HorizontalLayout {
-            spacing: 10px;
+            spacing: 12px;
             alignment: space-between;
 
-            VerticalLayout {
-                spacing: 2px;
-                Text {
-                    text: "yestkvm Setup & Control Center";
-                    color: #fafaf9;
-                    font-size: 18px;
-                    font-weight: 700;
+            HorizontalLayout {
+                spacing: 10px;
+
+                Rectangle {
+                    width: 36px;
+                    height: 36px;
+                    border-radius: 8px;
+                    background: #78350f;
+                    border-width: 1px;
+                    border-color: #d97706;
+
+                    Text {
+                        text: "K";
+                        color: #fef3c7;
+                        font-size: 16px;
+                        font-weight: 700;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
                 }
-                Text {
-                    text: root.version-text + " • " + root.status-text;
-                    color: root.has-connected-peer ? #34d399 : #f59e0b;
-                    font-size: 12px;
-                    font-weight: 600;
+
+                VerticalLayout {
+                    alignment: center;
+                    spacing: 2px;
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Text {
+                            text: "yestkvm";
+                            color: #f8fafc;
+                            font-size: 17px;
+                            font-weight: 700;
+                        }
+                        Text {
+                            text: root.version-text;
+                            color: #64748b;
+                            font-size: 11px;
+                            vertical-alignment: center;
+                        }
+                    }
+                    Text {
+                        text: (root.has-connected-peer ? "● " : "○ ") + root.status-text;
+                        color: root.has-connected-peer ? #34d399 : #f59e0b;
+                        font-size: 12px;
+                        font-weight: 600;
+                    }
                 }
             }
 
@@ -77,18 +112,18 @@ export component SettingsWindow inherits Window {
                 spacing: 8px;
 
                 Rectangle {
-                    width: 80px;
+                    width: 78px;
                     height: 32px;
                     border-radius: 6px;
-                    background: #292524;
+                    background: #161920;
                     border-width: 1px;
-                    border-color: #44403c;
+                    border-color: #262b36;
                     TouchArea {
                         clicked => { root.refresh-requested(); }
                     }
                     Text {
                         text: "Refresh";
-                        color: #fafaf9;
+                        color: #e2e8f0;
                         font-size: 12px;
                         font-weight: 600;
                         horizontal-alignment: center;
@@ -97,7 +132,7 @@ export component SettingsWindow inherits Window {
                 }
 
                 Rectangle {
-                    width: 126px;
+                    width: 132px;
                     height: 32px;
                     border-radius: 6px;
                     background: #78350f;
@@ -118,56 +153,97 @@ export component SettingsWindow inherits Window {
             }
         }
 
-        // Local Machine Identity & Network Card
+        // Local Identity & Network Summary Card
         Rectangle {
-            border-radius: 8px;
-            background: #292524;
+            border-radius: 9px;
+            background: #161920;
             border-width: 1px;
-            border-color: #44403c;
+            border-color: #262b36;
 
             VerticalLayout {
-                padding: 11px;
-                spacing: 5px;
+                padding: 12px;
+                spacing: 6px;
 
                 HorizontalLayout {
+                    spacing: 10px;
                     alignment: space-between;
-                    Text {
-                        text: "This PC: " + root.local-address-text;
-                        color: #fafaf9;
-                        font-size: 13px;
-                        font-weight: 700;
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Text {
+                            text: "This PC: " + root.local-address-text;
+                            color: #f8fafc;
+                            font-size: 13px;
+                            font-weight: 700;
+                            vertical-alignment: center;
+                        }
+                        Rectangle {
+                            width: 64px;
+                            height: 22px;
+                            border-radius: 4px;
+                            background: #1f2430;
+                            border-width: 1px;
+                            border-color: #333b4d;
+                            TouchArea {
+                                clicked => { root.copy-local-address(); }
+                            }
+                            Text {
+                                text: "Copy IP";
+                                color: #cbd5e1;
+                                font-size: 10px;
+                                font-weight: 600;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                        }
                     }
-                    Text {
-                        text: "Network: " + root.network-profile;
-                        color: root.network-profile == "Public" ? #f87171 : #34d399;
-                        font-size: 12px;
-                        font-weight: 700;
+
+                    Rectangle {
+                        height: 22px;
+                        min-width: 112px;
+                        border-radius: 4px;
+                        background: root.network-profile == "Public" ? #451a1a : #064e3b;
+                        border-width: 1px;
+                        border-color: root.network-profile == "Public" ? #dc2626 : #059669;
+
+                        HorizontalLayout {
+                            padding-left: 8px;
+                            padding-right: 8px;
+                            Text {
+                                text: "Network: " + root.network-profile;
+                                color: root.network-profile == "Public" ? #fecaca : #6ee7b7;
+                                font-size: 11px;
+                                font-weight: 700;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                        }
                     }
                 }
 
                 HorizontalLayout {
                     alignment: space-between;
                     Text {
-                        text: "Listening on " + root.ports-text + " (Noise XX/IK + ChaCha20 UDP)";
-                        color: #d6d3d1;
+                        text: root.ports-text + " • Noise XX/IK + ChaCha20-Poly1305";
+                        color: #94a3b8;
                         font-size: 11px;
                     }
                     Text {
-                        text: "No Terminal Needed • Local LAN Only";
-                        color: #a8a29e;
+                        text: "Local LAN Only • GPL-3.0";
+                        color: #64748b;
                         font-size: 11px;
                     }
                 }
             }
         }
 
-        // Public Network Firewall Warning
+        // Public Firewall Notice
         if root.network-profile == "Public": Rectangle {
-            height: 44px;
+            height: 40px;
             border-radius: 8px;
-            background: #451a1a;
+            background: #3a1518;
             border-width: 1px;
-            border-color: #dc2626;
+            border-color: #b91c1c;
 
             HorizontalLayout {
                 padding-left: 12px;
@@ -177,24 +253,25 @@ export component SettingsWindow inherits Window {
 
                 Text {
                     horizontal-stretch: 1;
-                    text: "Windows Firewall is set to Public — LAN connections between PCs may be blocked. Switch to Private or allow yestkvm-daemon.";
+                    text: "Firewall profile is Public — set Wi-Fi/Ethernet to Private or allow yestkvm-daemon so PCs can pair.";
                     color: #fecaca;
                     font-size: 11px;
                     vertical-alignment: center;
-                    wrap: word-wrap;
+                    overflow: elide;
                 }
 
                 Rectangle {
                     width: 146px;
-                    height: 28px;
-                    border-radius: 6px;
+                    height: 26px;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 5px;
                     background: #dc2626;
                     TouchArea {
                         clicked => { root.open-network-settings(); }
                     }
                     Text {
                         text: "Open Network Settings";
-                        color: #fafaf9;
+                        color: #ffffff;
                         font-size: 11px;
                         font-weight: 700;
                         horizontal-alignment: center;
@@ -206,9 +283,9 @@ export component SettingsWindow inherits Window {
 
         // Live 6-Digit TOFU Pairing Verification Card
         if root.has-pending-pairing: Rectangle {
-            height: 74px;
-            border-radius: 8px;
-            background: #452809;
+            height: 70px;
+            border-radius: 9px;
+            background: #3b2207;
             border-width: 2px;
             border-color: #f59e0b;
 
@@ -226,10 +303,10 @@ export component SettingsWindow inherits Window {
                         text: root.pending-pairing-title;
                         color: #fef3c7;
                         font-size: 12px;
-                        font-weight: 600;
+                        font-weight: 700;
                     }
                     Text {
-                        text: "Verify 6-digit code matches on both PCs:";
+                        text: "Confirm this 6-digit code matches on both screens:";
                         color: #fcd34d;
                         font-size: 11px;
                     }
@@ -246,8 +323,9 @@ export component SettingsWindow inherits Window {
                 if root.pending-pairing-incoming: HorizontalLayout {
                     spacing: 8px;
                     Rectangle {
-                        width: 108px;
+                        width: 112px;
                         height: 34px;
+                        y: (parent.height - self.height) / 2;
                         border-radius: 6px;
                         background: #059669;
                         TouchArea {
@@ -265,6 +343,7 @@ export component SettingsWindow inherits Window {
                     Rectangle {
                         width: 68px;
                         height: 34px;
+                        y: (parent.height - self.height) / 2;
                         border-radius: 6px;
                         background: #991b1b;
                         TouchArea {
@@ -283,22 +362,24 @@ export component SettingsWindow inherits Window {
             }
         }
 
-        // Step 1: Connect / Pair Two Columns
+        // Step 1: Connect / Pair Two Columns (top-aligned)
         HorizontalLayout {
             spacing: 12px;
             vertical-stretch: 1;
 
-            // Left: Auto-discovered LAN PCs
+            // Left Column: Auto-Discovered LAN PCs
             Rectangle {
                 horizontal-stretch: 1;
-                border-radius: 8px;
-                background: #292524;
+                border-radius: 9px;
+                background: #161920;
                 border-width: 1px;
-                border-color: #44403c;
+                border-color: #262b36;
 
                 VerticalLayout {
+                    alignment: start;
                     padding: 12px;
                     spacing: 8px;
+
                     Text {
                         text: "1. Nearby PCs (Auto-Discovered)";
                         color: #f59e0b;
@@ -306,54 +387,74 @@ export component SettingsWindow inherits Window {
                         font-weight: 700;
                     }
 
-                    if root.discovered-peers.length == 0: Text {
-                        text: "Searching LAN via mDNS... Launch yestkvm-ui.exe on your other PC, or enter its IP on the right.";
-                        color: #a8a29e;
-                        font-size: 11px;
-                        wrap: word-wrap;
+                    if root.discovered-peers.length == 0: Rectangle {
+                        height: 54px;
+                        border-radius: 6px;
+                        background: #0f1115;
+                        border-width: 1px;
+                        border-color: #222732;
+                        Text {
+                            x: 10px;
+                            width: parent.width - 20px;
+                            text: "Searching LAN via mDNS... Open yestkvm-ui.exe on your other PC, or type its IP on the right.";
+                            color: #94a3b8;
+                            font-size: 11px;
+                            vertical-alignment: center;
+                            wrap: word-wrap;
+                        }
                     }
 
                     for row in root.discovered-peers: Rectangle {
-                        height: 40px;
+                        height: 44px;
                         border-radius: 6px;
-                        background: #1c1917;
+                        background: #0f1115;
                         border-width: 1px;
-                        border-color: #3f3b37;
+                        border-color: #222732;
 
                         HorizontalLayout {
                             padding-left: 10px;
                             padding-right: 8px;
                             spacing: 8px;
 
+                            Rectangle {
+                                width: 8px;
+                                height: 8px;
+                                y: (parent.height - self.height) / 2;
+                                border-radius: 4px;
+                                background: #34d399;
+                            }
+
                             VerticalLayout {
                                 alignment: center;
                                 horizontal-stretch: 1;
+                                spacing: 1px;
                                 Text {
                                     text: row.name;
-                                    color: #fafaf9;
+                                    color: #f8fafc;
                                     font-size: 12px;
                                     font-weight: 600;
                                     overflow: elide;
                                 }
                                 Text {
                                     text: row.endpoint;
-                                    color: #a8a29e;
+                                    color: #94a3b8;
                                     font-size: 10px;
                                     overflow: elide;
                                 }
                             }
 
                             Rectangle {
-                                width: 72px;
+                                width: 74px;
                                 height: 26px;
+                                y: (parent.height - self.height) / 2;
                                 border-radius: 5px;
-                                background: root.has-connected-peer ? #44403c : #d97706;
+                                background: root.has-connected-peer ? #262b36 : #d97706;
                                 TouchArea {
                                     clicked => { root.connect-peer(row.endpoint); }
                                 }
                                 Text {
                                     text: "Connect";
-                                    color: root.has-connected-peer ? #a8a29e : #1c1917;
+                                    color: root.has-connected-peer ? #64748b : #0f1115;
                                     font-size: 11px;
                                     font-weight: 700;
                                     horizontal-alignment: center;
@@ -365,17 +466,19 @@ export component SettingsWindow inherits Window {
                 }
             }
 
-            // Right: Manual IP + Paired PCs
+            // Right Column: Manual IP Connect & Paired Devices
             Rectangle {
                 horizontal-stretch: 1;
-                border-radius: 8px;
-                background: #292524;
+                border-radius: 9px;
+                background: #161920;
                 border-width: 1px;
-                border-color: #44403c;
+                border-color: #262b36;
 
                 VerticalLayout {
+                    alignment: start;
                     padding: 12px;
                     spacing: 8px;
+
                     Text {
                         text: "Connect by IP & Paired Devices";
                         color: #f59e0b;
@@ -388,24 +491,41 @@ export component SettingsWindow inherits Window {
                         Rectangle {
                             horizontal-stretch: 1;
                             height: 32px;
-                            border-radius: 5px;
-                            background: #1c1917;
+                            border-radius: 6px;
+                            background: #0f1115;
                             border-width: 1px;
-                            border-color: #57534e;
-                            TextInput {
-                                x: 8px;
-                                width: parent.width - 16px;
+                            border-color: ip-input.has-focus ? #d97706 : #333b4d;
+
+                            if root.manual-endpoint == "": Text {
+                                x: 9px;
+                                width: parent.width - 18px;
+                                text: "Enter IP (e.g. 192.168.0.137)";
+                                color: #64748b;
+                                font-size: 12px;
+                                vertical-alignment: center;
+                            }
+
+                            ip-input := TextInput {
+                                x: 9px;
+                                width: parent.width - 18px;
+                                height: 100%;
                                 text <=> root.manual-endpoint;
-                                color: #fafaf9;
+                                color: #f8fafc;
                                 font-size: 12px;
                                 vertical-alignment: center;
                                 single-line: true;
+                                accepted => {
+                                    if !root.has-connected-peer {
+                                        root.connect-peer(root.manual-endpoint);
+                                    }
+                                }
                             }
                         }
+
                         Rectangle {
-                            width: 82px;
+                            width: 84px;
                             height: 32px;
-                            border-radius: 5px;
+                            border-radius: 6px;
                             background: root.has-connected-peer ? #7f1d1d : #d97706;
                             TouchArea {
                                 clicked => {
@@ -418,7 +538,7 @@ export component SettingsWindow inherits Window {
                             }
                             Text {
                                 text: root.has-connected-peer ? "Disconnect" : "Connect";
-                                color: root.has-connected-peer ? #fecaca : #1c1917;
+                                color: root.has-connected-peer ? #fecaca : #0f1115;
                                 font-size: 11px;
                                 font-weight: 700;
                                 horizontal-alignment: center;
@@ -427,46 +547,66 @@ export component SettingsWindow inherits Window {
                         }
                     }
 
-                    if root.paired-peers.length == 0: Text {
-                        text: "No paired PCs yet. Enter the other PC's IP (e.g. 192.168.1.50) above and click Connect.";
-                        color: #a8a29e;
-                        font-size: 11px;
-                        wrap: word-wrap;
+                    if root.paired-peers.length == 0: Rectangle {
+                        height: 44px;
+                        border-radius: 6px;
+                        background: #0f1115;
+                        border-width: 1px;
+                        border-color: #222732;
+                        Text {
+                            x: 10px;
+                            width: parent.width - 20px;
+                            text: "No paired PCs yet. Click a nearby PC or enter its IP above.";
+                            color: #94a3b8;
+                            font-size: 11px;
+                            vertical-alignment: center;
+                            wrap: word-wrap;
+                        }
                     }
 
                     for p in root.paired-peers: Rectangle {
-                        height: 38px;
+                        height: 44px;
                         border-radius: 6px;
-                        background: #1c1917;
+                        background: #0f1115;
                         border-width: 1px;
-                        border-color: p.connected ? #059669 : #3f3b37;
+                        border-color: p.connected ? #059669 : #222732;
 
                         HorizontalLayout {
                             padding-left: 10px;
                             padding-right: 8px;
-                            spacing: 6px;
+                            spacing: 8px;
+
+                            Rectangle {
+                                width: 8px;
+                                height: 8px;
+                                y: (parent.height - self.height) / 2;
+                                border-radius: 4px;
+                                background: p.connected ? #34d399 : #64748b;
+                            }
 
                             VerticalLayout {
                                 alignment: center;
                                 horizontal-stretch: 1;
+                                spacing: 1px;
                                 Text {
                                     text: p.name + (p.connected ? " • CONNECTED" : "");
-                                    color: p.connected ? #34d399 : #e7e5e4;
+                                    color: p.connected ? #34d399 : #e2e8f0;
                                     font-size: 11px;
                                     font-weight: 600;
                                     overflow: elide;
                                 }
                                 Text {
                                     text: "ID: " + p.peer-hex;
-                                    color: #a8a29e;
+                                    color: #64748b;
                                     font-size: 10px;
                                     overflow: elide;
                                 }
                             }
 
                             if p.connected: Rectangle {
-                                width: 68px;
+                                width: 52px;
                                 height: 24px;
+                                y: (parent.height - self.height) / 2;
                                 border-radius: 4px;
                                 background: #7f1d1d;
                                 TouchArea {
@@ -483,16 +623,17 @@ export component SettingsWindow inherits Window {
                             }
 
                             Rectangle {
-                                width: 54px;
+                                width: 52px;
                                 height: 24px;
+                                y: (parent.height - self.height) / 2;
                                 border-radius: 4px;
-                                background: #44403c;
+                                background: #262b36;
                                 TouchArea {
                                     clicked => { root.unpair-peer(p.peer-hex); }
                                 }
                                 Text {
                                     text: "Unpair";
-                                    color: #e7e5e4;
+                                    color: #cbd5e1;
                                     font-size: 10px;
                                     font-weight: 600;
                                     horizontal-alignment: center;
@@ -505,15 +646,15 @@ export component SettingsWindow inherits Window {
             }
         }
 
-        // Step 2: Screen Edge Placement & Clipboard Card
+        // Step 2: Screen Edge & Everyday Controls
         Rectangle {
-            border-radius: 8px;
-            background: #292524;
+            border-radius: 9px;
+            background: #161920;
             border-width: 1px;
-            border-color: #44403c;
+            border-color: #262b36;
 
             VerticalLayout {
-                padding: 11px;
+                padding: 12px;
                 spacing: 8px;
 
                 HorizontalLayout {
@@ -521,28 +662,28 @@ export component SettingsWindow inherits Window {
                     alignment: space-between;
 
                     Text {
-                        text: "2. Screen Edge Link (where is the other PC relative to This PC?)";
-                        color: #fafaf9;
+                        text: "2. Screen Edge Link (other PC side relative to This PC)";
+                        color: #e2e8f0;
                         font-size: 12px;
                         font-weight: 600;
                         vertical-alignment: center;
                     }
 
                     HorizontalLayout {
-                        spacing: 6px;
+                        spacing: 4px;
                         for edge in ["Left", "Right", "Top", "Bottom"]: Rectangle {
                             width: 58px;
                             height: 26px;
                             border-radius: 5px;
-                            background: root.active-edge == edge ? #d97706 : #1c1917;
+                            background: root.active-edge == edge ? #d97706 : #0f1115;
                             border-width: 1px;
-                            border-color: root.active-edge == edge ? #fbbf24 : #57534e;
+                            border-color: root.active-edge == edge ? #fbbf24 : #2d3444;
                             TouchArea {
                                 clicked => { root.set-quick-edge(edge); }
                             }
                             Text {
                                 text: edge;
-                                color: root.active-edge == edge ? #1c1917 : #e7e5e4;
+                                color: root.active-edge == edge ? #0f1115 : #cbd5e1;
                                 font-size: 11px;
                                 font-weight: 700;
                                 horizontal-alignment: center;
@@ -556,18 +697,18 @@ export component SettingsWindow inherits Window {
                     alignment: space-between;
                     Text {
                         text: "Shared Clipboard (Text & PNG <= 8 MiB) • " + root.monitors.length + " display(s) synced";
-                        color: #d6d3d1;
+                        color: #94a3b8;
                         font-size: 11px;
                         vertical-alignment: center;
                     }
 
                     Rectangle {
-                        width: 82px;
+                        width: 72px;
                         height: 24px;
                         border-radius: 12px;
-                        background: root.clipboard-enabled ? #065f46 : #44403c;
+                        background: root.clipboard-enabled ? #065f46 : #262b36;
                         border-width: 1px;
-                        border-color: root.clipboard-enabled ? #34d399 : #78716c;
+                        border-color: root.clipboard-enabled ? #34d399 : #475569;
                         TouchArea {
                             clicked => {
                                 root.clipboard-enabled = !root.clipboard-enabled;
@@ -575,8 +716,8 @@ export component SettingsWindow inherits Window {
                             }
                         }
                         Text {
-                            text: root.clipboard-enabled ? "ENABLED" : "PAUSED";
-                            color: #fafaf9;
+                            text: root.clipboard-enabled ? "ON" : "OFF";
+                            color: #f8fafc;
                             font-size: 10px;
                             font-weight: 700;
                             horizontal-alignment: center;
@@ -584,14 +725,77 @@ export component SettingsWindow inherits Window {
                         }
                     }
                 }
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: space-between;
+
+                    Text {
+                        text: "Alt+Tab Switcher Mode (keep Native Windows Alt+Tab or use Cross-PC Grid)";
+                        color: #e2e8f0;
+                        font-size: 12px;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                    }
+
+                    HorizontalLayout {
+                        spacing: 4px;
+                        Rectangle {
+                            width: 92px;
+                            height: 26px;
+                            border-radius: 5px;
+                            background: !root.unified-alt-tab ? #0369a1 : #0f1115;
+                            border-width: 1px;
+                            border-color: !root.unified-alt-tab ? #38bdf8 : #2d3444;
+                            TouchArea {
+                                clicked => {
+                                    root.unified-alt-tab = false;
+                                    root.toggle-unified-alt-tab(false);
+                                }
+                            }
+                            Text {
+                                text: "Native OS";
+                                color: !root.unified-alt-tab ? #f8fafc : #94a3b8;
+                                font-size: 11px;
+                                font-weight: 700;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                        }
+                        Rectangle {
+                            width: 124px;
+                            height: 26px;
+                            border-radius: 5px;
+                            background: root.unified-alt-tab ? #d97706 : #0f1115;
+                            border-width: 1px;
+                            border-color: root.unified-alt-tab ? #fbbf24 : #2d3444;
+                            TouchArea {
+                                clicked => {
+                                    root.unified-alt-tab = true;
+                                    root.toggle-unified-alt-tab(true);
+                                }
+                            }
+                            Text {
+                                text: "Unified Cross-PC";
+                                color: root.unified-alt-tab ? #0f1115 : #cbd5e1;
+                                font-size: 11px;
+                                font-weight: 700;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                }
             }
         }
 
-        // Status Feedback Banner + Shortcuts Footer
+        // Transient Toast Feedback Banner
         if root.banner-message != "": Rectangle {
             height: 28px;
             border-radius: 6px;
             background: root.banner-is-error ? #451a1a : #064e3b;
+            border-width: 1px;
+            border-color: root.banner-is-error ? #b91c1c : #059669;
             Text {
                 x: 10px;
                 width: parent.width - 20px;
@@ -604,8 +808,8 @@ export component SettingsWindow inherits Window {
         }
 
         Text {
-            text: "Shortcuts: Alt+Tab = Switch Windows Across PCs • Ctrl+Alt+Backspace or 2x Scroll Lock = Panic Return to This PC";
-            color: #a8a29e;
+            text: "Shortcuts: Alt+Tab = Switch Windows Across PCs • Ctrl+Alt+Backspace or 2x Scroll Lock = Panic Reclaim";
+            color: #64748b;
             font-size: 11px;
             horizontal-alignment: center;
         }

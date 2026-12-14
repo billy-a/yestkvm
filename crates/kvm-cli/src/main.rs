@@ -115,6 +115,7 @@ fn main() {
                     println!("listen_port: {}", cfg.listen_port);
                     println!("udp_port: {}", cfg.udp_port);
                     println!("clipboard_enabled: {}", cfg.clipboard_enabled);
+                    println!("unified_alt_tab: {}", cfg.unified_alt_tab);
                     println!("network_profile: {}", cfg.network_profile);
                 }
                 Ok(other) => println!("daemon_response: {other:?}"),

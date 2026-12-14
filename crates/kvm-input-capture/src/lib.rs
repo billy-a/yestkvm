@@ -78,5 +78,7 @@ pub trait InputCapture: Send {
 
     fn set_overlay_active(&mut self, _active: bool) {}
 
+    fn set_swallow_alt_tab(&mut self, _swallow: bool) {}
+
     fn stop(&mut self) -> Result<(), CaptureError>;
 }

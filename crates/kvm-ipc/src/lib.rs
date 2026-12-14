@@ -84,6 +84,7 @@ pub struct DaemonConfigSummary {
     pub listen_port: u16,
     pub udp_port: u16,
     pub clipboard_enabled: bool,
+    pub unified_alt_tab: bool,
     pub network_profile: String,
 }
 
@@ -121,6 +122,7 @@ pub struct SetupStateSnapshot {
     pub udp_port: u16,
     pub network_profile: String,
     pub clipboard_enabled: bool,
+    pub unified_alt_tab: bool,
     pub connection_status: String,
     pub connected_peer: Option<PeerSummary>,
     pub pending_pairing: Option<PendingPairingInfo>,
@@ -139,6 +141,9 @@ pub enum IpcRequest {
     GetConfig,
     GetSetupState,
     SetClipboardEnabled {
+        enabled: bool,
+    },
+    SetUnifiedAltTab {
         enabled: bool,
     },
     ListWindows {
@@ -282,6 +287,7 @@ mod tests {
 
         let setup_reqs = [
             IpcRequest::GetSetupState,
+            IpcRequest::SetUnifiedAltTab { enabled: false },
             IpcRequest::ConnectPeer {
                 endpoint: "192.168.1.50:24800".into(),
             },
@@ -304,6 +310,7 @@ mod tests {
             udp_port: 24801,
             network_profile: "Private".into(),
             clipboard_enabled: true,
+            unified_alt_tab: false,
             connection_status: "Ready".into(),
             connected_peer: None,
             pending_pairing: Some(PendingPairingInfo {

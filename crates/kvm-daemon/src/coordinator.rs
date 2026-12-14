@@ -40,6 +40,7 @@ pub struct SessionCoordinator {
     outbound_modifiers: ModifierState,
     inbound_modifiers: ModifierState,
     forwarding_active: bool,
+    unified_alt_tab: bool,
 }
 
 impl SessionCoordinator {
@@ -130,6 +131,7 @@ impl SessionCoordinator {
             outbound_modifiers: ModifierState::new(),
             inbound_modifiers: ModifierState::new(),
             forwarding_active: initial_forwarding,
+            unified_alt_tab: true,
         })
     }
 
@@ -159,6 +161,22 @@ impl SessionCoordinator {
 
     pub fn is_forwarding_active(&self) -> bool {
         self.forwarding_active
+    }
+
+    /// Toggles whether `Alt+Tab` opens yestkvm's cross-PC switcher (`true`) or passes
+    /// directly through to Windows's native OS Alt+Tab switcher (`false`).
+    pub fn set_unified_alt_tab(&mut self, enabled: bool) {
+        self.unified_alt_tab = enabled;
+        self.capture.set_swallow_alt_tab(enabled);
+        if !enabled {
+            self.switcher.cancel_overlay();
+            self.capture.set_overlay_active(false);
+            self.emit_overlay_event(OverlayIpcEvent::Hide);
+        }
+    }
+
+    pub fn is_unified_alt_tab(&self) -> bool {
+        self.unified_alt_tab
     }
 
     /// Gracefully closes the underlying hybrid transport session so standby can resume.

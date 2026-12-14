@@ -388,6 +388,7 @@ async fn local_ipc_serves_config_monitors_clipboard_and_manual_peer_roundtrip() 
                     listen_port: 24800,
                     udp_port: 24801,
                     clipboard_enabled,
+                    unified_alt_tab: false,
                     network_profile: "Private".into(),
                 }),
                 IpcRequest::SetClipboardEnabled { enabled } => {
@@ -397,6 +398,7 @@ async fn local_ipc_serves_config_monitors_clipboard_and_manual_peer_roundtrip() 
                         listen_port: 24800,
                         udp_port: 24801,
                         clipboard_enabled,
+                        unified_alt_tab: false,
                         network_profile: "Private".into(),
                     })
                 }
@@ -605,6 +607,7 @@ async fn setup_center_ipc_roundtrips_state_connect_pairing_and_disconnect() {
                         udp_port: 24801,
                         network_profile: "Private".into(),
                         clipboard_enabled: true,
+                        unified_alt_tab: false,
                         connection_status: status.clone(),
                         connected_peer: None,
                         pending_pairing: pending.clone(),

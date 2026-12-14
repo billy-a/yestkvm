@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 slint::include_modules!();
 
 mod tray;
@@ -25,6 +27,7 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 enum UiCommand {
     RefreshSetupState,
     SetClipboardEnabled(bool),
+    SetUnifiedAltTab(bool),
     ConnectPeer(String),
     DisconnectPeer,
     RespondPairing {
@@ -45,10 +48,47 @@ struct UiCache {
     entries: Vec<OverlayWindowItem>,
     query: String,
     selected_index: usize,
+    window_start: usize,
     icons: HashMap<[u8; 32], (u32, u32, Vec<u8>)>,
+    local_peer_id: Option<PeerId>,
     latest_setup: Option<SetupStateSnapshot>,
     last_incoming_code: Option<String>,
     last_error_seen: Option<String>,
+    banner_expires_at: Option<std::time::Instant>,
+}
+
+const OVERLAY_MAX_VISIBLE: usize = 8;
+
+fn app_initial(app_name: &str) -> String {
+    app_name
+        .trim()
+        .chars()
+        .find(|c| c.is_alphanumeric())
+        .map(|c| c.to_ascii_uppercase().to_string())
+        .unwrap_or_else(|| "W".into())
+}
+
+fn compute_overlay_height(visible_rows: usize, has_query: bool) -> i32 {
+    let card_rows = if visible_rows > 4 { 2 } else { 1 };
+    let query_band = if has_query { 46 } else { 0 };
+    68 + query_band + card_rows * 138
+}
+
+fn slice_overlay_window(
+    entries: &[OverlayWindowItem],
+    selected: usize,
+    max_visible: usize,
+) -> (usize, &[OverlayWindowItem], usize) {
+    if entries.is_empty() || max_visible == 0 {
+        return (0, &[], 0);
+    }
+    let clamped_sel = selected.min(entries.len() - 1);
+    let limit = max_visible.min(entries.len());
+    let half = limit / 2;
+    let max_start = entries.len().saturating_sub(limit);
+    let start = clamped_sel.saturating_sub(half).min(max_start);
+    let end = start + limit;
+    (start, &entries[start..end], clamped_sel - start)
 }
 
 fn parse_quick_edge(raw: &str) -> Option<ScreenEdge> {
@@ -151,6 +191,7 @@ fn rgba_to_slint_image(width: u32, height: u32, rgba: &[u8]) -> Option<Image> {
 fn item_to_window_entry(
     item: &OverlayWindowItem,
     icons: &HashMap<[u8; 32], (u32, u32, Vec<u8>)>,
+    local_peer_id: Option<PeerId>,
 ) -> WindowEntry {
     let maybe_img = item
         .icon_hash
@@ -167,6 +208,8 @@ fn item_to_window_entry(
         app_name: item.app_name.as_str().into(),
         title: item.title.as_str().into(),
         peer_name: item.peer_name.as_str().into(),
+        is_local: local_peer_id.is_some_and(|id| id == item.peer_id),
+        initial: app_initial(&item.app_name).into(),
         uipi_protected: item.is_elevated,
         icon,
         has_icon,
@@ -174,20 +217,38 @@ fn item_to_window_entry(
 }
 
 fn info_to_window_entry(info: &WindowInfo) -> WindowEntry {
-    item_to_window_entry(&OverlayWindowItem::from(info), &HashMap::new())
+    item_to_window_entry(&OverlayWindowItem::from(info), &HashMap::new(), None)
 }
 
-fn apply_ui_snapshot(ui: &UnifiedOverlay, cache: &UiCache) {
-    let model = Rc::new(VecModel::from(
-        cache
-            .entries
-            .iter()
-            .map(|item| item_to_window_entry(item, &cache.icons))
-            .collect::<Vec<_>>(),
-    ));
+fn apply_ui_snapshot(ui: &UnifiedOverlay, cache: &mut UiCache) -> usize {
+    let total = cache.entries.len();
+    let local_peer_id = cache.local_peer_id;
+    let (start, visible_slice, rel_selected) =
+        slice_overlay_window(&cache.entries, cache.selected_index, OVERLAY_MAX_VISIBLE);
+    let visible_len = visible_slice.len();
+    let all_entries: Vec<WindowEntry> = visible_slice
+        .iter()
+        .map(|item| item_to_window_entry(item, &cache.icons, local_peer_id))
+        .collect();
+    let split_idx = all_entries.len().min(4);
+    let first_row: Vec<WindowEntry> = all_entries[..split_idx].to_vec();
+    let second_row: Vec<WindowEntry> = all_entries[split_idx..].to_vec();
+    cache.window_start = start;
+
+    let count_text = if total == 0 {
+        String::new()
+    } else if total <= OVERLAY_MAX_VISIBLE {
+        format!("{total} window{}", if total == 1 { "" } else { "s" })
+    } else {
+        format!("Showing {}–{} of {total}", start + 1, start + visible_len)
+    };
+
     ui.set_search_query(cache.query.as_str().into());
-    ui.set_entries(ModelRc::from(model));
-    ui.set_selected_index(cache.selected_index as i32);
+    ui.set_row1(ModelRc::from(Rc::new(VecModel::from(first_row))));
+    ui.set_row2(ModelRc::from(Rc::new(VecModel::from(second_row))));
+    ui.set_selected_index(rel_selected as i32);
+    ui.set_count_text(count_text.into());
+    visible_len
 }
 
 fn verify_headless_self_check() {
@@ -214,7 +275,8 @@ fn verify_headless_self_check() {
 }
 
 fn apply_setup_snapshot(s: &SettingsWindow, snap: &SetupStateSnapshot, cache: &mut UiCache) {
-    s.set_version_text(format!("yestkvm {VERSION} (GPL-3.0-or-later)").into());
+    cache.local_peer_id = Some(snap.local_peer_id);
+    s.set_version_text(format!("v{VERSION}").into());
     s.set_status_text(snap.connection_status.as_str().into());
     s.set_peer_name(snap.display_name.as_str().into());
     s.set_local_address_text(
@@ -224,6 +286,7 @@ fn apply_setup_snapshot(s: &SettingsWindow, snap: &SetupStateSnapshot, cache: &m
     s.set_network_profile(snap.network_profile.as_str().into());
     s.set_ports_text(format!("TCP {} / UDP {}", snap.listen_port, snap.udp_port).into());
     s.set_clipboard_enabled(snap.clipboard_enabled);
+    s.set_unified_alt_tab(snap.unified_alt_tab);
     s.set_has_connected_peer(snap.connected_peer.is_some());
 
     if let Some(pending) = &snap.pending_pairing {
@@ -302,18 +365,40 @@ fn apply_setup_snapshot(s: &SettingsWindow, snap: &SetupStateSnapshot, cache: &m
         if let Some(err) = &snap.last_error {
             s.set_banner_message(err.as_str().into());
             s.set_banner_is_error(true);
+            cache.banner_expires_at = None;
         }
         cache.last_error_seen = snap.last_error.clone();
     } else if snap.last_error.is_none() {
         cache.last_error_seen = None;
+        if !s.get_banner_is_error()
+            && cache
+                .banner_expires_at
+                .is_some_and(|exp| std::time::Instant::now() >= exp)
+        {
+            s.set_banner_message("".into());
+            cache.banner_expires_at = None;
+        }
     }
 
     cache.latest_setup = Some(snap.clone());
 }
 
-fn set_settings_banner(weak_settings: &slint::Weak<SettingsWindow>, msg: String, is_error: bool) {
+fn set_settings_banner(
+    weak_settings: &slint::Weak<SettingsWindow>,
+    cache: &Arc<Mutex<UiCache>>,
+    msg: String,
+    is_error: bool,
+) {
     let weak_s = weak_settings.clone();
+    let cache_ref = Arc::clone(cache);
     let _ = slint::invoke_from_event_loop(move || {
+        if let Ok(mut guard) = cache_ref.lock() {
+            guard.banner_expires_at = if is_error || msg.is_empty() {
+                None
+            } else {
+                Some(std::time::Instant::now() + std::time::Duration::from_secs(4))
+            };
+        }
         if let Some(s) = weak_s.upgrade() {
             s.set_banner_message(msg.into());
             s.set_banner_is_error(is_error);
@@ -357,7 +442,12 @@ async fn send_ipc_command(
                     .await
             {
                 let weak_s = weak_settings.clone();
+                let cache_ref = Arc::clone(cache);
                 let _ = slint::invoke_from_event_loop(move || {
+                    if let Ok(mut guard) = cache_ref.lock() {
+                        guard.banner_expires_at =
+                            Some(std::time::Instant::now() + std::time::Duration::from_secs(4));
+                    }
                     if let Some(s) = weak_s.upgrade() {
                         s.set_clipboard_enabled(cfg.clipboard_enabled);
                         s.set_banner_is_error(false);
@@ -373,28 +463,60 @@ async fn send_ipc_command(
                 });
             }
         }
+        UiCommand::SetUnifiedAltTab(enabled) => {
+            if let Ok(mut client) = IpcClient::connect(DEFAULT_IPC_ENDPOINT).await
+                && let Ok(IpcResponse::Config(cfg)) = client
+                    .request(&IpcRequest::SetUnifiedAltTab { enabled })
+                    .await
+            {
+                let weak_s = weak_settings.clone();
+                let cache_ref = Arc::clone(cache);
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Ok(mut guard) = cache_ref.lock() {
+                        guard.banner_expires_at =
+                            Some(std::time::Instant::now() + std::time::Duration::from_secs(4));
+                    }
+                    if let Some(s) = weak_s.upgrade() {
+                        s.set_unified_alt_tab(cfg.unified_alt_tab);
+                        s.set_banner_is_error(false);
+                        s.set_banner_message(
+                            if cfg.unified_alt_tab {
+                                "Enabled Unified Cross-PC Alt+Tab switcher."
+                            } else {
+                                "Kept native Windows Alt+Tab switcher."
+                            }
+                            .into(),
+                        );
+                    }
+                });
+            }
+        }
         UiCommand::ConnectPeer(endpoint) => match IpcClient::connect(DEFAULT_IPC_ENDPOINT).await {
             Ok(mut client) => match client.request(&IpcRequest::ConnectPeer { endpoint }).await {
                 Ok(IpcResponse::Ok { message }) => {
-                    set_settings_banner(weak_settings, message, false);
+                    set_settings_banner(weak_settings, cache, message, false);
                 }
                 Ok(IpcResponse::Error(err)) => {
-                    set_settings_banner(weak_settings, err, true);
+                    set_settings_banner(weak_settings, cache, err, true);
                 }
-                Ok(other) => set_settings_banner(weak_settings, format!("{other:?}"), false),
-                Err(e) => set_settings_banner(weak_settings, format!("IPC error: {e}"), true),
+                Ok(other) => set_settings_banner(weak_settings, cache, format!("{other:?}"), false),
+                Err(e) => {
+                    set_settings_banner(weak_settings, cache, format!("IPC error: {e}"), true)
+                }
             },
             Err(e) => {
-                set_settings_banner(weak_settings, format!("Daemon offline: {e}"), true);
+                set_settings_banner(weak_settings, cache, format!("Daemon offline: {e}"), true);
             }
         },
         UiCommand::DisconnectPeer => {
             if let Ok(mut client) = IpcClient::connect(DEFAULT_IPC_ENDPOINT).await {
                 match client.request(&IpcRequest::DisconnectPeer).await {
                     Ok(IpcResponse::Ok { message }) => {
-                        set_settings_banner(weak_settings, message, false);
+                        set_settings_banner(weak_settings, cache, message, false);
                     }
-                    Ok(IpcResponse::Error(err)) => set_settings_banner(weak_settings, err, true),
+                    Ok(IpcResponse::Error(err)) => {
+                        set_settings_banner(weak_settings, cache, err, true);
+                    }
                     _ => {}
                 }
             }
@@ -406,9 +528,11 @@ async fn send_ipc_command(
                     .await
                 {
                     Ok(IpcResponse::Ok { message }) => {
-                        set_settings_banner(weak_settings, message, !approve);
+                        set_settings_banner(weak_settings, cache, message, !approve);
                     }
-                    Ok(IpcResponse::Error(err)) => set_settings_banner(weak_settings, err, true),
+                    Ok(IpcResponse::Error(err)) => {
+                        set_settings_banner(weak_settings, cache, err, true);
+                    }
                     _ => {}
                 }
             }
@@ -426,15 +550,22 @@ async fn send_ipc_command(
                 })
             };
             let Some(peer_id) = full_id else {
-                set_settings_banner(weak_settings, format!("Peer '{prefix}' not found."), true);
+                set_settings_banner(
+                    weak_settings,
+                    cache,
+                    format!("Peer '{prefix}' not found."),
+                    true,
+                );
                 return;
             };
             if let Ok(mut client) = IpcClient::connect(DEFAULT_IPC_ENDPOINT).await {
                 match client.request(&IpcRequest::UnpairPeer { peer_id }).await {
                     Ok(IpcResponse::Ok { message }) => {
-                        set_settings_banner(weak_settings, message, false);
+                        set_settings_banner(weak_settings, cache, message, false);
                     }
-                    Ok(IpcResponse::Error(err)) => set_settings_banner(weak_settings, err, true),
+                    Ok(IpcResponse::Error(err)) => {
+                        set_settings_banner(weak_settings, cache, err, true);
+                    }
                     _ => {}
                 }
             }
@@ -471,6 +602,7 @@ async fn send_ipc_command(
             else {
                 set_settings_banner(
                     weak_settings,
+                    cache,
                     "Connect to a peer PC first to link a screen edge.".into(),
                     true,
                 );
@@ -491,6 +623,7 @@ async fn send_ipc_command(
                     Ok(IpcResponse::Ok { .. }) => {
                         set_settings_banner(
                             weak_settings,
+                            cache,
                             format!(
                                 "Linked {} edge of This PC -> {target_monitor_id}",
                                 edge_label(edge)
@@ -498,7 +631,9 @@ async fn send_ipc_command(
                             false,
                         );
                     }
-                    Ok(IpcResponse::Error(err)) => set_settings_banner(weak_settings, err, true),
+                    Ok(IpcResponse::Error(err)) => {
+                        set_settings_banner(weak_settings, cache, err, true);
+                    }
                     _ => {}
                 }
             }
@@ -526,13 +661,16 @@ async fn send_ipc_command(
                     guard.query.clear();
                     guard.selected_index = usize::from(windows.len() >= 2);
                     guard.entries = windows.iter().map(OverlayWindowItem::from).collect();
-                    apply_ui_snapshot(&ui, &guard);
+                    let visible = apply_ui_snapshot(&ui, &mut guard);
+                    let height = compute_overlay_height(visible, !guard.query.is_empty());
                     #[cfg(target_os = "windows")]
                     if let Some(hwnd) = win32_overlay::extract_hwnd(ui.window()) {
-                        let ms = win32_overlay::show_overlay_on_active_monitor(hwnd, 680, 440);
+                        let ms = win32_overlay::show_overlay_on_active_monitor(hwnd, 820, height);
                         ui.set_latency_text(format!("{ms:.2} ms").into());
                         return;
                     }
+                    ui.window()
+                        .set_size(slint::LogicalSize::new(820.0, height as f32));
                     let _ = ui.show();
                 });
             }
@@ -552,10 +690,14 @@ fn hide_overlay_window(ui: &UnifiedOverlay) {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--version" || a == "-V") {
+        #[cfg(target_os = "windows")]
+        win32_overlay::attach_parent_console_if_present();
         println!("yestkvm-ui {VERSION}");
         return;
     }
     if args.iter().any(|a| a == "--check") {
+        #[cfg(target_os = "windows")]
+        win32_overlay::attach_parent_console_if_present();
         verify_headless_self_check();
         return;
     }
@@ -571,8 +713,11 @@ fn main() {
     #[cfg(target_os = "windows")]
     win32_overlay::enable_per_monitor_dpi_awareness();
 
-    // Pre-warm hidden overlay window once at startup so Alt+Tab popups render in <16 ms.
+    // Pre-warm hidden overlay window off-screen so Alt+Tab popups render in <16 ms with zero flash.
     let overlay = UnifiedOverlay::new().expect("initialize Slint UnifiedOverlay window");
+    overlay
+        .window()
+        .set_position(slint::PhysicalPosition::new(-32000, -32000));
     let _ = overlay.show();
 
     #[cfg(target_os = "windows")]
@@ -597,6 +742,10 @@ fn main() {
     });
     if !start_minimized {
         let _ = settings.show();
+    }
+    #[cfg(target_os = "windows")]
+    if let Some(hwnd) = win32_overlay::extract_hwnd(settings.window()) {
+        win32_overlay::apply_dark_titlebar(hwnd);
     }
 
     let tray_handle = match tray::TrayHandle::create() {
@@ -628,7 +777,7 @@ fn main() {
                 .expect("build UI command runtime");
             rt.block_on(async move {
                 if let Err(msg) = ensure_daemon_running(&daemon_child_bg).await {
-                    set_settings_banner(&cmd_thread_settings, msg, false);
+                    set_settings_banner(&cmd_thread_settings, &cmd_thread_cache, msg, false);
                 }
                 let _ = initial_cmd_tx.send(UiCommand::RefreshSetupState);
                 while let Ok(cmd) = cmd_rx.recv_async().await {
@@ -682,19 +831,27 @@ fn main() {
                                             guard.query = query;
                                             guard.selected_index = selected_index;
                                             guard.entries = entries;
-                                            apply_ui_snapshot(&ui, &guard);
+                                            let visible = apply_ui_snapshot(&ui, &mut guard);
+                                            let height = compute_overlay_height(
+                                                visible,
+                                                !guard.query.is_empty(),
+                                            );
                                             #[cfg(target_os = "windows")]
                                             if let Some(hwnd) =
                                                 win32_overlay::extract_hwnd(ui.window())
                                             {
                                                 let ms =
                                                     win32_overlay::show_overlay_on_active_monitor(
-                                                        hwnd, 680, 440,
+                                                        hwnd, 820, height,
                                                     );
                                                 ui.set_latency_text(format!("{ms:.2} ms").into());
                                             }
                                             #[cfg(not(target_os = "windows"))]
                                             {
+                                                ui.window().set_size(slint::LogicalSize::new(
+                                                    820.0,
+                                                    height as f32,
+                                                ));
                                                 let _ = ui.show();
                                             }
                                         }
@@ -706,7 +863,7 @@ fn main() {
                                             guard.query = query;
                                             guard.selected_index = selected_index;
                                             guard.entries = entries;
-                                            apply_ui_snapshot(&ui, &guard);
+                                            let _ = apply_ui_snapshot(&ui, &mut guard);
                                         }
                                         OverlayIpcEvent::IconLoaded {
                                             hash,
@@ -716,7 +873,7 @@ fn main() {
                                         } => {
                                             guard.icons.insert(hash, (width, height, rgba));
                                             if !guard.entries.is_empty() {
-                                                apply_ui_snapshot(&ui, &guard);
+                                                let _ = apply_ui_snapshot(&ui, &mut guard);
                                             }
                                         }
                                         OverlayIpcEvent::Hide => {
@@ -760,12 +917,9 @@ fn main() {
         let tx = cmd_tx.clone();
         move |idx| {
             let selected = if idx >= 0 {
-                cache_ref
-                    .lock()
-                    .expect("ui cache mutex")
-                    .entries
-                    .get(idx as usize)
-                    .cloned()
+                let guard = cache_ref.lock().expect("ui cache mutex");
+                let abs_idx = guard.window_start + (idx as usize);
+                guard.entries.get(abs_idx).cloned()
             } else {
                 None
             };
@@ -792,6 +946,14 @@ fn main() {
         let tx = cmd_tx.clone();
         move |enabled| {
             let _ = tx.send(UiCommand::SetClipboardEnabled(enabled));
+        }
+    });
+
+    settings.on_toggle_unified_alt_tab({
+        let tx = cmd_tx.clone();
+        move |enabled| {
+            let _ = tx.send(UiCommand::SetUnifiedAltTab(enabled));
+            let _ = tx.send(UiCommand::RefreshSetupState);
         }
     });
 
@@ -842,6 +1004,45 @@ fn main() {
             if let Some(edge) = parse_quick_edge(&edge_name) {
                 let _ = tx.send(UiCommand::SetQuickEdge(edge));
                 let _ = tx.send(UiCommand::RefreshSetupState);
+            }
+        }
+    });
+
+    settings.on_copy_local_address({
+        let weak_s = settings.as_weak();
+        let cache_ref = Arc::clone(&cache);
+        move || {
+            let addr = {
+                let guard = cache_ref.lock().expect("ui cache mutex");
+                guard.latest_setup.as_ref().map(|s| {
+                    let ip = s
+                        .local_addresses
+                        .first()
+                        .map(String::as_str)
+                        .unwrap_or("127.0.0.1");
+                    format!("{ip}:{}", s.listen_port)
+                })
+            };
+            let Some(addr) = addr else {
+                return;
+            };
+            #[cfg(target_os = "windows")]
+            let copy_res = win32_overlay::copy_text_to_clipboard(&addr);
+            #[cfg(not(target_os = "windows"))]
+            let copy_res: Result<(), String> = Err(format!("Copy IP {addr} unsupported"));
+
+            match copy_res {
+                Ok(()) => {
+                    set_settings_banner(
+                        &weak_s,
+                        &cache_ref,
+                        format!("Copied {addr} to clipboard"),
+                        false,
+                    );
+                }
+                Err(err) => {
+                    set_settings_banner(&weak_s, &cache_ref, err, true);
+                }
             }
         }
     });
@@ -966,10 +1167,40 @@ mod tests {
             icon_hash: Some(hash),
             is_elevated: false,
         };
-        let entry = item_to_window_entry(&item, &icons);
+        let entry = item_to_window_entry(&item, &icons, Some(PeerId::from_bytes([1u8; 32])));
         assert!(entry.has_icon);
+        assert!(entry.is_local);
+        assert_eq!(entry.initial, "C");
         assert_eq!(entry.icon.size().width, 2);
         assert_eq!(entry.icon.size().height, 2);
+    }
+
+    #[test]
+    fn overlay_window_slicing_and_height_scale_bounded() {
+        let items: Vec<OverlayWindowItem> = (0..12)
+            .map(|i| OverlayWindowItem {
+                peer_id: PeerId::from_bytes([1u8; 32]),
+                peer_name: "PC-1".into(),
+                window_id: WindowId(i as u64),
+                app_name: format!("App{i}"),
+                title: format!("Title {i}"),
+                icon_hash: None,
+                is_elevated: false,
+            })
+            .collect();
+        let (start, slice, rel) = slice_overlay_window(&items, 0, OVERLAY_MAX_VISIBLE);
+        assert_eq!((start, slice.len(), rel), (0, 8, 0));
+
+        let (start_mid, slice_mid, rel_mid) = slice_overlay_window(&items, 9, OVERLAY_MAX_VISIBLE);
+        assert_eq!(slice_mid.len(), 8);
+        assert_eq!(slice_mid[rel_mid].window_id, WindowId(9));
+        assert_eq!(start_mid + rel_mid, 9);
+
+        assert_eq!(compute_overlay_height(3, false), 206);
+        assert_eq!(compute_overlay_height(5, false), 344);
+        assert_eq!(compute_overlay_height(8, true), 390);
+        assert_eq!(app_initial("  vs code"), "V");
+        assert_eq!(app_initial("---"), "W");
     }
 
     #[test]

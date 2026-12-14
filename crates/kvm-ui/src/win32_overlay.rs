@@ -1,10 +1,21 @@
-//! Win32 non-activating, per-monitor DPI-aware overlay placement & QPC latency tracking.
+//! Win32 non-activating, per-monitor DPI-aware overlay placement, DWM styling,
+//! parent console attachment for CLI flags under `windows_subsystem = "windows"`,
+//! clipboard copy helper, and QPC latency tracking.
 
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use windows::Win32::Foundation::{HWND, POINT};
+use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND, POINT};
+use windows::Win32::Graphics::Dwm::{
+    DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+    DwmSetWindowAttribute,
+};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
 };
+use windows::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+};
+use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
@@ -12,8 +23,20 @@ use windows::Win32::UI::HiDpi::{
 use windows::Win32::UI::WindowsAndMessaging::{
     GWL_EXSTYLE, GetCursorPos, GetWindowLongPtrW, HWND_TOPMOST, SW_HIDE, SWP_FRAMECHANGED,
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    SetWindowPos, ShowWindow, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
+use windows::core::BOOL;
+
+const CF_UNICODETEXT_FMT: u32 = 13;
+
+/// Attaches stdout/stderr to the launching terminal when invoked via PowerShell/CMD under
+/// `windows_subsystem = "windows"` so `--version` and `--check` print cleanly.
+pub fn attach_parent_console_if_present() {
+    // SAFETY: Best-effort attach to parent console; fails harmlessly when launched from Explorer or piped.
+    unsafe {
+        let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+    }
+}
 
 /// Enables per-monitor DPI v2 awareness prior to window creation.
 pub fn enable_per_monitor_dpi_awareness() {
@@ -33,17 +56,39 @@ pub fn extract_hwnd(window: &slint::Window) -> Option<HWND> {
     }
 }
 
-/// Applies `WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST` so showing the overlay
-/// never steals OS keyboard focus or registers in the Windows taskbar.
+/// Requests dark title bar chrome (`DWMWA_USE_IMMERSIVE_DARK_MODE`) on Windows 10/11.
+pub fn apply_dark_titlebar(hwnd: HWND) {
+    let dark = BOOL(1);
+    // SAFETY: Writes 4-byte BOOL into `DwmSetWindowAttribute` for our own window.
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            (&raw const dark).cast(),
+            std::mem::size_of_val(&dark) as u32,
+        );
+    }
+}
+
+/// Applies `WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST` (while stripping
+/// `WS_EX_APPWINDOW`) and Windows 11 rounded corners so the overlay never steals focus
+/// or shows in the taskbar / native Windows Alt+Tab list.
 pub fn configure_non_activating_overlay(hwnd: HWND) {
-    // SAFETY: Updates extended window styles on our own overlay `HWND`.
+    // SAFETY: Updates extended window styles and DWM corner preference on our own overlay `HWND`.
     unsafe {
         let current = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        let updated = current
+        let updated = (current & !(WS_EX_APPWINDOW.0 as isize))
             | (WS_EX_NOACTIVATE.0 as isize)
             | (WS_EX_TOOLWINDOW.0 as isize)
             | (WS_EX_TOPMOST.0 as isize);
         let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, updated);
+        let corner = DWMWCP_ROUND;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            (&raw const corner).cast(),
+            std::mem::size_of_val(&corner) as u32,
+        );
         let _ = SetWindowPos(
             hwnd,
             None,
@@ -117,5 +162,74 @@ pub fn hide_overlay(hwnd: HWND) {
     // SAFETY: Hides our own overlay window cleanly.
     unsafe {
         let _ = ShowWindow(hwnd, SW_HIDE);
+    }
+}
+
+/// Copies UTF-16 text into the Windows clipboard cleanly (unlocking before `SetClipboardData`).
+pub fn copy_text_to_clipboard(text: &str) -> Result<(), String> {
+    let mut opened = false;
+    for attempt in 0..5 {
+        // SAFETY: Short-lived clipboard lock for user-triggered Copy button.
+        if unsafe { OpenClipboard(Some(HWND::default())) }.is_ok() {
+            opened = true;
+            break;
+        }
+        if attempt < 4 {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+    if !opened {
+        return Err("Unable to open clipboard".into());
+    }
+
+    struct CloseGuard;
+    impl Drop for CloseGuard {
+        fn drop(&mut self) {
+            // SAFETY: Paired with successful `OpenClipboard`.
+            unsafe {
+                let _ = CloseClipboard();
+            }
+        }
+    }
+    let _guard = CloseGuard;
+
+    // SAFETY: Clears clipboard before writing UTF-16 block.
+    unsafe { EmptyClipboard() }.map_err(|e| format!("EmptyClipboard failed: {e}"))?;
+
+    let mut utf16: Vec<u16> = text.encode_utf16().collect();
+    utf16.push(0);
+    let byte_len = utf16.len() * 2;
+    let mut bytes = Vec::with_capacity(byte_len);
+    for unit in utf16 {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+
+    // SAFETY: Allocates movable HGLOBAL sized to UTF-16 bytes.
+    let hglobal: HGLOBAL = unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes.len()) }
+        .map_err(|e| format!("GlobalAlloc failed: {e}"))?;
+    let locked = unsafe { GlobalLock(hglobal) };
+    if locked.is_null() {
+        // SAFETY: Not yet passed to OS, so caller must free on lock error.
+        unsafe {
+            let _ = GlobalFree(Some(hglobal));
+        }
+        return Err("GlobalLock failed".into());
+    }
+    // SAFETY: `locked` has capacity `bytes.len()`; unlock BEFORE `SetClipboardData`.
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), locked.cast::<u8>(), bytes.len());
+        let _ = GlobalUnlock(hglobal);
+    }
+
+    // SAFETY: Windows takes ownership of `hglobal` when `SetClipboardData` succeeds.
+    match unsafe { SetClipboardData(CF_UNICODETEXT_FMT, Some(HANDLE(hglobal.0))) } {
+        Ok(_) => Ok(()),
+        Err(e) => {
+            // SAFETY: Only free if `SetClipboardData` failed.
+            unsafe {
+                let _ = GlobalFree(Some(hglobal));
+            }
+            Err(format!("SetClipboardData failed: {e}"))
+        }
     }
 }

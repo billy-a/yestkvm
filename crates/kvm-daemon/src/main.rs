@@ -44,6 +44,7 @@ struct DaemonArgs {
     pair: bool,
     forward: bool,
     clipboard_enabled: bool,
+    unified_alt_tab: bool,
 }
 
 impl Default for DaemonArgs {
@@ -59,6 +60,7 @@ impl Default for DaemonArgs {
             pair: false,
             forward: false,
             clipboard_enabled: true,
+            unified_alt_tab: false,
         }
     }
 }
@@ -144,6 +146,7 @@ fn parse_args() -> Result<DaemonArgs, String> {
             "--pair" => cfg.pair = true,
             "--forward" => cfg.forward = true,
             "--no-clipboard" => cfg.clipboard_enabled = false,
+            "--unified-alt-tab" => cfg.unified_alt_tab = true,
             "--listen" => {
                 let raw = args.next().ok_or("--listen requires a port")?;
                 cfg.listen_port = raw.parse().map_err(|_| format!("invalid port: {raw}"))?;
@@ -362,6 +365,10 @@ enum DaemonCommand {
         enabled: bool,
         reply: oneshot::Sender<DaemonConfigSummary>,
     },
+    SetUnifiedAltTab {
+        enabled: bool,
+        reply: oneshot::Sender<DaemonConfigSummary>,
+    },
     SetMonitorLink {
         link: MonitorLink,
         reply: oneshot::Sender<()>,
@@ -486,6 +493,7 @@ fn build_setup_state(state: &IpcSnapshotState, store: &dyn SecretStore) -> Setup
         udp_port: state.config.udp_port,
         network_profile: state.config.network_profile.clone(),
         clipboard_enabled: state.config.clipboard_enabled,
+        unified_alt_tab: state.config.unified_alt_tab,
         connection_status: state.connection_status.clone(),
         connected_peer,
         pending_pairing: state.pending_pairing.as_ref().map(|p| p.info.clone()),
@@ -702,30 +710,65 @@ fn spawn_local_ipc_server(
                                     }
                                     let _ = conn.send(&IpcResponse::Config(cfg)).await;
                                 }
-                                Ok(IpcRequest::ListWindows { filter }) => {
-                                    let filtered: Vec<WindowInfo> = {
-                                        let guard = state_ref.lock().expect("ipc snapshot mutex");
-                                        let needle = filter.to_ascii_lowercase();
-                                        guard
-                                            .windows
-                                            .iter()
-                                            .filter(|w| {
-                                                needle.is_empty()
-                                                    || w.title
-                                                        .to_ascii_lowercase()
-                                                        .contains(&needle)
-                                                    || w.app_name
-                                                        .to_ascii_lowercase()
-                                                        .contains(&needle)
-                                            })
-                                            .cloned()
-                                            .collect()
+                                Ok(IpcRequest::SetUnifiedAltTab { enabled }) => {
+                                    let (cmd_tx, cfg) = {
+                                        let mut guard =
+                                            state_ref.lock().expect("ipc snapshot mutex");
+                                        guard.config.unified_alt_tab = enabled;
+                                        (guard.cmd_tx.clone(), guard.config.clone())
                                     };
+                                    if let Some(tx) = cmd_tx {
+                                        let (reply_tx, reply_rx) = oneshot::channel();
+                                        if tx
+                                            .send(DaemonCommand::SetUnifiedAltTab {
+                                                enabled,
+                                                reply: reply_tx,
+                                            })
+                                            .await
+                                            .is_ok()
+                                            && let Ok(updated) = reply_rx.await
+                                        {
+                                            let _ = conn.send(&IpcResponse::Config(updated)).await;
+                                            continue;
+                                        }
+                                    }
+                                    let _ = conn.send(&IpcResponse::Config(cfg)).await;
+                                }
+                                Ok(IpcRequest::ListWindows { filter }) => {
+                                    let (cached_windows, local_peer_id, display_name) = {
+                                        let guard = state_ref.lock().expect("ipc snapshot mutex");
+                                        (
+                                            guard.windows.clone(),
+                                            guard.local_peer_id,
+                                            guard.config.display_name.clone(),
+                                        )
+                                    };
+                                    let windows = if cached_windows.is_empty() {
+                                        create_platform_window_mgr(local_peer_id, &display_name)
+                                            .list_windows()
+                                            .unwrap_or_default()
+                                    } else {
+                                        cached_windows
+                                    };
+                                    let needle = filter.to_ascii_lowercase();
+                                    let filtered: Vec<WindowInfo> = windows
+                                        .into_iter()
+                                        .filter(|w| {
+                                            needle.is_empty()
+                                                || w.title.to_ascii_lowercase().contains(&needle)
+                                                || w.app_name.to_ascii_lowercase().contains(&needle)
+                                        })
+                                        .collect();
                                     let _ = conn.send(&IpcResponse::Windows(filtered)).await;
                                 }
                                 Ok(IpcRequest::FocusWindow { peer_id, window_id }) => {
-                                    let cmd_tx = {
-                                        state_ref.lock().expect("ipc snapshot mutex").cmd_tx.clone()
+                                    let (cmd_tx, local_peer_id, display_name) = {
+                                        let guard = state_ref.lock().expect("ipc snapshot mutex");
+                                        (
+                                            guard.cmd_tx.clone(),
+                                            guard.local_peer_id,
+                                            guard.config.display_name.clone(),
+                                        )
                                     };
                                     let resp = if let Some(tx) = cmd_tx {
                                         let (reply_tx, reply_rx) = oneshot::channel();
@@ -747,6 +790,25 @@ fn spawn_local_ipc_server(
                                         } else {
                                             IpcResponse::FocusOutcome(FocusOutcome::NotFound)
                                         }
+                                    } else if peer_id == local_peer_id {
+                                        let outcome = match create_platform_window_mgr(
+                                            local_peer_id,
+                                            &display_name,
+                                        )
+                                        .focus_window(window_id)
+                                        {
+                                            Ok(FocusResult::Focused) => FocusOutcome::Focused,
+                                            Ok(FocusResult::ElevatedDenied) => {
+                                                FocusOutcome::ElevatedDenied
+                                            }
+                                            Ok(FocusResult::CrossSpacePending) => {
+                                                FocusOutcome::CrossSpacePending
+                                            }
+                                            Ok(FocusResult::NotFound) | Err(_) => {
+                                                FocusOutcome::NotFound
+                                            }
+                                        };
+                                        IpcResponse::FocusOutcome(outcome)
                                     } else {
                                         IpcResponse::FocusOutcome(FocusOutcome::NotFound)
                                     };
@@ -945,6 +1007,7 @@ async fn async_main(args: DaemonArgs) {
         listen_port: args.listen_port,
         udp_port: args.udp_port,
         clipboard_enabled: args.clipboard_enabled,
+        unified_alt_tab: args.unified_alt_tab,
         network_profile: format!("{profile:?}"),
     };
     let mut initial_state =
@@ -1292,7 +1355,7 @@ async fn run_active_session(
     }
 
     let (cmd_tx, mut cmd_rx) = mpsc::channel::<DaemonCommand>(64);
-    {
+    let current_unified = {
         let mut guard = ipc_state.lock().expect("ipc snapshot mutex");
         for link in guard.links.clone() {
             coordinator.add_monitor_link(link);
@@ -1303,7 +1366,9 @@ async fn run_active_session(
         guard.pending_pairing = None;
         guard.last_error = None;
         guard.connection_status = format!("Connected to {remote_name}");
-    }
+        guard.config.unified_alt_tab
+    };
+    coordinator.set_unified_alt_tab(current_unified);
 
     #[cfg(target_os = "windows")]
     let watcher_res = kvm_window_mgr::windows::WindowsWindowWatcher::start();
@@ -1374,6 +1439,7 @@ async fn run_active_session(
             guard.connected_peer = Some(remote_peer_id);
             guard.active_peer = coordinator.is_forwarding_active().then_some(remote_peer_id);
             guard.config.clipboard_enabled = coordinator.is_clipboard_enabled();
+            guard.config.unified_alt_tab = coordinator.is_unified_alt_tab();
             guard.windows = coordinator
                 .switcher()
                 .aggregator()
@@ -1423,6 +1489,15 @@ fn handle_daemon_command(
             let cfg = {
                 let mut guard = ipc_state.lock().expect("ipc snapshot mutex");
                 guard.config.clipboard_enabled = enabled;
+                guard.config.clone()
+            };
+            let _ = reply.send(cfg);
+        }
+        DaemonCommand::SetUnifiedAltTab { enabled, reply } => {
+            coordinator.set_unified_alt_tab(enabled);
+            let cfg = {
+                let mut guard = ipc_state.lock().expect("ipc snapshot mutex");
+                guard.config.unified_alt_tab = enabled;
                 guard.config.clone()
             };
             let _ = reply.send(cfg);

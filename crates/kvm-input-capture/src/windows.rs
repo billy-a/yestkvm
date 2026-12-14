@@ -34,11 +34,11 @@ use windows::core::{PCWSTR, w};
 static ACTIVE_HOOK_STATE: AtomicPtr<HookState> = AtomicPtr::new(std::ptr::null_mut());
 
 struct HookState {
-    config: CaptureConfig,
     coalescer: Arc<LockFreeDeltaCoalescer>,
     events_tx: flume::Sender<CapturedInputEvent>,
     forwarding_active: Arc<AtomicBool>,
     overlay_active: Arc<AtomicBool>,
+    swallow_alt_tab: Arc<AtomicBool>,
     shift_held: AtomicBool,
     panic_detector: PanicChordDetector,
 }
@@ -53,6 +53,7 @@ pub fn has_physical_mouse() -> bool {
 pub struct WindowsInputCapture {
     forwarding_active: Arc<AtomicBool>,
     overlay_active: Arc<AtomicBool>,
+    swallow_alt_tab: Arc<AtomicBool>,
     thread_id: Arc<AtomicU32>,
     worker: Option<JoinHandle<()>>,
 }
@@ -62,6 +63,7 @@ impl WindowsInputCapture {
         Self {
             forwarding_active: Arc::new(AtomicBool::new(false)),
             overlay_active: Arc::new(AtomicBool::new(false)),
+            swallow_alt_tab: Arc::new(AtomicBool::new(true)),
             thread_id: Arc::new(AtomicU32::new(0)),
             worker: None,
         }
@@ -97,19 +99,22 @@ impl InputCapture for WindowsInputCapture {
         let (events_tx, events_rx) = flume::unbounded();
         let (init_tx, init_rx) = flume::bounded::<Result<(), String>>(1);
 
+        self.swallow_alt_tab
+            .store(config.swallow_alt_tab, Ordering::Release);
         let forwarding_active = Arc::clone(&self.forwarding_active);
         let overlay_active = Arc::clone(&self.overlay_active);
+        let swallow_alt_tab = Arc::clone(&self.swallow_alt_tab);
         let thread_id = Arc::clone(&self.thread_id);
 
         let handle = std::thread::Builder::new()
             .name("yestkvm-win32-capture".into())
             .spawn(move || {
                 run_capture_thread(
-                    config,
                     coalescer,
                     events_tx,
                     forwarding_active,
                     overlay_active,
+                    swallow_alt_tab,
                     thread_id,
                     init_tx,
                 );
@@ -142,6 +147,13 @@ impl InputCapture for WindowsInputCapture {
         self.overlay_active.store(active, Ordering::Release);
     }
 
+    fn set_swallow_alt_tab(&mut self, swallow: bool) {
+        self.swallow_alt_tab.store(swallow, Ordering::Release);
+        if !swallow {
+            self.overlay_active.store(false, Ordering::Release);
+        }
+    }
+
     fn stop(&mut self) -> Result<(), CaptureError> {
         let tid = self.thread_id.swap(0, Ordering::AcqRel);
         if tid != 0 {
@@ -158,20 +170,20 @@ impl InputCapture for WindowsInputCapture {
 }
 
 fn run_capture_thread(
-    config: CaptureConfig,
     coalescer: Arc<LockFreeDeltaCoalescer>,
     events_tx: flume::Sender<CapturedInputEvent>,
     forwarding_active: Arc<AtomicBool>,
     overlay_active: Arc<AtomicBool>,
+    swallow_alt_tab: Arc<AtomicBool>,
     thread_id_out: Arc<AtomicU32>,
     init_tx: flume::Sender<Result<(), String>>,
 ) {
     let state = Box::new(HookState {
-        config,
         coalescer,
         events_tx,
         forwarding_active,
         overlay_active,
+        swallow_alt_tab,
         shift_held: AtomicBool::new(false),
         panic_detector: PanicChordDetector::new(),
     });
@@ -368,7 +380,7 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
         return WindowsInputCapture::swallow_result();
     }
 
-    if state.config.swallow_alt_tab
+    if state.swallow_alt_tab.load(Ordering::Acquire)
         && pressed
         && kb.vkCode == VK_TAB
         && (kb.flags.0 & LLKHF_ALTDOWN.0) != 0
