@@ -12,7 +12,7 @@ export struct PairedPeerRow {
 export component SettingsWindow inherits Window {
     title: "yestkvm — Setup & Control Center";
     width: 780px;
-    height: 704px;
+    height: 740px;
     background: #0f1115;
 
     in property <string> version-text: "yestkvm 0.1.0";
@@ -23,6 +23,8 @@ export component SettingsWindow inherits Window {
     in property <string> ports-text: "TCP 24800 / UDP 24801";
     in-out property <bool> clipboard-enabled: true;
     in-out property <bool> unified-alt-tab: true;
+    in-out property <bool> dpi-scaling-enabled: false;
+    in-out property <int> mouse-sensitivity-pct: 100;
     in-out property <int> active-tab: 0;
 
     in property <bool> has-connected-peer: false;
@@ -55,6 +57,7 @@ export component SettingsWindow inherits Window {
 
     callback toggle-clipboard(bool);
     callback toggle-unified-alt-tab(bool);
+    callback set-mouse-scale(bool, int);
     callback connect-peer(string);
     callback disconnect-peer();
     callback approve-pairing(bool);
@@ -849,6 +852,69 @@ export component SettingsWindow inherits Window {
                             font-weight: 700;
                             horizontal-alignment: center;
                             vertical-alignment: center;
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: space-between;
+
+                    Text {
+                        text: "Cursor Speed (OFF = 1:1 native • Auto DPI scales across mismatched screens)";
+                        color: #cbd5e1;
+                        font-size: 11px;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+
+                    HorizontalLayout {
+                        spacing: 6px;
+
+                        for pct in [75, 100, 125]: Rectangle {
+                            width: 44px;
+                            height: 24px;
+                            border-radius: 5px;
+                            background: root.mouse-sensitivity-pct == pct ? #d97706 : #0f1115;
+                            border-width: 1px;
+                            border-color: root.mouse-sensitivity-pct == pct ? #fbbf24 : #2d3444;
+                            TouchArea {
+                                clicked => {
+                                    root.mouse-sensitivity-pct = pct;
+                                    root.set-mouse-scale(root.dpi-scaling-enabled, pct);
+                                }
+                            }
+                            Text {
+                                text: pct + "%";
+                                color: root.mouse-sensitivity-pct == pct ? #0f1115 : #cbd5e1;
+                                font-size: 10px;
+                                font-weight: 700;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        Rectangle {
+                            width: 96px;
+                            height: 24px;
+                            border-radius: 12px;
+                            background: root.dpi-scaling-enabled ? #1d4ed8 : #262b36;
+                            border-width: 1px;
+                            border-color: root.dpi-scaling-enabled ? #60a5fa : #475569;
+                            TouchArea {
+                                clicked => {
+                                    root.dpi-scaling-enabled = !root.dpi-scaling-enabled;
+                                    root.set-mouse-scale(root.dpi-scaling-enabled, root.mouse-sensitivity-pct);
+                                }
+                            }
+                            Text {
+                                text: root.dpi-scaling-enabled ? "Auto DPI: ON" : "Auto DPI: OFF";
+                                color: #f8fafc;
+                                font-size: 10px;
+                                font-weight: 700;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
                         }
                     }
                 }

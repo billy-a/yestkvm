@@ -31,6 +31,7 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::Shell::{SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGetFileInfoW};
 use windows::Win32::UI::WindowsAndMessaging::{
     ASFW_ANY, AllowSetForegroundWindow, BringWindowToTop, DestroyIcon, DispatchMessageW,
@@ -38,9 +39,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetClassLongPtrW, GetCursorPos, GetForegroundWindow, GetIconInfo, GetLastActivePopup,
     GetMessageW, GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, HICON,
     ICON_BIG, ICON_SMALL, ICON_SMALL2, ICONINFO, IsIconic, IsWindow, IsWindowVisible, MSG,
-    PW_RENDERFULLCONTENT, PostThreadMessageW, SMTO_ABORTIFHUNG, SW_RESTORE, SendMessageTimeoutW,
-    SetForegroundWindow, ShowWindow, TranslateMessage, WM_GETICON, WM_QUIT, WS_EX_APPWINDOW,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    PM_NOREMOVE, PW_RENDERFULLCONTENT, PeekMessageW, PostThreadMessageW, SMTO_ABORTIFHUNG,
+    SW_RESTORE, SW_SHOW, SendMessageTimeoutW, SetForegroundWindow, ShowWindow, TranslateMessage,
+    WM_GETICON, WM_QUIT, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
 use windows::core::{BOOL, PCWSTR, PWSTR};
 
@@ -153,6 +154,7 @@ pub struct WindowsWindowManager {
     local_peer_id: PeerId,
     local_peer_name: String,
     mru_timestamps: Mutex<HashMap<WindowId, u64>>,
+    last_foreground_id: Mutex<Option<WindowId>>,
     mru_seq: AtomicU64,
     current_elevated: bool,
 }
@@ -163,6 +165,7 @@ impl WindowsWindowManager {
             local_peer_id,
             local_peer_name: local_peer_name.into(),
             mru_timestamps: Mutex::new(HashMap::new()),
+            last_foreground_id: Mutex::new(None),
             mru_seq: AtomicU64::new(epoch_millis_now()),
             current_elevated: is_current_process_elevated(),
         }
@@ -219,7 +222,11 @@ impl WindowManager for WindowsWindowManager {
         // SAFETY: Reads active foreground window handle.
         let fg_hwnd = unsafe { GetForegroundWindow() };
         let fg_id = (!fg_hwnd.is_invalid()).then(|| Self::from_hwnd(fg_hwnd));
-        if let Some(id) = fg_id {
+        if let Some(id) = fg_id
+            && let Ok(mut prev_fg) = self.last_foreground_id.lock()
+            && *prev_fg != Some(id)
+        {
+            *prev_fg = Some(id);
             self.note_foreground(id);
         }
 
@@ -293,17 +300,11 @@ impl WindowManager for WindowsWindowManager {
             return Ok(FocusResult::ElevatedDenied);
         }
 
-        // SAFETY: Restores minimized windows before foreground activation.
-        if unsafe { IsIconic(hwnd) }.as_bool() {
-            // SAFETY: Valid `HWND` verified by `IsWindow`.
-            unsafe {
-                let _ = ShowWindow(hwnd, SW_RESTORE);
-            }
-        }
-
-        // SAFETY: Best-effort hint allowing background foreground switches.
+        // Ensure background tokio worker threads initialize a Win32 message queue before `AttachThreadInput`.
+        let mut dummy_msg = MSG::default();
+        // SAFETY: Non-blocking `PM_NOREMOVE` probe initializes thread input state if missing.
         unsafe {
-            let _ = AllowSetForegroundWindow(ASFW_ANY);
+            let _ = PeekMessageW(&mut dummy_msg, None, 0, 0, PM_NOREMOVE);
         }
 
         // SAFETY: Reads foreground window and thread IDs to attach input queues temporarily.
@@ -314,29 +315,65 @@ impl WindowManager for WindowsWindowManager {
         } else {
             0
         };
+        // SAFETY: Reads target window's thread ID.
+        let target_tid = unsafe { GetWindowThreadProcessId(hwnd, None) };
         // SAFETY: Reads current thread ID.
         let cur_tid = unsafe { GetCurrentThreadId() };
 
-        let attached = if fg_tid != 0 && fg_tid != cur_tid {
+        let attached_fg = if fg_tid != 0 && fg_tid != cur_tid {
             // SAFETY: Temporarily attaches current thread input queue to foreground thread.
-            unsafe { AttachThreadInput(fg_tid, cur_tid, true) }.as_bool()
+            unsafe { AttachThreadInput(cur_tid, fg_tid, true) }.as_bool()
         } else {
             false
         };
-        let _attach_guard = ThreadAttachGuard {
-            fg_tid,
-            cur_tid,
-            attached,
+        let _fg_attach_guard = ThreadAttachGuard {
+            fg_tid: cur_tid,
+            cur_tid: fg_tid,
+            attached: attached_fg,
         };
 
-        // SAFETY: Escalates z-order and foreground activation while queues are attached.
-        let brought = unsafe { BringWindowToTop(hwnd) }.is_ok();
-        // SAFETY: Valid `HWND`.
-        let set_fg = unsafe { SetForegroundWindow(hwnd) }.as_bool();
-        // SAFETY: Reads current foreground window to verify activation succeeded.
-        let now_fg = unsafe { GetForegroundWindow() } == hwnd;
+        let attached_target = if target_tid != 0 && target_tid != cur_tid && target_tid != fg_tid {
+            // SAFETY: Temporarily attaches current thread input queue to target window thread.
+            unsafe { AttachThreadInput(cur_tid, target_tid, true) }.as_bool()
+        } else {
+            false
+        };
+        let _target_attach_guard = ThreadAttachGuard {
+            fg_tid: cur_tid,
+            cur_tid: target_tid,
+            attached: attached_target,
+        };
+
+        // SAFETY: Restores minimized windows or ensures visible before foreground activation.
+        unsafe {
+            if IsIconic(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            } else {
+                let _ = ShowWindow(hwnd, SW_SHOW);
+            }
+            let _ = AllowSetForegroundWindow(ASFW_ANY);
+        }
+
+        // SAFETY: Escalates z-order, foreground focus, and retries once if another window raced focus.
+        let mut brought = unsafe { BringWindowToTop(hwnd) }.is_ok();
+        let mut set_fg = unsafe { SetForegroundWindow(hwnd) }.as_bool();
+        unsafe {
+            let _ = SetFocus(Some(hwnd));
+        }
+        let mut now_fg = unsafe { GetForegroundWindow() } == hwnd;
+        if !now_fg {
+            brought = unsafe { BringWindowToTop(hwnd) }.is_ok() || brought;
+            set_fg = unsafe { SetForegroundWindow(hwnd) }.as_bool() || set_fg;
+            unsafe {
+                let _ = SetFocus(Some(hwnd));
+            }
+            now_fg = unsafe { GetForegroundWindow() } == hwnd;
+        }
 
         if now_fg || set_fg || brought {
+            if let Ok(mut prev_fg) = self.last_foreground_id.lock() {
+                *prev_fg = Some(window_id);
+            }
             self.note_foreground(window_id);
             Ok(FocusResult::Focused)
         } else if target_elevated {
@@ -627,7 +664,7 @@ fn inspect_alt_tab_candidate(hwnd: HWND) -> Option<(String, String, bool)> {
     }
 
     let title = read_window_title(hwnd);
-    if title.is_empty() {
+    if title.is_empty() || title == "yestkvm Task Switcher" {
         return None;
     }
 

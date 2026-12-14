@@ -56,7 +56,7 @@ impl Default for HybridConfig {
     fn default() -> Self {
         Self {
             heartbeat_interval: Duration::from_millis(500),
-            watchdog_timeout: Duration::from_millis(2000),
+            watchdog_timeout: Duration::from_millis(5000),
             network_quality: NetworkQuality::WifiGood,
         }
     }
@@ -265,6 +265,7 @@ struct SessionMetrics {
     rtt_avg_us: AtomicU64,
     jitter_us: AtomicU64,
     last_rtt_us: AtomicU64,
+    adaptive_flush_us: AtomicU64,
     udp_tx_packets: AtomicU64,
     udp_rx_packets: AtomicU64,
     udp_dropped_packets: AtomicU64,
@@ -283,6 +284,7 @@ impl SessionMetrics {
             rtt_avg_us: AtomicU64::new(0),
             jitter_us: AtomicU64::new(0),
             last_rtt_us: AtomicU64::new(0),
+            adaptive_flush_us: AtomicU64::new(0),
             udp_tx_packets: AtomicU64::new(0),
             udp_rx_packets: AtomicU64::new(0),
             udp_dropped_packets: AtomicU64::new(0),
@@ -314,12 +316,24 @@ impl SessionMetrics {
         self.rtt_avg_us.store(new_avg, Ordering::Release);
 
         let prev_last = self.last_rtt_us.swap(sample, Ordering::AcqRel);
-        if prev_last != 0 {
+        let new_jitter = if prev_last != 0 {
             let delta = sample.abs_diff(prev_last);
             let prev_jitter = self.jitter_us.load(Ordering::Acquire);
-            let new_jitter = (prev_jitter * 7 + delta) / 8;
-            self.jitter_us.store(new_jitter, Ordering::Release);
-        }
+            let updated = (prev_jitter * 7 + delta) / 8;
+            self.jitter_us.store(updated, Ordering::Release);
+            updated
+        } else {
+            self.jitter_us.load(Ordering::Acquire)
+        };
+
+        let flush_us = if new_avg < 2_000 && new_jitter < 1_000 {
+            1_000
+        } else if new_jitter > 5_000 || new_avg > 15_000 {
+            4_000
+        } else {
+            2_000
+        };
+        self.adaptive_flush_us.store(flush_us, Ordering::Release);
     }
 }
 
@@ -483,10 +497,16 @@ impl HybridSession {
 
     /// Returns a point-in-time snapshot of RTT, jitter, and UDP/TCP packet counters.
     pub fn metrics_snapshot(&self) -> SessionMetricsSnapshot {
-        let quality = match self.network_quality {
-            NetworkQuality::Ethernet => "Ethernet (1000 Hz / 1 ms)",
-            NetworkQuality::WifiGood => "Wi-Fi Good (500 Hz / 2 ms)",
-            NetworkQuality::WifiJitter => "Wi-Fi Jitter (250 Hz / 4 ms)",
+        let adaptive_us = self.metrics.adaptive_flush_us.load(Ordering::Acquire);
+        let quality = match adaptive_us {
+            1_000 => "LAN Fast (1000 Hz / 1 ms)",
+            2_000 => "Wi-Fi Good (500 Hz / 2 ms)",
+            4_000 => "Wi-Fi Jitter (250 Hz / 4 ms)",
+            _ => match self.network_quality {
+                NetworkQuality::Ethernet => "Ethernet (1000 Hz / 1 ms)",
+                NetworkQuality::WifiGood => "Wi-Fi Good (500 Hz / 2 ms)",
+                NetworkQuality::WifiJitter => "Wi-Fi Jitter (250 Hz / 4 ms)",
+            },
         };
         SessionMetricsSnapshot {
             rtt_us: self.metrics.rtt_us.load(Ordering::Acquire),
@@ -556,21 +576,35 @@ impl HybridSession {
             }
         };
 
-        // 1. Priority-biased TCP writer task (Critical > Normal > Bulk)
+        // 1. Priority-biased TCP writer task with bulk pacing & critical preemption
         let write_transport = Arc::clone(&transport);
         let write_events = events_tx.clone();
         let write_closed = Arc::clone(&closed);
         let write_shutdown = Arc::clone(&shutdown);
         let write_metrics = Arc::clone(&metrics);
         let writer_handle = tokio::spawn(async move {
+            let mut next_bulk_at = Instant::now();
             loop {
-                let msg = tokio::select! {
-                    biased;
-                    () = write_shutdown.notified() => break,
-                    Some(m) = critical_rx.recv() => m,
-                    Some(m) = normal_rx.recv() => m,
-                    Some(m) = bulk_rx.recv() => m,
-                    else => break,
+                let now = Instant::now();
+                let (msg, is_critical, is_bulk) = if next_bulk_at <= now {
+                    tokio::select! {
+                        biased;
+                        () = write_shutdown.notified() => break,
+                        Some(m) = critical_rx.recv() => (m, true, false),
+                        Some(m) = normal_rx.recv() => (m, false, false),
+                        Some(m) = bulk_rx.recv() => (m, false, true),
+                        else => break,
+                    }
+                } else {
+                    let wait = next_bulk_at.saturating_duration_since(now);
+                    tokio::select! {
+                        biased;
+                        () = write_shutdown.notified() => break,
+                        Some(m) = critical_rx.recv() => (m, true, false),
+                        Some(m) = normal_rx.recv() => (m, false, false),
+                        () = tokio::time::sleep(wait) => continue,
+                        else => break,
+                    }
                 };
 
                 let bytes = match postcard::to_stdvec(&msg) {
@@ -595,6 +629,14 @@ impl HybridSession {
                         format!("TCP write closed: {e}"),
                     );
                     break;
+                }
+                if is_critical {
+                    let hold_until = Instant::now() + Duration::from_millis(20);
+                    if hold_until > next_bulk_at {
+                        next_bulk_at = hold_until;
+                    }
+                } else if is_bulk {
+                    next_bulk_at = Instant::now() + Duration::from_millis(3);
                 }
                 write_metrics
                     .tcp_tx_messages
@@ -832,6 +874,15 @@ impl TransportSession for HybridSession {
             }
         })
     }
+
+    fn recommended_flush_interval(&self, default: Duration) -> Duration {
+        let adaptive_us = self.metrics.adaptive_flush_us.load(Ordering::Acquire);
+        if adaptive_us > 0 {
+            Duration::from_micros(adaptive_us)
+        } else {
+            default
+        }
+    }
 }
 
 /// Adaptive background drain pumping coalesced `(dx, dy)` mouse deltas over UDP.
@@ -865,20 +916,28 @@ impl CoalescerPump {
         Ok(true)
     }
 
-    /// Spawns the periodic adaptive drain task calibrated by `quality` (1ms / 2ms / 4ms).
+    /// Spawns the periodic adaptive drain task calibrated by live RTT/jitter (1ms / 2ms / 4ms).
     pub fn spawn(
         self: &Arc<Self>,
         quality: NetworkQuality,
         stop: Arc<AtomicBool>,
     ) -> JoinHandle<()> {
         let pump = Arc::clone(self);
+        let base = quality.flush_interval();
         tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(quality.flush_interval());
+            let mut current_interval = base;
+            let mut ticker = tokio::time::interval(current_interval);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             while !stop.load(Ordering::Acquire) {
                 ticker.tick().await;
                 if let Err(TransportError::Disconnected) = pump.flush_now() {
                     break;
+                }
+                let desired = pump.session.recommended_flush_interval(base);
+                if desired != current_interval {
+                    current_interval = desired;
+                    ticker = tokio::time::interval(current_interval);
+                    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 }
             }
         })
@@ -950,7 +1009,31 @@ async fn bind_udp_socket(
         ),
         _ => requested,
     };
-    Ok(Arc::new(UdpSocket::bind(bind_addr).await?))
+    let sock = UdpSocket::bind(bind_addr).await?;
+    configure_low_latency_udp_socket(&sock);
+    Ok(Arc::new(sock))
+}
+
+fn configure_low_latency_udp_socket(sock: &UdpSocket) {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::io::AsRawSocket;
+        use windows::Win32::Networking::WinSock::{
+            IP_TOS, IPPROTO_IP, SO_RCVBUF, SO_SNDBUF, SOCKET, SOL_SOCKET, setsockopt,
+        };
+        let raw = SOCKET(sock.as_raw_socket() as usize);
+        let buf_bytes = 262_144i32.to_ne_bytes();
+        // DSCP EF (46 << 2 = 0xB8) signals WMM AC_VO low-latency voice/realtime queuing.
+        let dscp_ef = 0xB8i32.to_ne_bytes();
+        // SAFETY: `raw` is an open UDP socket for the lifetime of `sock`, and option slices are 4-byte `i32`s.
+        unsafe {
+            let _ = setsockopt(raw, SOL_SOCKET, SO_SNDBUF, Some(&buf_bytes));
+            let _ = setsockopt(raw, SOL_SOCKET, SO_RCVBUF, Some(&buf_bytes));
+            let _ = setsockopt(raw, IPPROTO_IP.0, IP_TOS, Some(&dscp_ef));
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = sock;
 }
 
 fn extract_remote_static(hs: &snow::HandshakeState) -> Result<[u8; 32], TransportError> {

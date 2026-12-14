@@ -43,6 +43,7 @@ pub struct SessionCoordinator {
     forwarding_active: bool,
     remote_controlling_us: bool,
     entered_at: Option<Instant>,
+    last_input_activity: Instant,
     return_grace: Duration,
     unified_alt_tab: bool,
 }
@@ -137,6 +138,7 @@ impl SessionCoordinator {
             forwarding_active: initial_forwarding,
             remote_controlling_us: false,
             entered_at: None,
+            last_input_activity: Instant::now(),
             return_grace: Duration::from_millis(120),
             unified_alt_tab: true,
         })
@@ -160,10 +162,31 @@ impl SessionCoordinator {
 
     pub fn set_forwarding_active(&mut self, active: bool) {
         if self.forwarding_active && !active {
-            self.release_remote_modifiers();
+            self.release_remote_modifiers_and_leave();
         }
         self.forwarding_active = active;
         self.capture.set_forwarding_active(active);
+    }
+
+    pub fn is_overlay_active(&self) -> bool {
+        self.switcher.overlay().active
+    }
+
+    pub fn idle_since_input(&self) -> Duration {
+        self.last_input_activity.elapsed()
+    }
+
+    pub fn set_mouse_scale(&mut self, dpi_scaling_enabled: bool, sensitivity_pct: u16) {
+        self.dpi_scaler.set_enabled(dpi_scaling_enabled);
+        self.dpi_scaler.set_sensitivity_pct(sensitivity_pct);
+    }
+
+    pub const fn is_dpi_scaling_enabled(&self) -> bool {
+        self.dpi_scaler.is_enabled()
+    }
+
+    pub const fn mouse_sensitivity_pct(&self) -> u16 {
+        self.dpi_scaler.sensitivity_pct()
     }
 
     pub fn is_forwarding_active(&self) -> bool {
@@ -402,6 +425,11 @@ impl SessionCoordinator {
         target_peer: PeerId,
         window_id: WindowId,
     ) -> FocusOutcome {
+        self.switcher.cancel_overlay();
+        self.capture.set_overlay_active(false);
+        self.emit_overlay_event(OverlayIpcEvent::Hide);
+        self.switcher.bump_window_mru(target_peer, window_id);
+
         if target_peer == self.switcher.local_peer_id() {
             let was_remote = self.forwarding_active;
             self.edge_detector.mark_returned();
@@ -458,10 +486,12 @@ impl SessionCoordinator {
                 match net_ev {
                     Ok(SessionEvent::FastDelta(dgram)) => {
                         let (dx, dy) = self.dpi_scaler.scale_delta(dgram.dx, dgram.dy);
-                        if dx != 0 || dy != 0 {
-                            self.emulation
+                        if (dx != 0 || dy != 0)
+                            && let Err(err) = self
+                                .emulation
                                 .emit(EmulatedInputEvent::MouseMoveDelta { dx, dy })
-                                .map_err(|e| format!("emulate delta: {e}"))?;
+                        {
+                            tracing::warn!(%err, "mouse delta skipped (UIPI or desktop state)");
                         }
                         if self.remote_controlling_us
                             && self
@@ -538,11 +568,13 @@ impl SessionCoordinator {
     fn handle_captured(&mut self, event: CapturedInputEvent) -> Result<(), String> {
         match event {
             CapturedInputEvent::MouseDelta { dx, dy } => {
+                self.last_input_activity = Instant::now();
                 if self.forwarding_active {
                     self.coalescer.push_delta(dx, dy);
                 }
             }
             CapturedInputEvent::MouseButton { button, pressed } => {
+                self.last_input_activity = Instant::now();
                 if self.forwarding_active {
                     let _ = self.pump.flush_now();
                     let _ = self
@@ -551,6 +583,7 @@ impl SessionCoordinator {
                 }
             }
             CapturedInputEvent::MouseWheel { delta_x, delta_y } => {
+                self.last_input_activity = Instant::now();
                 if self.forwarding_active {
                     let _ = self.pump.flush_now();
                     let _ = self
@@ -563,6 +596,7 @@ impl SessionCoordinator {
                 virtual_key,
                 pressed,
             } => {
+                self.last_input_activity = Instant::now();
                 if let Some(mod_key) = vk_to_modifier(virtual_key) {
                     self.outbound_modifiers.set_pressed(mod_key, pressed);
                 }
@@ -580,8 +614,9 @@ impl SessionCoordinator {
                 self.panic_reclaim();
             }
             CapturedInputEvent::OverlayTrigger => {
+                self.last_input_activity = Instant::now();
                 if self.forwarding_active {
-                    self.release_remote_modifiers();
+                    self.release_remote_modifiers_only();
                 }
                 // Cancel local OS menu-bar activation so releasing Alt leaves apps clean.
                 let _ = self.emulation.emit(EmulatedInputEvent::Key {
@@ -673,28 +708,37 @@ impl SessionCoordinator {
                 if let Some(mod_key) = vk_to_modifier(virtual_key) {
                     self.inbound_modifiers.set_pressed(mod_key, pressed);
                 }
-                self.emulation
-                    .emit(EmulatedInputEvent::Key {
-                        scan_code,
-                        virtual_key,
-                        pressed,
-                    })
-                    .map_err(|e| format!("emulate key: {e}"))?;
+                if let Err(err) = self.emulation.emit(EmulatedInputEvent::Key {
+                    scan_code,
+                    virtual_key,
+                    pressed,
+                }) {
+                    tracing::warn!(%err, virtual_key, "SendInput key skipped (UIPI or desktop state)");
+                }
             }
             ControlMessage::MouseButton { button, pressed } => {
-                self.emulation
+                if let Err(err) = self
+                    .emulation
                     .emit(EmulatedInputEvent::MouseButton { button, pressed })
-                    .map_err(|e| format!("emulate button: {e}"))?;
+                {
+                    tracing::warn!(%err, button, "SendInput mouse button skipped (UIPI or desktop state)");
+                }
             }
             ControlMessage::MouseWheel { delta_x, delta_y } => {
-                self.emulation
+                if let Err(err) = self
+                    .emulation
                     .emit(EmulatedInputEvent::MouseWheel { delta_x, delta_y })
-                    .map_err(|e| format!("emulate wheel: {e}"))?;
+                {
+                    tracing::warn!(%err, "SendInput mouse wheel skipped (UIPI or desktop state)");
+                }
             }
             ControlMessage::ScreenEdgeEnter { x, y } => {
-                self.emulation
+                if let Err(err) = self
+                    .emulation
                     .emit(EmulatedInputEvent::MouseMoveAbs { x, y })
-                    .map_err(|e| format!("warp cursor on screen edge enter: {e}"))?;
+                {
+                    tracing::warn!(%err, "warp cursor on screen edge enter skipped (UIPI)");
+                }
                 self.forwarding_active = false;
                 self.capture.set_forwarding_active(false);
                 self.remote_controlling_us = true;
@@ -712,9 +756,12 @@ impl SessionCoordinator {
                 self.remote_controlling_us = false;
                 self.entered_at = None;
                 self.edge_detector.mark_returned();
-                self.emulation
+                if let Err(err) = self
+                    .emulation
                     .emit(EmulatedInputEvent::MouseMoveAbs { x, y })
-                    .map_err(|e| format!("warp cursor on screen edge return: {e}"))?;
+                {
+                    tracing::warn!(%err, "warp cursor on screen edge return skipped (UIPI)");
+                }
             }
             ControlMessage::MonitorTopologySync { peer_id, monitors } => {
                 let effective_peer = if peer_id == PeerId::from_bytes([0u8; 32]) {
@@ -801,10 +848,12 @@ impl SessionCoordinator {
                 if warp_cursor {
                     let target_pos = center
                         .or_else(|| self.topology.primary_center(self.switcher.local_peer_id()));
-                    if let Some((cx, cy)) = target_pos {
-                        self.emulation
+                    if let Some((cx, cy)) = target_pos
+                        && let Err(err) = self
+                            .emulation
                             .emit(EmulatedInputEvent::MouseMoveAbs { x: cx, y: cy })
-                            .map_err(|e| format!("warp cursor to focused window: {e}"))?;
+                    {
+                        tracing::warn!(%err, "warp cursor to focused window skipped (UIPI)");
                     }
                 }
                 let _ = self
@@ -829,7 +878,7 @@ impl SessionCoordinator {
         Ok(())
     }
 
-    fn release_remote_modifiers(&mut self) {
+    fn release_remote_modifiers_only(&mut self) {
         let held = self.outbound_modifiers.drain_all_held();
         for key in held {
             let vk = modifier_to_vk(key);
@@ -839,6 +888,10 @@ impl SessionCoordinator {
                 pressed: false,
             });
         }
+    }
+
+    fn release_remote_modifiers_and_leave(&mut self) {
+        self.release_remote_modifiers_only();
         let _ = self.session.send_control(ControlMessage::ScreenEdgeLeave);
     }
 

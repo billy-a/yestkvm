@@ -216,6 +216,77 @@ mod tests {
         let mut down = DpiDeltaScaler::new(DpiScale(200), DpiScale(100));
         assert_eq!(down.scale_delta(1, -1), (0, 0));
         assert_eq!(down.scale_delta(1, -1), (1, -1));
+
+        let mut unscaled = DpiDeltaScaler::new(DpiScale(150), DpiScale(100));
+        unscaled.set_enabled(false);
+        assert_eq!(unscaled.scale_delta(7, -5), (7, -5));
+        unscaled.set_sensitivity_pct(75);
+        assert_eq!(unscaled.scale_delta(4, -8), (3, -6));
+        unscaled.set_sensitivity_pct(125);
+        assert_eq!(unscaled.scale_delta(4, 4), (5, 5));
+    }
+
+    #[test]
+    fn overlay_update_metadata_in_place_preserves_order_and_selection() {
+        let p1 = peer(1);
+        let p2 = peer(2);
+        let mut agg = UnifiedWindowAggregator::new();
+        agg.replace_peer_windows(
+            p1,
+            vec![WindowInfo {
+                peer_id: p1,
+                peer_name: "PC-1".into(),
+                window_id: WindowId(1),
+                app_name: "Terminal".into(),
+                title: "Initial".into(),
+                icon_hash: None,
+                thumbnail_hash: None,
+                is_elevated: false,
+                last_active_ms: 500,
+            }],
+        );
+        agg.replace_peer_windows(
+            p2,
+            vec![WindowInfo {
+                peer_id: p2,
+                peer_name: "PC-2".into(),
+                window_id: WindowId(2),
+                app_name: "Chrome".into(),
+                title: "Remote".into(),
+                icon_hash: None,
+                thumbnail_hash: None,
+                is_elevated: false,
+                last_active_ms: 200,
+            }],
+        );
+
+        let mut overlay = OverlaySessionState::new();
+        overlay.open(&agg);
+        assert_eq!(overlay.selected_index, 1);
+        assert_eq!(overlay.visible_windows[0].window_id, WindowId(1));
+
+        // Flip MRU timestamps in background aggregator + attach thumbnail/title update.
+        let thumb = [0xABu8; 32];
+        agg.replace_peer_windows(
+            p2,
+            vec![WindowInfo {
+                peer_id: p2,
+                peer_name: "PC-2".into(),
+                window_id: WindowId(2),
+                app_name: "Chrome".into(),
+                title: "Updated Title".into(),
+                icon_hash: None,
+                thumbnail_hash: Some(thumb),
+                is_elevated: false,
+                last_active_ms: 9999,
+            }],
+        );
+
+        overlay.update_metadata_in_place(&agg);
+        assert_eq!(overlay.selected_index, 1);
+        assert_eq!(overlay.visible_windows[0].window_id, WindowId(1));
+        assert_eq!(overlay.visible_windows[1].title, "Updated Title");
+        assert_eq!(overlay.visible_windows[1].thumbnail_hash, Some(thumb));
     }
 
     #[test]

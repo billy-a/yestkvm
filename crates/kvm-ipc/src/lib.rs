@@ -81,6 +81,10 @@ pub enum OverlayIpcEvent {
     Hide,
 }
 
+const fn default_sensitivity_pct() -> u16 {
+    100
+}
+
 /// Snapshot of active daemon runtime settings for tray/settings UI and CLI.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct DaemonConfigSummary {
@@ -90,6 +94,10 @@ pub struct DaemonConfigSummary {
     pub clipboard_enabled: bool,
     pub unified_alt_tab: bool,
     pub network_profile: String,
+    #[serde(default)]
+    pub dpi_scaling_enabled: bool,
+    #[serde(default = "default_sensitivity_pct")]
+    pub mouse_sensitivity_pct: u16,
 }
 
 /// Monitor rectangle owned by a specific peer.
@@ -151,6 +159,10 @@ pub struct SetupStateSnapshot {
     pub network_profile: String,
     pub clipboard_enabled: bool,
     pub unified_alt_tab: bool,
+    #[serde(default)]
+    pub dpi_scaling_enabled: bool,
+    #[serde(default = "default_sensitivity_pct")]
+    pub mouse_sensitivity_pct: u16,
     pub connection_status: String,
     pub connected_peer: Option<PeerSummary>,
     pub pending_pairing: Option<PendingPairingInfo>,
@@ -179,6 +191,11 @@ pub enum IpcRequest {
     SetUnifiedAltTab {
         enabled: bool,
     },
+    SetMouseScale {
+        dpi_scaling_enabled: bool,
+        sensitivity_pct: u16,
+    },
+    Shutdown,
     ListWindows {
         filter: String,
     },
@@ -324,6 +341,11 @@ mod tests {
             IpcRequest::PanicReclaim,
             IpcRequest::ShowMainWindow,
             IpcRequest::SetUnifiedAltTab { enabled: false },
+            IpcRequest::SetMouseScale {
+                dpi_scaling_enabled: false,
+                sensitivity_pct: 75,
+            },
+            IpcRequest::Shutdown,
             IpcRequest::ConnectPeer {
                 endpoint: "192.168.1.50:24800".into(),
             },
@@ -347,6 +369,8 @@ mod tests {
             network_profile: "Private".into(),
             clipboard_enabled: true,
             unified_alt_tab: false,
+            dpi_scaling_enabled: false,
+            mouse_sensitivity_pct: 100,
             connection_status: "Ready".into(),
             connected_peer: None,
             pending_pairing: Some(PendingPairingInfo {

@@ -17,7 +17,7 @@ use slint::{
     SharedString, VecModel,
 };
 use std::collections::HashMap;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -32,6 +32,10 @@ enum UiCommand {
     PanicReclaim,
     SetClipboardEnabled(bool),
     SetUnifiedAltTab(bool),
+    SetMouseScale {
+        dpi_scaling_enabled: bool,
+        sensitivity_pct: u16,
+    },
     ConnectPeer(String),
     DisconnectPeer,
     RespondPairing {
@@ -237,6 +241,81 @@ async fn wait_for_ipc_ready() -> Result<(), String> {
     Err("Starting background KVM engine...".into())
 }
 
+struct IsolatedDaemonGuard {
+    child: Option<Child>,
+    #[cfg(target_os = "windows")]
+    _job: Option<win32_overlay::ChildJobGuard>,
+}
+
+impl IsolatedDaemonGuard {
+    fn stop(&mut self) {
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            rt.block_on(async {
+                if let Ok(Ok(mut client)) = tokio::time::timeout(
+                    Duration::from_millis(150),
+                    IpcClient::connect(DEFAULT_IPC_ENDPOINT),
+                )
+                .await
+                {
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(250),
+                        client.request(&IpcRequest::Shutdown),
+                    )
+                    .await;
+                }
+            });
+        }
+        for _ in 0..15 {
+            if let Ok(Some(_)) = child.try_wait() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+impl Drop for IsolatedDaemonGuard {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Spawns `yestkvm.exe --daemon --parent-pid <pid>` in a separate OS process so the
+/// Win32 `WH_KEYBOARD_LL` + mouse Raw Input hooks are completely isolated from Slint/`winit`
+/// message loops while distributing only one portable `.exe`.
+fn spawn_isolated_daemon_child() -> Result<IsolatedDaemonGuard, String> {
+    let exe = std::env::current_exe().map_err(|e| format!("resolve current exe path: {e}"))?;
+    let mut cmd = Command::new(&exe);
+    cmd.args(["--daemon", "--parent-pid", &std::process::id().to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("spawn isolated daemon {}: {e}", exe.display()))?;
+    #[cfg(target_os = "windows")]
+    let job = win32_overlay::create_kill_on_close_job(&child);
+    Ok(IsolatedDaemonGuard {
+        child: Some(child),
+        #[cfg(target_os = "windows")]
+        _job: job,
+    })
+}
+
 fn open_system_network_settings() {
     #[cfg(windows)]
     {
@@ -440,6 +519,8 @@ fn apply_setup_snapshot(
     s.set_ports_text(format!("TCP {} / UDP {}", snap.listen_port, snap.udp_port).into());
     s.set_clipboard_enabled(snap.clipboard_enabled);
     s.set_unified_alt_tab(snap.unified_alt_tab);
+    s.set_dpi_scaling_enabled(snap.dpi_scaling_enabled);
+    s.set_mouse_sensitivity_pct(i32::from(snap.mouse_sensitivity_pct));
     s.set_has_connected_peer(has_peer);
 
     s.set_diag_rtt_text(rtt_text.into());
@@ -755,6 +836,41 @@ async fn send_ipc_command(
                 });
             }
         }
+        UiCommand::SetMouseScale {
+            dpi_scaling_enabled,
+            sensitivity_pct,
+        } => {
+            if let Ok(mut client) = IpcClient::connect(DEFAULT_IPC_ENDPOINT).await
+                && let Ok(IpcResponse::Config(cfg)) = client
+                    .request(&IpcRequest::SetMouseScale {
+                        dpi_scaling_enabled,
+                        sensitivity_pct,
+                    })
+                    .await
+            {
+                let weak_s = weak_settings.clone();
+                let cache_ref = Arc::clone(cache);
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Ok(mut guard) = cache_ref.lock() {
+                        guard.banner_expires_at =
+                            Some(std::time::Instant::now() + std::time::Duration::from_secs(4));
+                    }
+                    if let Some(s) = weak_s.upgrade() {
+                        s.set_dpi_scaling_enabled(cfg.dpi_scaling_enabled);
+                        s.set_mouse_sensitivity_pct(i32::from(cfg.mouse_sensitivity_pct));
+                        s.set_banner_is_error(false);
+                        s.set_banner_message(
+                            format!(
+                                "Pointer speed: {}% • Auto DPI: {} (saved).",
+                                cfg.mouse_sensitivity_pct,
+                                if cfg.dpi_scaling_enabled { "ON" } else { "OFF" }
+                            )
+                            .into(),
+                        );
+                    }
+                });
+            }
+        }
         UiCommand::ConnectPeer(endpoint) => match IpcClient::connect(DEFAULT_IPC_ENDPOINT).await {
             Ok(mut client) => match client.request(&IpcRequest::ConnectPeer { endpoint }).await {
                 Ok(IpcResponse::Ok { message }) => {
@@ -1037,13 +1153,15 @@ fn main() {
         LaunchMode::Daemon(daemon_args) => {
             match kvm_daemon::runtime::DaemonArgs::parse_from(daemon_args) {
                 Ok(cfg) => {
-                    #[cfg(target_os = "windows")]
-                    win32_overlay::attach_parent_console_if_present();
                     if cfg.version {
+                        #[cfg(target_os = "windows")]
+                        win32_overlay::attach_parent_console_if_present();
                         println!("yestkvm-daemon {VERSION}");
                         return;
                     }
                     if cfg.check {
+                        #[cfg(target_os = "windows")]
+                        win32_overlay::attach_parent_console_if_present();
                         match kvm_daemon::runtime::verify_self_check() {
                             Ok(count) => {
                                 println!("yestkvm-daemon {VERSION} self-check ok (windows={count})")
@@ -1089,34 +1207,20 @@ fn main() {
     if matches!(existing_instance.as_deref(), Some("shown")) {
         return;
     }
-    let mut embedded_daemon = if existing_instance.is_none() {
-        Some(kvm_daemon::runtime::spawn_embedded_daemon(
-            kvm_daemon::runtime::DaemonArgs::default(),
-        ))
+    let (mut isolated_daemon, daemon_spawn_err) = if existing_instance.is_none() {
+        match spawn_isolated_daemon_child() {
+            Ok(guard) => (Some(guard), None),
+            Err(err) => (None, Some(err)),
+        }
     } else {
-        None
+        (None, None)
     };
 
     #[cfg(target_os = "windows")]
     win32_overlay::enable_per_monitor_dpi_awareness();
 
-    // Pre-warm hidden overlay window off-screen so Alt+Tab popups render in <16 ms with zero flash.
-    let overlay = UnifiedOverlay::new().expect("initialize Slint UnifiedOverlay window");
-    overlay
-        .window()
-        .set_position(slint::PhysicalPosition::new(-32000, -32000));
-    let _ = overlay.show();
-
-    #[cfg(target_os = "windows")]
-    let native_hwnd = win32_overlay::extract_hwnd(overlay.window());
-    #[cfg(target_os = "windows")]
-    if let Some(hwnd) = native_hwnd {
-        win32_overlay::configure_non_activating_overlay(hwnd);
-        win32_overlay::hide_overlay(hwnd);
-    }
-    #[cfg(not(target_os = "windows"))]
-    let _ = overlay.hide();
-
+    // Create SettingsWindow first so Windows treats "yestkvm — Setup & Control Center"
+    // as the primary window rather than the hidden Alt+Tab overlay.
     let settings_visible = Arc::new(AtomicBool::new(!start_minimized));
     let settings = SettingsWindow::new().expect("initialize Slint SettingsWindow");
     settings.window().on_close_requested({
@@ -1137,6 +1241,23 @@ fn main() {
     if let Some(hwnd) = win32_overlay::extract_hwnd(settings.window()) {
         win32_overlay::apply_dark_titlebar(hwnd);
     }
+
+    // Pre-warm hidden overlay window off-screen so Alt+Tab popups render in <16 ms with zero flash.
+    let overlay = UnifiedOverlay::new().expect("initialize Slint UnifiedOverlay window");
+    overlay
+        .window()
+        .set_position(slint::PhysicalPosition::new(-32000, -32000));
+    let _ = overlay.show();
+
+    #[cfg(target_os = "windows")]
+    let native_hwnd = win32_overlay::extract_hwnd(overlay.window());
+    #[cfg(target_os = "windows")]
+    if let Some(hwnd) = native_hwnd {
+        win32_overlay::configure_non_activating_overlay(hwnd);
+        win32_overlay::hide_overlay(hwnd);
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = overlay.hide();
 
     let tray_handle = match tray::TrayHandle::create() {
         Ok(handle) => Some(handle),
@@ -1165,7 +1286,9 @@ fn main() {
                 .build()
                 .expect("build UI command runtime");
             rt.block_on(async move {
-                if let Err(msg) = wait_for_ipc_ready().await {
+                if let Some(err_msg) = daemon_spawn_err {
+                    set_settings_banner(&cmd_thread_settings, &cmd_thread_cache, err_msg, true);
+                } else if let Err(msg) = wait_for_ipc_ready().await {
                     set_settings_banner(&cmd_thread_settings, &cmd_thread_cache, msg, false);
                 }
                 let _ = initial_cmd_tx.send(UiCommand::RefreshSetupState);
@@ -1383,6 +1506,18 @@ fn main() {
         let tx = cmd_tx.clone();
         move |enabled| {
             let _ = tx.send(UiCommand::SetUnifiedAltTab(enabled));
+            let _ = tx.send(UiCommand::RefreshSetupState);
+        }
+    });
+
+    settings.on_set_mouse_scale({
+        let tx = cmd_tx.clone();
+        move |dpi_scaling_enabled, sensitivity_pct| {
+            let pct = sensitivity_pct.clamp(25, 300) as u16;
+            let _ = tx.send(UiCommand::SetMouseScale {
+                dpi_scaling_enabled,
+                sensitivity_pct: pct,
+            });
             let _ = tx.send(UiCommand::RefreshSetupState);
         }
     });
@@ -1641,7 +1776,7 @@ fn main() {
     slint::run_event_loop_until_quit().expect("run Slint event loop");
     drop(tray_timer);
     drop(poll_timer);
-    if let Some(mut daemon) = embedded_daemon.take() {
+    if let Some(mut daemon) = isolated_daemon.take() {
         daemon.stop();
     }
 }

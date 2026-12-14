@@ -11,8 +11,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
     MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN,
     MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN,
-    MOUSEEVENTF_XUP, MOUSEINPUT, SendInput, VIRTUAL_KEY, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN,
-    VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN,
+    MOUSEEVENTF_XUP, MOUSEINPUT, SendInput, VIRTUAL_KEY, VK_APPS, VK_DELETE, VK_DIVIDE, VK_DOWN,
+    VK_END, VK_HOME, VK_INSERT, VK_LCONTROL, VK_LEFT, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_NEXT,
+    VK_NUMLOCK, VK_PRIOR, VK_RCONTROL, VK_RIGHT, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SNAPSHOT, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
@@ -144,29 +145,66 @@ pub fn build_mouse_wheel_inputs(delta_x: i32, delta_y: i32) -> Vec<INPUT> {
     out
 }
 
-/// Builds a keyboard `SendInput` event using hardware scancode when present, with VK fallback.
+/// Returns `true` when `vk` identifies an extended Win32 virtual key requiring `KEYEVENTF_EXTENDEDKEY`.
+pub fn is_extended_vk(vk: u32) -> bool {
+    matches!(
+        VIRTUAL_KEY(vk as u16),
+        VK_LWIN
+            | VK_RWIN
+            | VK_APPS
+            | VK_RMENU
+            | VK_RCONTROL
+            | VK_INSERT
+            | VK_DELETE
+            | VK_HOME
+            | VK_END
+            | VK_PRIOR
+            | VK_NEXT
+            | VK_LEFT
+            | VK_RIGHT
+            | VK_UP
+            | VK_DOWN
+            | VK_DIVIDE
+            | VK_NUMLOCK
+            | VK_SNAPSHOT
+    )
+}
+
+/// Builds a keyboard `SendInput` event using hardware scancode when present, with VK fallback
+/// and explicit virtual-key + `KEYEVENTF_EXTENDEDKEY` emission for `VK_LWIN` / `VK_RWIN`.
 pub fn build_key_input(scan_code: u32, virtual_key: u32, pressed: bool) -> INPUT {
     let mut flags = KEYBD_EVENT_FLAGS(0);
     if !pressed {
         flags |= KEYEVENTF_KEYUP;
     }
-    if scan_code != 0 {
-        flags |= KEYEVENTF_SCANCODE;
-    }
-    if (scan_code & 0xE000) != 0 {
+
+    let is_win_key = virtual_key == u32::from(VK_LWIN.0) || virtual_key == u32::from(VK_RWIN.0);
+    let (wvk, wscan) = if is_win_key {
         flags |= KEYEVENTF_EXTENDEDKEY;
-    }
+        (VIRTUAL_KEY(virtual_key as u16), (scan_code & 0xFF) as u16)
+    } else {
+        if scan_code != 0 {
+            flags |= KEYEVENTF_SCANCODE;
+        }
+        if (scan_code & 0xE000) != 0 || is_extended_vk(virtual_key) {
+            flags |= KEYEVENTF_EXTENDEDKEY;
+        }
+        (
+            if scan_code == 0 {
+                VIRTUAL_KEY(virtual_key as u16)
+            } else {
+                VIRTUAL_KEY(0)
+            },
+            (scan_code & 0xFF) as u16,
+        )
+    };
 
     INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
             ki: KEYBDINPUT {
-                wVk: if scan_code == 0 {
-                    VIRTUAL_KEY(virtual_key as u16)
-                } else {
-                    VIRTUAL_KEY(0)
-                },
-                wScan: (scan_code & 0xFF) as u16,
+                wVk: wvk,
+                wScan: wscan,
                 dwFlags: flags,
                 time: 0,
                 dwExtraInfo: YESTKVM_INJECT_TAG,
@@ -190,7 +228,13 @@ pub fn build_modifier_release_inputs(held: &[ModifierKey]) -> Vec<INPUT> {
                 ModifierKey::RightMeta => VK_RWIN,
             };
             let mut flags = KEYEVENTF_KEYUP;
-            if matches!(key, ModifierKey::RightAlt | ModifierKey::RightCtrl) {
+            if matches!(
+                key,
+                ModifierKey::RightAlt
+                    | ModifierKey::RightCtrl
+                    | ModifierKey::LeftMeta
+                    | ModifierKey::RightMeta
+            ) {
                 flags |= KEYEVENTF_EXTENDEDKEY;
             }
             INPUT {
@@ -297,6 +341,42 @@ mod tests {
             assert_eq!(rels[1].Anonymous.ki.wVk, VK_RCONTROL);
             assert!((rels[1].Anonymous.ki.dwFlags.0 & KEYEVENTF_KEYUP.0) != 0);
             assert!((rels[1].Anonymous.ki.dwFlags.0 & KEYEVENTF_EXTENDEDKEY.0) != 0);
+        }
+    }
+
+    #[test]
+    fn build_key_input_handles_windows_key_and_extended_keys() {
+        let lwin = build_key_input(0xE05B, u32::from(VK_LWIN.0), true);
+        let rwin = build_key_input(0x5C, u32::from(VK_RWIN.0), false);
+        let up = build_key_input(0xE048, u32::from(VK_UP.0), true);
+        let del = build_key_input(0, u32::from(VK_DELETE.0), true);
+        let meta_rel = build_modifier_release_inputs(&[ModifierKey::LeftMeta]);
+
+        // SAFETY: Reading `INPUT` union fields constructed immediately above.
+        unsafe {
+            assert_eq!(lwin.Anonymous.ki.wVk, VK_LWIN);
+            assert_eq!(lwin.Anonymous.ki.dwExtraInfo, YESTKVM_INJECT_TAG);
+            assert!((lwin.Anonymous.ki.dwFlags.0 & KEYEVENTF_EXTENDEDKEY.0) != 0);
+            assert_eq!(lwin.Anonymous.ki.dwFlags.0 & KEYEVENTF_SCANCODE.0, 0);
+
+            assert_eq!(rwin.Anonymous.ki.wVk, VK_RWIN);
+            assert!((rwin.Anonymous.ki.dwFlags.0 & KEYEVENTF_EXTENDEDKEY.0) != 0);
+            assert!((rwin.Anonymous.ki.dwFlags.0 & KEYEVENTF_KEYUP.0) != 0);
+            assert_eq!(rwin.Anonymous.ki.dwFlags.0 & KEYEVENTF_SCANCODE.0, 0);
+
+            assert_eq!(up.Anonymous.ki.wVk, VIRTUAL_KEY(0));
+            assert_eq!(up.Anonymous.ki.wScan, 0x48);
+            assert!((up.Anonymous.ki.dwFlags.0 & KEYEVENTF_SCANCODE.0) != 0);
+            assert!((up.Anonymous.ki.dwFlags.0 & KEYEVENTF_EXTENDEDKEY.0) != 0);
+
+            assert_eq!(del.Anonymous.ki.wVk, VK_DELETE);
+            assert!((del.Anonymous.ki.dwFlags.0 & KEYEVENTF_EXTENDEDKEY.0) != 0);
+            assert_eq!(del.Anonymous.ki.dwExtraInfo, YESTKVM_INJECT_TAG);
+
+            assert_eq!(meta_rel.len(), 1);
+            assert_eq!(meta_rel[0].Anonymous.ki.wVk, VK_LWIN);
+            assert!((meta_rel[0].Anonymous.ki.dwFlags.0 & KEYEVENTF_EXTENDEDKEY.0) != 0);
+            assert!((meta_rel[0].Anonymous.ki.dwFlags.0 & KEYEVENTF_KEYUP.0) != 0);
         }
     }
 }

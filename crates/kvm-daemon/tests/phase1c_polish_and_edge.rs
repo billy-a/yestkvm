@@ -396,6 +396,8 @@ async fn local_ipc_serves_config_monitors_clipboard_and_manual_peer_roundtrip() 
                     clipboard_enabled,
                     unified_alt_tab: false,
                     network_profile: "Private".into(),
+                    dpi_scaling_enabled: false,
+                    mouse_sensitivity_pct: 100,
                 }),
                 IpcRequest::SetClipboardEnabled { enabled } => {
                     clipboard_enabled = enabled;
@@ -406,6 +408,8 @@ async fn local_ipc_serves_config_monitors_clipboard_and_manual_peer_roundtrip() 
                         clipboard_enabled,
                         unified_alt_tab: false,
                         network_profile: "Private".into(),
+                        dpi_scaling_enabled: false,
+                        mouse_sensitivity_pct: 100,
                     })
                 }
                 IpcRequest::ListMonitors => IpcResponse::Monitors {
@@ -615,6 +619,8 @@ async fn setup_center_ipc_roundtrips_state_connect_pairing_and_disconnect() {
                         network_profile: "Private".into(),
                         clipboard_enabled: true,
                         unified_alt_tab: false,
+                        dpi_scaling_enabled: false,
+                        mouse_sensitivity_pct: 100,
                         connection_status: status.clone(),
                         connected_peer: None,
                         pending_pairing: pending.clone(),

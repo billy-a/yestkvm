@@ -43,6 +43,10 @@ const fn default_true() -> bool {
     true
 }
 
+const fn default_sensitivity_pct() -> u16 {
+    100
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct PersistedPrefs {
     #[serde(default = "default_true")]
@@ -51,6 +55,10 @@ struct PersistedPrefs {
     clipboard_enabled: bool,
     #[serde(default)]
     preferred_edge: Option<ScreenEdge>,
+    #[serde(default)]
+    dpi_scaling_enabled: bool,
+    #[serde(default = "default_sensitivity_pct")]
+    mouse_sensitivity_pct: u16,
 }
 
 impl Default for PersistedPrefs {
@@ -59,6 +67,8 @@ impl Default for PersistedPrefs {
             unified_alt_tab: true,
             clipboard_enabled: true,
             preferred_edge: None,
+            dpi_scaling_enabled: false,
+            mouse_sensitivity_pct: 100,
         }
     }
 }
@@ -143,6 +153,7 @@ pub struct DaemonArgs {
     pub forward: bool,
     pub clipboard_enabled: Option<bool>,
     pub unified_alt_tab: Option<bool>,
+    pub parent_pid: Option<u32>,
 }
 
 impl Default for DaemonArgs {
@@ -159,6 +170,7 @@ impl Default for DaemonArgs {
             forward: false,
             clipboard_enabled: None,
             unified_alt_tab: None,
+            parent_pid: None,
         }
     }
 }
@@ -196,6 +208,13 @@ impl DaemonArgs {
                 "--connect" => {
                     let raw = args.next().ok_or("--connect requires <ip:port>")?;
                     cfg.connect = Some(raw.parse().map_err(|_| format!("invalid addr: {raw}"))?);
+                }
+                "--parent-pid" => {
+                    let raw = args.next().ok_or("--parent-pid requires a PID")?;
+                    cfg.parent_pid = Some(
+                        raw.parse()
+                            .map_err(|_| format!("invalid parent pid: {raw}"))?,
+                    );
                 }
                 other => return Err(format!("unknown argument: {other}")),
             }
@@ -534,6 +553,11 @@ enum DaemonCommand {
         enabled: bool,
         reply: oneshot::Sender<DaemonConfigSummary>,
     },
+    SetMouseScale {
+        dpi_scaling_enabled: bool,
+        sensitivity_pct: u16,
+        reply: oneshot::Sender<DaemonConfigSummary>,
+    },
     SetMonitorLink {
         link: MonitorLink,
         reply: oneshot::Sender<()>,
@@ -578,6 +602,8 @@ struct IpcSnapshotState {
     preferred_edge: Option<ScreenEdge>,
     ephemeral: bool,
     standby_image_cache: ImageCacheMap,
+    last_connected_addr: Option<SocketAddr>,
+    user_disconnected: bool,
     cmd_tx: Option<mpsc::Sender<DaemonCommand>>,
     standby_tx: Option<mpsc::Sender<StandbyCommand>>,
 }
@@ -609,6 +635,8 @@ impl IpcSnapshotState {
             preferred_edge,
             ephemeral,
             standby_image_cache: Arc::new(Mutex::new(HashMap::new())),
+            last_connected_addr: None,
+            user_disconnected: false,
             cmd_tx: None,
             standby_tx: None,
         }
@@ -624,6 +652,8 @@ fn persist_state_prefs(state_ref: &Arc<Mutex<IpcSnapshotState>>) {
                 unified_alt_tab: guard.config.unified_alt_tab,
                 clipboard_enabled: guard.config.clipboard_enabled,
                 preferred_edge: guard.preferred_edge,
+                dpi_scaling_enabled: guard.config.dpi_scaling_enabled,
+                mouse_sensitivity_pct: guard.config.mouse_sensitivity_pct,
             },
         )
     };
@@ -689,6 +719,8 @@ fn build_setup_state(state: &IpcSnapshotState, store: &dyn SecretStore) -> Setup
         network_profile: state.config.network_profile.clone(),
         clipboard_enabled: state.config.clipboard_enabled,
         unified_alt_tab: state.config.unified_alt_tab,
+        dpi_scaling_enabled: state.config.dpi_scaling_enabled,
+        mouse_sensitivity_pct: state.config.mouse_sensitivity_pct,
         connection_status: state.connection_status.clone(),
         connected_peer,
         pending_pairing: state.pending_pairing.as_ref().map(|p| p.info.clone()),
@@ -705,6 +737,8 @@ fn spawn_local_ipc_server(
     ipc_state: Arc<Mutex<IpcSnapshotState>>,
     store: Arc<Mutex<Box<dyn SecretStore>>>,
     overlay_bcast: broadcast::Sender<OverlayIpcEvent>,
+    shutdown_flag: Arc<AtomicBool>,
+    shutdown: Arc<Notify>,
 ) {
     tokio::spawn(async move {
         let mut server = match IpcServer::bind(DEFAULT_IPC_ENDPOINT) {
@@ -726,6 +760,8 @@ fn spawn_local_ipc_server(
                     let store_ref = Arc::clone(&store);
                     let overlay_tx_bcast = overlay_bcast.clone();
                     let mut overlay_rx = overlay_bcast.subscribe();
+                    let shutdown_flag_srv = Arc::clone(&shutdown_flag);
+                    let shutdown_srv = Arc::clone(&shutdown);
                     tokio::spawn(async move {
                         loop {
                             match conn.recv::<IpcRequest>().await {
@@ -865,7 +901,11 @@ fn spawn_local_ipc_server(
                                 }
                                 Ok(IpcRequest::DisconnectPeer) => {
                                     let cmd_tx = {
-                                        state_ref.lock().expect("ipc snapshot mutex").cmd_tx.clone()
+                                        let mut guard =
+                                            state_ref.lock().expect("ipc snapshot mutex");
+                                        guard.user_disconnected = true;
+                                        guard.last_connected_addr = None;
+                                        guard.cmd_tx.clone()
                                     };
                                     if let Some(tx) = cmd_tx {
                                         let _ = tx.send(DaemonCommand::Disconnect).await;
@@ -977,6 +1017,46 @@ fn spawn_local_ipc_server(
                                         }
                                     }
                                     let _ = conn.send(&IpcResponse::Config(cfg)).await;
+                                }
+                                Ok(IpcRequest::SetMouseScale {
+                                    dpi_scaling_enabled,
+                                    sensitivity_pct,
+                                }) => {
+                                    let clamped = sensitivity_pct.clamp(25, 300);
+                                    let (cmd_tx, cfg) = {
+                                        let mut guard =
+                                            state_ref.lock().expect("ipc snapshot mutex");
+                                        guard.config.dpi_scaling_enabled = dpi_scaling_enabled;
+                                        guard.config.mouse_sensitivity_pct = clamped;
+                                        (guard.cmd_tx.clone(), guard.config.clone())
+                                    };
+                                    persist_state_prefs(&state_ref);
+                                    if let Some(tx) = cmd_tx {
+                                        let (reply_tx, reply_rx) = oneshot::channel();
+                                        if tx
+                                            .send(DaemonCommand::SetMouseScale {
+                                                dpi_scaling_enabled,
+                                                sensitivity_pct: clamped,
+                                                reply: reply_tx,
+                                            })
+                                            .await
+                                            .is_ok()
+                                            && let Ok(updated) = reply_rx.await
+                                        {
+                                            let _ = conn.send(&IpcResponse::Config(updated)).await;
+                                            continue;
+                                        }
+                                    }
+                                    let _ = conn.send(&IpcResponse::Config(cfg)).await;
+                                }
+                                Ok(IpcRequest::Shutdown) => {
+                                    shutdown_flag_srv.store(true, Ordering::Release);
+                                    shutdown_srv.notify_waiters();
+                                    let _ = conn
+                                        .send(&IpcResponse::Ok {
+                                            message: "shutting down".into(),
+                                        })
+                                        .await;
                                 }
                                 Ok(IpcRequest::ListWindows { filter }) => {
                                     let (
@@ -1197,12 +1277,18 @@ fn spawn_local_ipc_server(
                                         PinnedPeerStore::remove_peer(guard.as_mut(), &peer_id)
                                     };
                                     let resp = match removed {
-                                        Ok(true) => IpcResponse::Ok {
-                                            message: format!(
-                                                "unpaired peer {}",
-                                                peer_id.short_hex()
-                                            ),
-                                        },
+                                        Ok(true) => {
+                                            let mut guard =
+                                                state_ref.lock().expect("ipc snapshot mutex");
+                                            guard.user_disconnected = true;
+                                            guard.last_connected_addr = None;
+                                            IpcResponse::Ok {
+                                                message: format!(
+                                                    "unpaired peer {}",
+                                                    peer_id.short_hex()
+                                                ),
+                                            }
+                                        }
                                         Ok(false) => IpcResponse::Error(format!(
                                             "peer {} not found in keystore",
                                             peer_id.short_hex()
@@ -1322,6 +1408,8 @@ async fn async_main(args: DaemonArgs, shutdown_flag: Arc<AtomicBool>, shutdown: 
         clipboard_enabled: effective_clipboard,
         unified_alt_tab: effective_unified,
         network_profile: format!("{profile:?}"),
+        dpi_scaling_enabled: prefs.dpi_scaling_enabled,
+        mouse_sensitivity_pct: prefs.mouse_sensitivity_pct.clamp(25, 300),
     };
     let mut initial_state = IpcSnapshotState::new(
         local_peer_id,
@@ -1348,6 +1436,8 @@ async fn async_main(args: DaemonArgs, shutdown_flag: Arc<AtomicBool>, shutdown: 
         Arc::clone(&ipc_state),
         Arc::clone(&store),
         overlay_bcast_tx.clone(),
+        Arc::clone(&shutdown_flag),
+        Arc::clone(&shutdown),
     );
 
     let (overlay_tx, overlay_rx) = flume::unbounded::<OverlayIpcEvent>();
@@ -1491,10 +1581,33 @@ async fn async_main(args: DaemonArgs, shutdown_flag: Arc<AtomicBool>, shutdown: 
                 "Ready — Select a discovered PC or accept an incoming request".into();
         }
 
+        let mut reconnect_backoff = Duration::from_secs(2);
+        let mut next_reconnect_at: Option<tokio::time::Instant> = None;
+
         loop {
             if shutdown_flag.load(Ordering::Acquire) {
                 break;
             }
+            let reconnect_target = {
+                let guard = ipc_state.lock().expect("ipc snapshot mutex");
+                (!guard.user_disconnected)
+                    .then_some(guard.last_connected_addr)
+                    .flatten()
+            };
+            if let Some(addr) = reconnect_target {
+                if next_reconnect_at.is_none() {
+                    next_reconnect_at = Some(tokio::time::Instant::now() + reconnect_backoff);
+                    let mut guard = ipc_state.lock().expect("ipc snapshot mutex");
+                    guard.connection_status = format!(
+                        "Reconnecting to {addr} in {}s...",
+                        reconnect_backoff.as_secs()
+                    );
+                }
+            } else {
+                next_reconnect_at = None;
+                reconnect_backoff = Duration::from_secs(2);
+            }
+
             let session_opt = {
                 let store_acc = Arc::clone(&store);
                 let ipc_acc = Arc::clone(&ipc_state);
@@ -1552,9 +1665,57 @@ async fn async_main(args: DaemonArgs, shutdown_flag: Arc<AtomicBool>, shutdown: 
 
                 tokio::select! {
                     () = shutdown.notified() => None,
+                    () = async {
+                        match next_reconnect_at {
+                            Some(deadline) => tokio::time::sleep_until(deadline).await,
+                            None => std::future::pending::<()>().await,
+                        }
+                    } => {
+                        next_reconnect_at = None;
+                        if let Some(target_addr) = reconnect_target {
+                            let udp_bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
+                            let store_reconn = Arc::clone(&store);
+                            let policy = PeerAuthPolicy::TofuPairing(Arc::new(move |_, remote_pub| {
+                                let remote_id = PeerId::from_bytes(*remote_pub);
+                                let guard = store_reconn.lock().expect("secret store mutex");
+                                PinnedPeerStore::is_pinned(guard.as_ref(), &remote_id).unwrap_or(false)
+                            }));
+                            match tokio::time::timeout(
+                                Duration::from_secs(3),
+                                HybridSession::connect_pairing(
+                                    target_addr,
+                                    udp_bind,
+                                    &identity.keypair,
+                                    &args.display_name,
+                                    policy,
+                                    config,
+                                ),
+                            )
+                            .await
+                            {
+                                Ok(Ok(sess)) => {
+                                    reconnect_backoff = Duration::from_secs(2);
+                                    Some(sess)
+                                }
+                                Ok(Err(_)) | Err(_) => {
+                                    reconnect_backoff =
+                                        (reconnect_backoff * 2).min(Duration::from_secs(15));
+                                    next_reconnect_at =
+                                        Some(tokio::time::Instant::now() + reconnect_backoff);
+                                    None
+                                }
+                            }
+                        } else {
+                            None
+                        }
+                    }
                     accept_res = listener.accept(responder_policy) => {
                         match accept_res {
-                            Ok(sess) => Some(sess),
+                            Ok(sess) => {
+                                reconnect_backoff = Duration::from_secs(2);
+                                next_reconnect_at = None;
+                                Some(sess)
+                            }
                             Err(err) => {
                                 tracing::warn!(%err, "incoming connection failed");
                                 let mut guard = ipc_state.lock().expect("ipc snapshot mutex");
@@ -1567,11 +1728,17 @@ async fn async_main(args: DaemonArgs, shutdown_flag: Arc<AtomicBool>, shutdown: 
                         }
                     }
                     Some(cmd) = standby_rx.recv() => {
+                        next_reconnect_at = None;
+                        reconnect_backoff = Duration::from_secs(2);
                         match cmd {
                             StandbyCommand::Connect(target_addr) => {
                                 let udp_bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
                                 let ipc_init = Arc::clone(&ipc_state);
                                 let store_init = Arc::clone(&store);
+                                {
+                                    let mut guard = ipc_init.lock().expect("ipc snapshot mutex");
+                                    guard.user_disconnected = false;
+                                }
                                 let policy = PeerAuthPolicy::TofuPairing(Arc::new(move |local_pub, remote_pub| {
                                     let remote_id = PeerId::from_bytes(*remote_pub);
                                     let already_pinned = {
@@ -1613,7 +1780,12 @@ async fn async_main(args: DaemonArgs, shutdown_flag: Arc<AtomicBool>, shutdown: 
                                 .await;
 
                                 match connect_res {
-                                    Ok(Ok(sess)) => Some(sess),
+                                    Ok(Ok(sess)) => {
+                                        let mut guard = ipc_state.lock().expect("ipc snapshot mutex");
+                                        guard.last_connected_addr = Some(target_addr);
+                                        guard.user_disconnected = false;
+                                        Some(sess)
+                                    }
                                     Ok(Err(err)) => {
                                         let mut guard = ipc_state.lock().expect("ipc snapshot mutex");
                                         guard.pending_pairing = None;
@@ -1713,8 +1885,8 @@ fn spawn_thumbnail_capture(
     tokio::task::spawn_blocking(move || {
         let mgr = create_platform_window_mgr(local_peer_id, &display_name);
         let mut out = Vec::new();
-        for id in ids.into_iter().take(12) {
-            if let Ok(Some(bmp)) = mgr.capture_thumbnail(id, 204, 116)
+        for id in ids.into_iter().take(2) {
+            if let Ok(Some(bmp)) = mgr.capture_thumbnail(id, 176, 100)
                 && let Some(blob) = encode_thumbnail_blob(&bmp)
             {
                 out.push((id, blob));
@@ -1781,7 +1953,14 @@ async fn run_active_session(
     }
 
     let (cmd_tx, mut cmd_rx) = mpsc::channel::<DaemonCommand>(64);
-    let (initial_clipboard, current_unified, preferred_edge, saved_links) = {
+    let (
+        initial_clipboard,
+        current_unified,
+        initial_dpi_scaling,
+        initial_sensitivity,
+        preferred_edge,
+        saved_links,
+    ) = {
         let mut guard = ipc_state.lock().expect("ipc snapshot mutex");
         guard.cmd_tx = Some(cmd_tx);
         guard.connected_peer = Some(remote_peer_id);
@@ -1789,9 +1968,19 @@ async fn run_active_session(
         guard.pending_pairing = None;
         guard.last_error = None;
         guard.connection_status = format!("Connected to {remote_name}");
+        let remote_ip = session.remote_udp_addr().ip();
+        let port = guard
+            .last_connected_addr
+            .filter(|a| a.ip() == remote_ip)
+            .map(|a| a.port())
+            .unwrap_or(args.listen_port);
+        guard.last_connected_addr = Some(SocketAddr::new(remote_ip, port));
+        guard.user_disconnected = false;
         (
             guard.config.clipboard_enabled,
             guard.config.unified_alt_tab,
+            guard.config.dpi_scaling_enabled,
+            guard.config.mouse_sensitivity_pct,
             guard.preferred_edge,
             guard.links.clone(),
         )
@@ -1812,6 +2001,7 @@ async fn run_active_session(
     )
     .expect("start SessionCoordinator");
     coordinator.set_unified_alt_tab(current_unified);
+    coordinator.set_mouse_scale(initial_dpi_scaling, initial_sensitivity);
 
     for link in saved_links {
         coordinator.add_monitor_link(link);
@@ -1843,7 +2033,12 @@ async fn run_active_session(
 
     let (thumb_tx, mut thumb_rx) = mpsc::channel::<Vec<(WindowId, Vec<u8>)>>(4);
     let mut thumb_in_flight = false;
-    let initial_ids = coordinator.switcher().local_window_ids();
+    let initial_ids: Vec<WindowId> = coordinator
+        .switcher()
+        .local_window_ids()
+        .into_iter()
+        .take(2)
+        .collect();
     if !initial_ids.is_empty() {
         thumb_in_flight = true;
         spawn_thumbnail_capture(
@@ -1871,7 +2066,7 @@ async fn run_active_session(
     ipc_sync_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut debounce_tick = tokio::time::interval(Duration::from_millis(200));
     debounce_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut thumb_tick = tokio::time::interval(Duration::from_millis(2500));
+    let mut thumb_tick = tokio::time::interval(Duration::from_millis(10_000));
     thumb_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
@@ -1947,13 +2142,15 @@ async fn run_active_session(
                     windows_dirty = true;
                 }
             }
-            _ = debounce_tick.tick(), if windows_dirty && last_window_sync.elapsed() >= Duration::from_millis(600) => {
+            _ = debounce_tick.tick(), if windows_dirty && !coordinator.is_overlay_active() && last_window_sync.elapsed() >= Duration::from_millis(600) => {
                 windows_dirty = false;
                 last_window_sync = Instant::now();
                 let _ = coordinator.sync_local_windows();
             }
-            _ = thumb_tick.tick(), if !thumb_in_flight => {
-                let ids = coordinator.switcher().local_window_ids();
+            _ = thumb_tick.tick(), if !thumb_in_flight && !coordinator.is_overlay_active() && !coordinator.is_forwarding_active() && coordinator.idle_since_input() >= Duration::from_secs(3) => {
+                let ids = coordinator
+                    .switcher()
+                    .select_windows_for_thumbnail_capture(2, Duration::from_secs(20));
                 if !ids.is_empty() {
                     thumb_in_flight = true;
                     spawn_thumbnail_capture(
@@ -2015,6 +2212,20 @@ fn handle_daemon_command(
             let cfg = {
                 let mut guard = ipc_state.lock().expect("ipc snapshot mutex");
                 guard.config.unified_alt_tab = enabled;
+                guard.config.clone()
+            };
+            let _ = reply.send(cfg);
+        }
+        DaemonCommand::SetMouseScale {
+            dpi_scaling_enabled,
+            sensitivity_pct,
+            reply,
+        } => {
+            coordinator.set_mouse_scale(dpi_scaling_enabled, sensitivity_pct);
+            let cfg = {
+                let mut guard = ipc_state.lock().expect("ipc snapshot mutex");
+                guard.config.dpi_scaling_enabled = coordinator.is_dpi_scaling_enabled();
+                guard.config.mouse_sensitivity_pct = coordinator.mouse_sensitivity_pct();
                 guard.config.clone()
             };
             let _ = reply.send(cfg);

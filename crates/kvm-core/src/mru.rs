@@ -49,6 +49,11 @@ impl UnifiedWindowAggregator {
             .collect()
     }
 
+    /// Looks up a single tracked window by `(peer_id, window_id)`.
+    pub fn get(&self, peer_id: PeerId, window_id: WindowId) -> Option<&WindowInfo> {
+        self.windows.get(&(peer_id, window_id))
+    }
+
     pub fn len(&self) -> usize {
         self.windows.len()
     }
@@ -162,6 +167,18 @@ impl OverlaySessionState {
     pub fn refresh_query(&mut self, aggregator: &UnifiedWindowAggregator) {
         self.visible_windows = aggregator.query(&self.query).into_iter().cloned().collect();
         self.selected_index = 0;
+    }
+
+    /// Refreshes icons, thumbnails, and titles in place while preserving card order and
+    /// `selected_index` so an open Alt+Tab popup never jumps under the user's fingers.
+    pub fn update_metadata_in_place(&mut self, aggregator: &UnifiedWindowAggregator) {
+        for visible in &mut self.visible_windows {
+            if let Some(latest) = aggregator.get(visible.peer_id, visible.window_id) {
+                visible.icon_hash = latest.icon_hash;
+                visible.thumbnail_hash = latest.thumbnail_hash;
+                visible.title.clone_from(&latest.title);
+            }
+        }
     }
 
     /// Returns the currently highlighted window entry, if any.

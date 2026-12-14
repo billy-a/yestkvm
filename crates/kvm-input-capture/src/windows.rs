@@ -25,11 +25,11 @@ use windows::Win32::UI::Input::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-    GetSystemMetrics, HHOOK, HWND_MESSAGE, KBDLLHOOKSTRUCT, LLKHF_ALTDOWN, LLKHF_INJECTED,
-    LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT, PostThreadMessageW, RegisterClassW, SM_MOUSEPRESENT,
-    SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL,
-    WINDOW_EX_STYLE, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
-    WNDCLASSW, WS_OVERLAPPED,
+    GetSystemMetrics, HHOOK, HWND_MESSAGE, KBDLLHOOKSTRUCT, LLKHF_ALTDOWN, LLKHF_EXTENDED,
+    LLKHF_INJECTED, LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT, PostThreadMessageW, RegisterClassW,
+    SM_MOUSEPRESENT, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL,
+    WH_MOUSE_LL, WINDOW_EX_STYLE, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN,
+    WM_SYSKEYUP, WNDCLASSW, WS_OVERLAPPED,
 };
 use windows::core::{PCWSTR, w};
 
@@ -42,6 +42,7 @@ struct HookState {
     overlay_active: Arc<AtomicBool>,
     swallow_alt_tab: Arc<AtomicBool>,
     shift_held: AtomicBool,
+    alt_held: AtomicBool,
     panic_detector: PanicChordDetector,
 }
 
@@ -187,6 +188,7 @@ fn run_capture_thread(
         overlay_active,
         swallow_alt_tab,
         shift_held: AtomicBool::new(false),
+        alt_held: AtomicBool::new(false),
         panic_detector: PanicChordDetector::new(),
     });
     let state_ptr = Box::into_raw(state);
@@ -360,6 +362,9 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
     if (pressed || released) && matches!(kb.vkCode, VK_SHIFT | VK_LSHIFT | VK_RSHIFT) {
         state.shift_held.store(pressed, Ordering::Relaxed);
     }
+    if (pressed || released) && matches!(kb.vkCode, VK_MENU | VK_LMENU | VK_RMENU) {
+        state.alt_held.store(pressed, Ordering::Relaxed);
+    }
 
     if (pressed || released)
         && state
@@ -395,7 +400,7 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
     if state.swallow_alt_tab.load(Ordering::Acquire)
         && pressed
         && kb.vkCode == VK_TAB
-        && (kb.flags.0 & LLKHF_ALTDOWN.0) != 0
+        && ((kb.flags.0 & LLKHF_ALTDOWN.0) != 0 || state.alt_held.load(Ordering::Relaxed))
         && state
             .events_tx
             .try_send(CapturedInputEvent::OverlayTrigger)
@@ -406,8 +411,14 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
     }
 
     if state.forwarding_active.load(Ordering::Acquire) && (pressed || released) {
+        let scan_code = kb.scanCode
+            | if (kb.flags.0 & LLKHF_EXTENDED.0) != 0 {
+                0xE000
+            } else {
+                0
+            };
         let _ = state.events_tx.try_send(CapturedInputEvent::Key {
-            scan_code: kb.scanCode,
+            scan_code,
             virtual_key: kb.vkCode,
             pressed,
         });

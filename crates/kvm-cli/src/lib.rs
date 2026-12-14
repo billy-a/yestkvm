@@ -16,6 +16,7 @@ pub fn is_cli_subcommand(arg: &str) -> bool {
             | "connect"
             | "disconnect"
             | "unpair"
+            | "diag"
             | "help"
             | "--help"
             | "-h"
@@ -43,6 +44,7 @@ pub fn print_help() {
     println!("    connect <ip[:port]> Initiate Noise pairing/connection via running daemon");
     println!("    disconnect          Close the active remote peer session cleanly");
     println!("    unpair <hex-id>     Remove a pinned peer from OS keystore");
+    println!("    diag                Probe live RTT/jitter, UDP/TCP stats & mouse scaling");
     println!("    --check             Verify self-check diagnostics");
     println!("    --version           Print application version");
 }
@@ -376,6 +378,70 @@ where
                 Err(msg) => {
                     println!("daemon: offline ({msg})");
                     0
+                }
+            }
+        }
+        Some("diag") => {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("build CLI runtime");
+            let _ = rt.block_on(query_daemon(IpcRequest::ProbeLatency));
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            match rt.block_on(query_daemon(IpcRequest::GetSetupState)) {
+                Ok(IpcResponse::SetupState(snap)) => {
+                    let d = &snap.diagnostics;
+                    println!("yestkvm {VERSION} live diagnostics");
+                    println!("local: {} ({:?})", snap.display_name, snap.local_addresses);
+                    println!("network_profile: {}", snap.network_profile);
+                    println!("status: {}", snap.connection_status);
+                    if let Some(peer) = snap.connected_peer {
+                        println!("peer: {} ({})", peer.display_name, peer.peer_id.short_hex());
+                    } else {
+                        println!("peer: none");
+                    }
+                    println!("remote_endpoint: {}", d.remote_endpoint);
+                    println!("input_state: {}", d.input_state);
+                    println!("network_quality: {}", d.network_quality);
+                    println!(
+                        "rtt_ms: {:.2} (min {:.2}, avg {:.2}, jitter {:.2})",
+                        d.rtt_us as f64 / 1000.0,
+                        d.rtt_min_us as f64 / 1000.0,
+                        d.rtt_avg_us as f64 / 1000.0,
+                        d.jitter_us as f64 / 1000.0
+                    );
+                    println!(
+                        "udp: tx={} rx={} dropped={}",
+                        d.udp_tx_packets, d.udp_rx_packets, d.udp_dropped_packets
+                    );
+                    println!("tcp: tx={} rx={}", d.tcp_tx_messages, d.tcp_rx_messages);
+                    println!(
+                        "clipboard: enabled={} sent={} recv={} ({})",
+                        snap.clipboard_enabled,
+                        d.clipboard_tx_count,
+                        d.clipboard_rx_count,
+                        d.clipboard_last_event
+                    );
+                    println!(
+                        "switcher: unified_alt_tab={} windows={} previews={} icons={}",
+                        snap.unified_alt_tab,
+                        d.tracked_windows,
+                        d.cached_thumbnails,
+                        d.cached_icons
+                    );
+                    println!(
+                        "mouse: auto_dpi={} sensitivity={}%",
+                        snap.dpi_scaling_enabled, snap.mouse_sensitivity_pct
+                    );
+                    0
+                }
+                Ok(other) => {
+                    println!("daemon_response: {other:?}");
+                    0
+                }
+                Err(msg) => {
+                    println!("daemon: offline ({msg})");
+                    1
                 }
             }
         }

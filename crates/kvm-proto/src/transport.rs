@@ -24,4 +24,9 @@ pub trait TransportSession: Send + Sync {
 
     /// Sends a reliable control message respecting [`crate::ControlPriority`].
     fn send_control(&self, message: ControlMessage) -> Result<(), TransportError>;
+
+    /// Returns the preferred mouse-coalescer flush interval tuned from live RTT/jitter.
+    fn recommended_flush_interval(&self, default: std::time::Duration) -> std::time::Duration {
+        default
+    }
 }

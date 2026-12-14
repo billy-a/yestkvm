@@ -290,6 +290,8 @@ fn monitor_edge_hit(
 pub struct DpiDeltaScaler {
     source_dpi: crate::types::DpiScale,
     target_dpi: crate::types::DpiScale,
+    enabled: bool,
+    sensitivity_pct: u16,
     rem_x: f64,
     rem_y: f64,
 }
@@ -308,6 +310,8 @@ impl DpiDeltaScaler {
         Self {
             source_dpi,
             target_dpi,
+            enabled: true,
+            sensitivity_pct: 100,
             rem_x: 0.0,
             rem_y: 0.0,
         }
@@ -325,20 +329,48 @@ impl DpiDeltaScaler {
         }
     }
 
+    pub fn set_enabled(&mut self, enabled: bool) {
+        if self.enabled != enabled {
+            self.enabled = enabled;
+            self.reset_remainder();
+        }
+    }
+
+    pub const fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    pub fn set_sensitivity_pct(&mut self, pct: u16) {
+        let clamped = pct.clamp(25, 300);
+        if self.sensitivity_pct != clamped {
+            self.sensitivity_pct = clamped;
+            self.reset_remainder();
+        }
+    }
+
+    pub const fn sensitivity_pct(&self) -> u16 {
+        self.sensitivity_pct
+    }
+
     pub fn reset_remainder(&mut self) {
         self.rem_x = 0.0;
         self.rem_y = 0.0;
     }
 
     pub fn ratio(&self) -> f64 {
-        self.target_dpi.factor() / self.source_dpi.factor()
+        let dpi_ratio = if self.enabled {
+            self.target_dpi.factor() / self.source_dpi.factor()
+        } else {
+            1.0
+        };
+        dpi_ratio * (f64::from(self.sensitivity_pct) / 100.0)
     }
 
     pub fn scale_delta(&mut self, dx: i32, dy: i32) -> (i32, i32) {
-        if self.source_dpi == self.target_dpi {
+        let ratio = self.ratio();
+        if (ratio - 1.0).abs() < 1e-6 {
             return (dx, dy);
         }
-        let ratio = self.ratio();
         let sx = f64::from(dx) * ratio + self.rem_x;
         let sy = f64::from(dy) * ratio + self.rem_y;
         let out_x = sx.trunc() as i32;

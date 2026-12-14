@@ -3,7 +3,8 @@
 //! clipboard copy helper, and QPC latency tracking.
 
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND, POINT};
+use std::os::windows::io::AsRawHandle;
+use windows::Win32::Foundation::{CloseHandle, GlobalFree, HANDLE, HGLOBAL, HWND, POINT};
 use windows::Win32::Graphics::Dwm::{
     DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
     DwmSetWindowAttribute,
@@ -14,6 +15,11 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+};
+use windows::Win32::System::JobObjects::{
+    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+    SetInformationJobObject,
 };
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
@@ -133,8 +139,17 @@ pub fn show_overlay_on_active_monitor(hwnd: HWND, width_px: i32, height_px: i32)
         (200, 160)
     };
 
-    // SAFETY: Shows pre-warmed window topmost without stealing activation (`SWP_NOACTIVATE`).
+    // SAFETY: Shows pre-warmed window topmost without stealing activation (`SWP_NOACTIVATE`)
+    // and ensures non-activating / tool-window styles did not drift across Slint `show()`.
     unsafe {
+        let current = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let required = (WS_EX_NOACTIVATE.0 as isize)
+            | (WS_EX_TOOLWINDOW.0 as isize)
+            | (WS_EX_TOPMOST.0 as isize);
+        if (current & required) != required || (current & (WS_EX_APPWINDOW.0 as isize)) != 0 {
+            let updated = (current & !(WS_EX_APPWINDOW.0 as isize)) | required;
+            let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, updated);
+        }
         let _ = SetWindowPos(
             hwnd,
             Some(HWND_TOPMOST),
@@ -242,4 +257,51 @@ pub fn copy_text_to_clipboard(owner: Option<HWND>, text: &str) -> Result<(), Str
             Err(format!("SetClipboardData failed: {e}"))
         }
     }
+}
+
+/// RAII Win32 Job Object that ensures the isolated `--daemon` child process terminates
+/// immediately if the GUI parent exits or crashes.
+pub struct ChildJobGuard(HANDLE);
+
+impl Drop for ChildJobGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            // SAFETY: Closes owned Job Object handle (`KILL_ON_JOB_CLOSE`).
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+/// Assigns `child` to a new Win32 Job Object configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
+pub fn create_kill_on_close_job(child: &std::process::Child) -> Option<ChildJobGuard> {
+    // SAFETY: Creates an unnamed local job object and sets `KILL_ON_JOB_CLOSE` limit.
+    let job = unsafe { CreateJobObjectW(None, None) }.ok()?;
+    let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    let set_ok = unsafe {
+        SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            (&raw const info).cast(),
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        )
+    }
+    .is_ok();
+    if !set_ok {
+        unsafe {
+            let _ = CloseHandle(job);
+        }
+        return None;
+    }
+
+    let child_handle = HANDLE(child.as_raw_handle());
+    if unsafe { AssignProcessToJobObject(job, child_handle) }.is_err() {
+        unsafe {
+            let _ = CloseHandle(job);
+        }
+        return None;
+    }
+    Some(ChildJobGuard(job))
 }

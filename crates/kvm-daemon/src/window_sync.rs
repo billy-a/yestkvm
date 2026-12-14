@@ -3,8 +3,9 @@ use kvm_ipc::OverlayWindowItem;
 use kvm_proto::{ControlMessage, FocusOutcome, IconCache};
 use kvm_window_mgr::{FocusResult, IconBitmap, WindowManager};
 use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
 
-const ICON_CHUNK_SIZE: usize = 16 * 1024;
+const ICON_CHUNK_SIZE: usize = 8 * 1024;
 const MAX_ICON_BLOB_BYTES: usize = 512 * 1024;
 const THUMB_MAGIC: &[u8; 4] = b"PNG\x01";
 
@@ -25,6 +26,11 @@ pub struct UnifiedSwitcherEngine {
     thumbnail_cache: IconCache,
     known_window_icons: HashMap<WindowId, [u8; 32]>,
     known_window_thumbs: HashMap<WindowId, [u8; 32]>,
+    mru_seq: u64,
+    known_window_mru: HashMap<(PeerId, WindowId), u64>,
+    last_peer_foreground: HashMap<PeerId, WindowId>,
+    last_thumb_capture: HashMap<WindowId, Instant>,
+    last_thumb_broadcast: HashMap<WindowId, Instant>,
     pending_icons: HashMap<[u8; 32], PendingIconTransfer>,
     requested_icons: HashSet<[u8; 32]>,
     overlay: OverlaySessionState,
@@ -40,10 +46,123 @@ impl UnifiedSwitcherEngine {
             thumbnail_cache: IconCache::new(64),
             known_window_icons: HashMap::new(),
             known_window_thumbs: HashMap::new(),
+            mru_seq: 1_000,
+            known_window_mru: HashMap::new(),
+            last_peer_foreground: HashMap::new(),
+            last_thumb_capture: HashMap::new(),
+            last_thumb_broadcast: HashMap::new(),
             pending_icons: HashMap::new(),
             requested_icons: HashSet::new(),
             overlay: OverlaySessionState::new(),
         }
+    }
+
+    fn next_mru_seq(&mut self) -> u64 {
+        self.mru_seq = self.mru_seq.saturating_add(1);
+        self.mru_seq
+    }
+
+    /// Replaces raw OS timestamps with a clock-skew-immune monotonic MRU sequence that
+    /// promotes a peer window only when its foreground window genuinely changes.
+    fn normalize_peer_mru(&mut self, peer_id: PeerId, windows: &mut [WindowInfo]) {
+        let live_ids: HashSet<WindowId> = windows.iter().map(|w| w.window_id).collect();
+        self.known_window_mru
+            .retain(|(p, wid), _| *p != peer_id || live_ids.contains(wid));
+
+        if windows.is_empty() {
+            self.last_peer_foreground.remove(&peer_id);
+            return;
+        }
+
+        let mut ranked: Vec<(usize, u64)> = windows
+            .iter()
+            .enumerate()
+            .map(|(i, w)| (i, w.last_active_ms))
+            .collect();
+        ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+        let top_idx = ranked[0].0;
+        let top_id = windows[top_idx].window_id;
+        let is_initial = !self.last_peer_foreground.contains_key(&peer_id);
+
+        if is_initial {
+            let local_bonus = u64::from(peer_id == self.local_peer_id);
+            for (rank, (idx, _)) in ranked.into_iter().enumerate() {
+                let wid = windows[idx].window_id;
+                let seq = 500u64.saturating_sub((rank as u64).saturating_mul(2)) + local_bonus;
+                self.known_window_mru.insert((peer_id, wid), seq.max(1));
+            }
+            self.last_peer_foreground.insert(peer_id, top_id);
+        } else {
+            if self.last_peer_foreground.get(&peer_id) != Some(&top_id) {
+                let promoted = self.next_mru_seq();
+                self.known_window_mru.insert((peer_id, top_id), promoted);
+                self.last_peer_foreground.insert(peer_id, top_id);
+            }
+            for win in windows.iter() {
+                self.known_window_mru
+                    .entry((peer_id, win.window_id))
+                    .or_insert(1);
+            }
+        }
+
+        for win in windows.iter_mut() {
+            if let Some(&seq) = self.known_window_mru.get(&(peer_id, win.window_id)) {
+                win.last_active_ms = seq;
+            }
+        }
+    }
+
+    /// Promotes `(peer_id, window_id)` to the front of cross-PC MRU ordering.
+    pub fn bump_window_mru(&mut self, peer_id: PeerId, window_id: WindowId) {
+        let seq = self.next_mru_seq();
+        self.known_window_mru.insert((peer_id, window_id), seq);
+        self.last_peer_foreground.insert(peer_id, window_id);
+        self.aggregator.touch_active(peer_id, window_id, seq);
+    }
+
+    /// Selects at most `max_count` local windows needing preview capture:
+    /// missing previews first, then at most one stale preview older than `refresh_after`.
+    pub fn select_windows_for_thumbnail_capture(
+        &self,
+        max_count: usize,
+        refresh_after: Duration,
+    ) -> Vec<WindowId> {
+        if max_count == 0 {
+            return Vec::new();
+        }
+        let now = Instant::now();
+        let local = self.aggregator.peer_windows(self.local_peer_id);
+        let mut selected = Vec::with_capacity(max_count);
+
+        for win in &local {
+            if !self.known_window_thumbs.contains_key(&win.window_id) {
+                selected.push(win.window_id);
+                if selected.len() >= max_count {
+                    return selected;
+                }
+            }
+        }
+
+        let mut oldest_stale: Option<(WindowId, Instant)> = None;
+        for win in &local {
+            if selected.contains(&win.window_id) {
+                continue;
+            }
+            let stale_at = self.last_thumb_capture.get(&win.window_id).copied();
+            let is_stale =
+                stale_at.is_none_or(|t| now.saturating_duration_since(t) >= refresh_after);
+            if is_stale {
+                let ts = stale_at.unwrap_or(now - refresh_after);
+                if oldest_stale.is_none_or(|(_, best)| ts < best) {
+                    oldest_stale = Some((win.window_id, ts));
+                }
+            }
+        }
+        if let Some((stale_id, _)) = oldest_stale {
+            selected.push(stale_id);
+        }
+        selected
     }
 
     pub const fn local_peer_id(&self) -> PeerId {
@@ -135,11 +254,16 @@ impl UnifiedSwitcherEngine {
             .retain(|id, _| windows.iter().any(|w| w.window_id == *id));
         self.known_window_thumbs
             .retain(|id, _| windows.iter().any(|w| w.window_id == *id));
+        self.last_thumb_capture
+            .retain(|id, _| windows.iter().any(|w| w.window_id == *id));
+        self.last_thumb_broadcast
+            .retain(|id, _| windows.iter().any(|w| w.window_id == *id));
 
+        self.normalize_peer_mru(self.local_peer_id, &mut windows);
         self.aggregator
             .replace_peer_windows(self.local_peer_id, windows.clone());
         if self.overlay.active {
-            self.overlay.refresh_query(&self.aggregator);
+            self.overlay.update_metadata_in_place(&self.aggregator);
         }
 
         Ok(ControlMessage::WindowListSnapshot {
@@ -155,21 +279,33 @@ impl UnifiedSwitcherEngine {
         &mut self,
         captured: Vec<(WindowId, Vec<u8>)>,
     ) -> (Vec<([u8; 32], u32, u32, Vec<u8>)>, Option<ControlMessage>) {
+        let now = Instant::now();
         let mut loaded = Vec::new();
         let mut changed = false;
         for (win_id, blob) in captured {
+            self.last_thumb_capture.insert(win_id, now);
             let hash = IconCache::compute_hash(&blob);
             let prev = self.known_window_thumbs.get(&win_id).copied();
-            if prev != Some(hash) {
-                if let Some((w, h, rgba)) = decode_icon_blob(&blob) {
-                    loaded.push((hash, w, h, rgba));
-                }
-                self.thumbnail_cache.insert_and_hash(blob);
-                self.known_window_thumbs.insert(win_id, hash);
-                self.aggregator
-                    .set_thumbnail_hash(self.local_peer_id, win_id, hash);
-                changed = true;
+            if prev == Some(hash) {
+                continue;
             }
+            if prev.is_some()
+                && self
+                    .last_thumb_broadcast
+                    .get(&win_id)
+                    .is_some_and(|t| now.saturating_duration_since(*t) < Duration::from_secs(15))
+            {
+                continue;
+            }
+            if let Some((w, h, rgba)) = decode_icon_blob(&blob) {
+                loaded.push((hash, w, h, rgba));
+            }
+            self.thumbnail_cache.insert_and_hash(blob);
+            self.known_window_thumbs.insert(win_id, hash);
+            self.last_thumb_broadcast.insert(win_id, now);
+            self.aggregator
+                .set_thumbnail_hash(self.local_peer_id, win_id, hash);
+            changed = true;
         }
 
         if !changed {
@@ -177,7 +313,7 @@ impl UnifiedSwitcherEngine {
         }
 
         if self.overlay.active {
-            self.overlay.refresh_query(&self.aggregator);
+            self.overlay.update_metadata_in_place(&self.aggregator);
         }
         let snapshot = ControlMessage::WindowListSnapshot {
             peer_id: self.local_peer_id,
@@ -190,7 +326,7 @@ impl UnifiedSwitcherEngine {
     pub fn apply_remote_snapshot(
         &mut self,
         peer_id: PeerId,
-        windows: Vec<WindowInfo>,
+        mut windows: Vec<WindowInfo>,
     ) -> Vec<ControlMessage> {
         let mut requests = Vec::new();
         for win in &windows {
@@ -204,9 +340,10 @@ impl UnifiedSwitcherEngine {
             }
         }
 
+        self.normalize_peer_mru(peer_id, &mut windows);
         self.aggregator.replace_peer_windows(peer_id, windows);
         if self.overlay.active {
-            self.overlay.refresh_query(&self.aggregator);
+            self.overlay.update_metadata_in_place(&self.aggregator);
         }
         requests
     }
@@ -359,7 +496,9 @@ impl UnifiedSwitcherEngine {
     }
 
     pub fn commit_overlay(&mut self) -> Option<WindowInfo> {
-        self.overlay.commit()
+        let chosen = self.overlay.commit()?;
+        self.bump_window_mru(chosen.peer_id, chosen.window_id);
+        Some(chosen)
     }
 
     pub fn cancel_overlay(&mut self) {
@@ -403,4 +542,133 @@ pub fn decode_icon_blob(blob: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
         return None;
     }
     Some((width, height, rgba))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kvm_window_mgr::mock::MockWindowManager;
+
+    #[test]
+    fn open_overlay_freezes_order_and_selection_across_snapshots() {
+        let local_peer = PeerId::from_bytes([1u8; 32]);
+        let remote_peer = PeerId::from_bytes([2u8; 32]);
+        let mock = MockWindowManager::new(vec![WindowInfo {
+            peer_id: local_peer,
+            peer_name: "PC-1".into(),
+            window_id: WindowId(10),
+            app_name: "Code".into(),
+            title: "main.rs".into(),
+            icon_hash: None,
+            thumbnail_hash: None,
+            is_elevated: false,
+            last_active_ms: 500,
+        }]);
+        let mut engine = UnifiedSwitcherEngine::new(local_peer, Box::new(mock));
+        let _ = engine.refresh_local_windows().unwrap();
+        let _ = engine.apply_remote_snapshot(
+            remote_peer,
+            vec![WindowInfo {
+                peer_id: remote_peer,
+                peer_name: "PC-2".into(),
+                window_id: WindowId(20),
+                app_name: "Chrome".into(),
+                title: "Docs".into(),
+                icon_hash: None,
+                thumbnail_hash: None,
+                is_elevated: false,
+                last_active_ms: 200,
+            }],
+        );
+
+        engine.open_overlay();
+        assert_eq!(engine.overlay().selected_index, 1);
+        assert_eq!(engine.overlay().visible_windows[0].window_id, WindowId(10));
+
+        // Remote snapshot arrives with huge wall-clock skew; open overlay must NOT jump.
+        let _ = engine.apply_remote_snapshot(
+            remote_peer,
+            vec![
+                WindowInfo {
+                    peer_id: remote_peer,
+                    peer_name: "PC-2".into(),
+                    window_id: WindowId(20),
+                    app_name: "Chrome".into(),
+                    title: "Docs - Edited".into(),
+                    icon_hash: None,
+                    thumbnail_hash: None,
+                    is_elevated: false,
+                    last_active_ms: 9_999_999,
+                },
+                WindowInfo {
+                    peer_id: remote_peer,
+                    peer_name: "PC-2".into(),
+                    window_id: WindowId(30),
+                    app_name: "Notepad".into(),
+                    title: "Notes".into(),
+                    icon_hash: None,
+                    thumbnail_hash: None,
+                    is_elevated: false,
+                    last_active_ms: 8_888_888,
+                },
+            ],
+        );
+        assert_eq!(engine.overlay().selected_index, 1);
+        assert_eq!(engine.overlay().visible_windows.len(), 2);
+        assert_eq!(engine.overlay().visible_windows[1].title, "Docs - Edited");
+    }
+
+    #[test]
+    fn normalize_peer_mru_ignores_clock_skew_without_foreground_switch() {
+        let local_peer = PeerId::from_bytes([1u8; 32]);
+        let remote_peer = PeerId::from_bytes([2u8; 32]);
+        let mock = MockWindowManager::new(vec![WindowInfo {
+            peer_id: local_peer,
+            peer_name: "PC-1".into(),
+            window_id: WindowId(1),
+            app_name: "Code".into(),
+            title: "PC1".into(),
+            icon_hash: None,
+            thumbnail_hash: None,
+            is_elevated: false,
+            last_active_ms: 1_000,
+        }]);
+        let mut engine = UnifiedSwitcherEngine::new(local_peer, Box::new(mock));
+        let _ = engine.refresh_local_windows().unwrap();
+        let _ = engine.apply_remote_snapshot(
+            remote_peer,
+            vec![WindowInfo {
+                peer_id: remote_peer,
+                peer_name: "PC-2".into(),
+                window_id: WindowId(2),
+                app_name: "Browser".into(),
+                title: "PC2".into(),
+                icon_hash: None,
+                thumbnail_hash: None,
+                is_elevated: false,
+                last_active_ms: 70_000,
+            }],
+        );
+        // PC1 foreground switched -> gets next_mru_seq() above both initial peers.
+        engine.bump_window_mru(local_peer, WindowId(1));
+
+        // PC2 sends unchanged foreground with skewed wall clock +60s later: PC1 stays #1.
+        let _ = engine.apply_remote_snapshot(
+            remote_peer,
+            vec![WindowInfo {
+                peer_id: remote_peer,
+                peer_name: "PC-2".into(),
+                window_id: WindowId(2),
+                app_name: "Browser".into(),
+                title: "PC2".into(),
+                icon_hash: None,
+                thumbnail_hash: None,
+                is_elevated: false,
+                last_active_ms: 130_000,
+            }],
+        );
+        let ordered = engine.aggregator().query("");
+        assert_eq!(ordered[0].window_id, WindowId(1));
+        assert_eq!(ordered[1].window_id, WindowId(2));
+    }
 }
