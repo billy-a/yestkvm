@@ -141,6 +141,159 @@ impl Drop for HighResTimerGuard {
     }
 }
 
+#[cfg(target_os = "windows")]
+fn enable_daemon_dpi_awareness() {
+    use windows::Win32::UI::HiDpi::{
+        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
+    };
+    // SAFETY: Configures Per-Monitor V2 DPI awareness before monitor/cursor queries so scaled
+    // displays (e.g. 150%/200%) report real physical pixel dimensions rather than virtualized 100%.
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+}
+
+#[cfg(target_os = "windows")]
+struct HighPriorityGuard(bool);
+
+#[cfg(target_os = "windows")]
+impl HighPriorityGuard {
+    fn new() -> Self {
+        use windows::Win32::System::Threading::{
+            GetCurrentProcess, HIGH_PRIORITY_CLASS, SetPriorityClass,
+        };
+        // SAFETY: Elevating process scheduling priority during active sessions reduces input jitter.
+        let ok = unsafe { SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS) }.is_ok();
+        Self(ok)
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for HighPriorityGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            use windows::Win32::System::Threading::{
+                GetCurrentProcess, NORMAL_PRIORITY_CLASS, SetPriorityClass,
+            };
+            // SAFETY: Restores default scheduling priority when the KVM session disconnects.
+            unsafe {
+                let _ = SetPriorityClass(GetCurrentProcess(), NORMAL_PRIORITY_CLASS);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+struct WifiLowLatencyGuard {
+    handle: windows::Win32::Foundation::HANDLE,
+    guids: Vec<windows::core::GUID>,
+}
+
+#[cfg(target_os = "windows")]
+impl WifiLowLatencyGuard {
+    fn new() -> Self {
+        use std::ffi::c_void;
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::NetworkManagement::WiFi::{
+            WLAN_INTERFACE_INFO_LIST, WlanCloseHandle, WlanEnumInterfaces, WlanFreeMemory,
+            WlanOpenHandle, WlanSetInterface, wlan_intf_opcode_media_streaming_mode,
+        };
+
+        let mut handle = HANDLE::default();
+        let mut negotiated: u32 = 0;
+        // SAFETY: Opens a temporary WLAN client handle to enable Windows Media Streaming Mode.
+        let open_res = unsafe { WlanOpenHandle(2, None, &raw mut negotiated, &raw mut handle) };
+        if open_res != 0 || handle.is_invalid() {
+            return Self {
+                handle: HANDLE::default(),
+                guids: Vec::new(),
+            };
+        }
+
+        let mut list_ptr: *mut WLAN_INTERFACE_INFO_LIST = std::ptr::null_mut();
+        // SAFETY: `handle` is open; `list_ptr` is freed via `WlanFreeMemory` below.
+        let enum_res = unsafe { WlanEnumInterfaces(handle, None, &raw mut list_ptr) };
+        let mut guids = Vec::new();
+        if enum_res == 0 && !list_ptr.is_null() {
+            // SAFETY: `list_ptr` points to a valid `WLAN_INTERFACE_INFO_LIST` with `dwNumberOfItems` entries.
+            let infos = unsafe {
+                let count = (*list_ptr).dwNumberOfItems as usize;
+                std::slice::from_raw_parts((*list_ptr).InterfaceInfo.as_ptr(), count)
+            };
+            let enable: u32 = 1;
+            for info in infos {
+                let guid = info.InterfaceGuid;
+                // SAFETY: `handle` is open and `enable` is a 4-byte boolean (`BOOL`) as required by opcode.
+                let set_res = unsafe {
+                    WlanSetInterface(
+                        handle,
+                        &raw const guid,
+                        wlan_intf_opcode_media_streaming_mode,
+                        std::mem::size_of::<u32>() as u32,
+                        (&raw const enable).cast::<c_void>(),
+                        None,
+                    )
+                };
+                if set_res == 0 {
+                    guids.push(guid);
+                }
+            }
+            // SAFETY: `list_ptr` was allocated by `WlanEnumInterfaces`.
+            unsafe {
+                WlanFreeMemory(list_ptr.cast());
+            }
+        }
+
+        if guids.is_empty() {
+            // SAFETY: Nothing enabled; close the WLAN handle immediately.
+            unsafe {
+                let _ = WlanCloseHandle(handle, None);
+            }
+            return Self {
+                handle: HANDLE::default(),
+                guids,
+            };
+        }
+
+        tracing::info!(
+            interfaces = guids.len(),
+            "enabled Windows WLAN Media Streaming Mode (reduced Wi-Fi background scan jitter)"
+        );
+        Self { handle, guids }
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for WifiLowLatencyGuard {
+    fn drop(&mut self) {
+        if self.handle.is_invalid() {
+            return;
+        }
+        use std::ffi::c_void;
+        use windows::Win32::NetworkManagement::WiFi::{
+            WlanCloseHandle, WlanSetInterface, wlan_intf_opcode_media_streaming_mode,
+        };
+        let disable: u32 = 0;
+        for guid in &self.guids {
+            // SAFETY: Restores normal power/scan behavior and closes our `WlanOpenHandle`.
+            unsafe {
+                let _ = WlanSetInterface(
+                    self.handle,
+                    guid,
+                    wlan_intf_opcode_media_streaming_mode,
+                    std::mem::size_of::<u32>() as u32,
+                    (&raw const disable).cast::<c_void>(),
+                    None,
+                );
+            }
+        }
+        // SAFETY: `self.handle` was opened by `WlanOpenHandle` and has not been closed yet.
+        unsafe {
+            let _ = WlanCloseHandle(self.handle, None);
+        }
+    }
+}
+
 pub struct DaemonArgs {
     pub version: bool,
     pub check: bool,
@@ -278,6 +431,9 @@ pub fn run_daemon_blocking(args: DaemonArgs) {
         println!("yestkvm-daemon {VERSION}");
         return;
     }
+
+    #[cfg(target_os = "windows")]
+    enable_daemon_dpi_awareness();
 
     let _ = tracing_subscriber::fmt()
         .with_env_filter(
@@ -1938,6 +2094,10 @@ async fn run_active_session(
 ) {
     #[cfg(target_os = "windows")]
     let _timer_guard = HighResTimerGuard::new(1);
+    #[cfg(target_os = "windows")]
+    let _prio_guard = HighPriorityGuard::new();
+    #[cfg(target_os = "windows")]
+    let _wifi_guard = WifiLowLatencyGuard::new();
 
     let remote_peer_id = session.peer_id();
     let remote_name = session.peer_name().to_string();
@@ -2033,20 +2193,22 @@ async fn run_active_session(
 
     let (thumb_tx, mut thumb_rx) = mpsc::channel::<Vec<(WindowId, Vec<u8>)>>(4);
     let mut thumb_in_flight = false;
-    let initial_ids: Vec<WindowId> = coordinator
-        .switcher()
-        .local_window_ids()
-        .into_iter()
-        .take(2)
-        .collect();
-    if !initial_ids.is_empty() {
-        thumb_in_flight = true;
-        spawn_thumbnail_capture(
-            initial_ids,
-            local_peer_id,
-            args.display_name.clone(),
-            thumb_tx.clone(),
-        );
+    if current_unified {
+        let initial_ids: Vec<WindowId> = coordinator
+            .switcher()
+            .local_window_ids()
+            .into_iter()
+            .take(2)
+            .collect();
+        if !initial_ids.is_empty() {
+            thumb_in_flight = true;
+            spawn_thumbnail_capture(
+                initial_ids,
+                local_peer_id,
+                args.display_name.clone(),
+                thumb_tx.clone(),
+            );
+        }
     }
 
     let mut preferred_edge_applied = maybe_apply_preferred_edge(
@@ -2066,7 +2228,7 @@ async fn run_active_session(
     ipc_sync_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut debounce_tick = tokio::time::interval(Duration::from_millis(200));
     debounce_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut thumb_tick = tokio::time::interval(Duration::from_millis(10_000));
+    let mut thumb_tick = tokio::time::interval(Duration::from_millis(15_000));
     thumb_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
@@ -2147,10 +2309,10 @@ async fn run_active_session(
                 last_window_sync = Instant::now();
                 let _ = coordinator.sync_local_windows();
             }
-            _ = thumb_tick.tick(), if !thumb_in_flight && !coordinator.is_overlay_active() && !coordinator.is_forwarding_active() && coordinator.idle_since_input() >= Duration::from_secs(3) => {
+            _ = thumb_tick.tick(), if !thumb_in_flight && coordinator.is_unified_alt_tab() && !coordinator.is_overlay_active() && !coordinator.is_forwarding_active() && !coordinator.is_remote_controlling_us() && coordinator.idle_since_input() >= Duration::from_secs(5) => {
                 let ids = coordinator
                     .switcher()
-                    .select_windows_for_thumbnail_capture(2, Duration::from_secs(20));
+                    .select_windows_for_thumbnail_capture(2, Duration::from_secs(60));
                 if !ids.is_empty() {
                     thumb_in_flight = true;
                     spawn_thumbnail_capture(

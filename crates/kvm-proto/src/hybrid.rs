@@ -1,6 +1,7 @@
 use crate::crypto::{
-    StaticKeypair, UdpCipher, random_bytes_32, read_encrypted_payload, read_handshake_frame,
-    write_encrypted_payload, write_handshake_frame,
+    StaticKeypair, UdpCipher, random_bytes_32, read_encrypted_payload,
+    read_encrypted_payload_with_bufs, read_handshake_frame, write_encrypted_payload,
+    write_encrypted_payload_with_bufs, write_handshake_frame,
 };
 use crate::messages::{
     ControlMessage, ControlPriority, FastDatagram, HANDSHAKE_MODE_IK_PINNED,
@@ -116,6 +117,7 @@ impl HybridListener {
     pub async fn accept(&self, policy: PeerAuthPolicy) -> Result<HybridSession, TransportError> {
         let (mut stream, remote_addr) = self.tcp_listener.accept().await?;
         stream.set_nodelay(true)?;
+        configure_low_latency_tcp_stream(&stream);
 
         let mut preamble = [0u8; 2];
         stream.read_exact(&mut preamble).await?;
@@ -204,6 +206,7 @@ impl HybridListener {
             .map_err(|e| TransportError::Encryption(format!("Noise transport mode: {e}")))?;
         let transport_mutex = Arc::new(Mutex::new(transport));
 
+        let tcp_raw = capture_raw_tcp_socket(&stream);
         let (mut tcp_read, mut tcp_write) = stream.into_split();
         let remote_setup_bytes = read_encrypted_payload(&mut tcp_read, &transport_mutex).await?;
         let remote_setup: SessionSetup = postcard::from_bytes(&remote_setup_bytes)
@@ -229,6 +232,7 @@ impl HybridListener {
             remote_setup.display_name,
             remote_udp_addr,
             udp_socket,
+            tcp_raw,
             &handshake_hash,
             &udp_secret,
             false,
@@ -353,6 +357,8 @@ pub struct HybridSession {
     closed: Arc<AtomicBool>,
     shutdown: Arc<Notify>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
+    #[cfg(target_os = "windows")]
+    _qos_guard: Option<QosFlowGuard>,
 }
 
 impl HybridSession {
@@ -367,6 +373,7 @@ impl HybridSession {
     ) -> Result<Self, TransportError> {
         let mut stream = TcpStream::connect(tcp_addr).await?;
         stream.set_nodelay(true)?;
+        configure_low_latency_tcp_stream(&stream);
         stream
             .write_all(&[PROTOCOL_VERSION, HANDSHAKE_MODE_XX_PAIRING])
             .await?;
@@ -427,6 +434,7 @@ impl HybridSession {
     ) -> Result<Self, TransportError> {
         let mut stream = TcpStream::connect(tcp_addr).await?;
         stream.set_nodelay(true)?;
+        configure_low_latency_tcp_stream(&stream);
         stream
             .write_all(&[PROTOCOL_VERSION, HANDSHAKE_MODE_IK_PINNED])
             .await?;
@@ -542,6 +550,7 @@ impl HybridSession {
         peer_name: String,
         remote_udp_addr: SocketAddr,
         udp_socket: Arc<UdpSocket>,
+        tcp_raw_socket: Option<usize>,
         handshake_hash: &[u8],
         udp_secret: &[u8; 32],
         is_initiator: bool,
@@ -550,6 +559,11 @@ impl HybridSession {
         mut tcp_write: tokio::net::tcp::OwnedWriteHalf,
         config: HybridConfig,
     ) -> Self {
+        #[cfg(target_os = "windows")]
+        let qos_guard = register_qos_flows(tcp_raw_socket, &udp_socket, remote_udp_addr);
+        #[cfg(not(target_os = "windows"))]
+        let _ = tcp_raw_socket;
+
         let (udp_tx_cipher, udp_rx_cipher) =
             UdpCipher::derive_directional_pair(handshake_hash, udp_secret, is_initiator);
         let udp_tx_cipher = Arc::new(udp_tx_cipher);
@@ -584,6 +598,8 @@ impl HybridSession {
         let write_metrics = Arc::clone(&metrics);
         let writer_handle = tokio::spawn(async move {
             let mut next_bulk_at = Instant::now();
+            let mut plain_buf = Vec::with_capacity(2048);
+            let mut wire_buf = Vec::with_capacity(2048);
             loop {
                 let now = Instant::now();
                 let (msg, is_critical, is_bulk) = if next_bulk_at <= now {
@@ -619,8 +635,14 @@ impl HybridSession {
                         break;
                     }
                 };
-                if let Err(e) =
-                    write_encrypted_payload(&mut tcp_write, &write_transport, &bytes).await
+                if let Err(e) = write_encrypted_payload_with_bufs(
+                    &mut tcp_write,
+                    &write_transport,
+                    &bytes,
+                    &mut plain_buf,
+                    &mut wire_buf,
+                )
+                .await
                 {
                     disconnect(
                         &write_events,
@@ -653,10 +675,17 @@ impl HybridSession {
         let read_pong_tx = critical_tx.clone();
         let read_metrics = Arc::clone(&metrics);
         let reader_handle = tokio::spawn(async move {
+            let mut plain_buf = vec![0u8; 65_536];
+            let mut cipher_buf = Vec::with_capacity(4096);
             loop {
                 let payload = tokio::select! {
                     () = read_shutdown.notified() => break,
-                    res = read_encrypted_payload(&mut tcp_read, &read_transport) => match res {
+                    res = read_encrypted_payload_with_bufs(
+                        &mut tcp_read,
+                        &read_transport,
+                        &mut plain_buf,
+                        &mut cipher_buf,
+                    ) => match res {
                         Ok(p) => p,
                         Err(e) => {
                             disconnect(
@@ -794,11 +823,12 @@ impl HybridSession {
                             );
                             break;
                         }
-                        let _ = hb_tx.try_send(ControlMessage::Heartbeat { timestamp_ms: now_ms });
                         if tick_count.is_multiple_of(2) {
                             let seq = hb_metrics.ping_seq.fetch_add(1, Ordering::Relaxed);
                             let sent_us = start_instant.elapsed().as_micros() as u64;
                             let _ = hb_tx.try_send(ControlMessage::Ping { seq, sent_us });
+                        } else {
+                            let _ = hb_tx.try_send(ControlMessage::Heartbeat { timestamp_ms: now_ms });
                         }
                         tick_count = tick_count.saturating_add(1);
                     }
@@ -821,6 +851,8 @@ impl HybridSession {
             closed,
             shutdown,
             tasks: Mutex::new(vec![writer_handle, reader_handle, udp_handle, hb_handle]),
+            #[cfg(target_os = "windows")]
+            _qos_guard: qos_guard,
         }
     }
 }
@@ -971,6 +1003,7 @@ async fn finish_initiator_setup(
     let setup_bytes =
         postcard::to_stdvec(&setup).map_err(|e| ProtoError::Serialization(e.to_string()))?;
 
+    let tcp_raw = capture_raw_tcp_socket(&stream);
     let (mut tcp_read, mut tcp_write) = stream.into_split();
     write_encrypted_payload(&mut tcp_write, &transport_mutex, &setup_bytes).await?;
 
@@ -984,6 +1017,7 @@ async fn finish_initiator_setup(
         ack.display_name,
         remote_udp_addr,
         udp_socket,
+        tcp_raw,
         &handshake_hash,
         &udp_secret,
         true,
@@ -1012,6 +1046,180 @@ async fn bind_udp_socket(
     let sock = UdpSocket::bind(bind_addr).await?;
     configure_low_latency_udp_socket(&sock);
     Ok(Arc::new(sock))
+}
+
+fn capture_raw_tcp_socket(stream: &TcpStream) -> Option<usize> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::io::AsRawSocket;
+        Some(stream.as_raw_socket() as usize)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = stream;
+        None
+    }
+}
+
+fn configure_low_latency_tcp_stream(stream: &TcpStream) {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::io::AsRawSocket;
+        use windows::Win32::Networking::WinSock::{
+            SIO_TCP_SET_ACK_FREQUENCY, SO_RCVBUF, SO_SNDBUF, SOCKET, SOL_SOCKET, WSAIoctl,
+            setsockopt,
+        };
+        let raw = SOCKET(stream.as_raw_socket() as usize);
+        let buf_bytes = 262_144i32.to_ne_bytes();
+        let ack_freq: u32 = 1;
+        let mut bytes_returned: u32 = 0;
+        // SAFETY: `raw` is an open TCP socket for the lifetime of `stream`; buffer sizes are validated.
+        unsafe {
+            let _ = setsockopt(raw, SOL_SOCKET, SO_SNDBUF, Some(&buf_bytes));
+            let _ = setsockopt(raw, SOL_SOCKET, SO_RCVBUF, Some(&buf_bytes));
+            let _ = WSAIoctl(
+                raw,
+                SIO_TCP_SET_ACK_FREQUENCY,
+                Some((&raw const ack_freq).cast()),
+                std::mem::size_of::<u32>() as u32,
+                None,
+                0,
+                &raw mut bytes_returned,
+                None,
+                None,
+            );
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = stream;
+}
+
+#[cfg(target_os = "windows")]
+struct QosFlowGuard(windows::Win32::Foundation::HANDLE);
+
+#[cfg(target_os = "windows")]
+// SAFETY: Windows qWave handles are thread-safe kernel handles closed once in `Drop`.
+unsafe impl Send for QosFlowGuard {}
+
+#[cfg(target_os = "windows")]
+// SAFETY: Windows qWave handles may be held behind `HybridSession` across async tasks until drop.
+unsafe impl Sync for QosFlowGuard {}
+
+#[cfg(target_os = "windows")]
+impl Drop for QosFlowGuard {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` was created by `QOSCreateHandle` and is closed once on session end.
+        unsafe {
+            let _ = windows::Win32::NetworkManagement::QoS::QOSCloseHandle(self.0);
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn register_qos_flows(
+    tcp_raw_socket: Option<usize>,
+    udp_socket: &UdpSocket,
+    remote_udp_addr: SocketAddr,
+) -> Option<QosFlowGuard> {
+    use std::os::windows::io::AsRawSocket;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::NetworkManagement::QoS::{
+        QOS_NON_ADAPTIVE_FLOW, QOS_VERSION, QOSAddSocketToFlow, QOSCreateHandle,
+        QOSTrafficTypeControl, QOSTrafficTypeVoice,
+    };
+    use windows::Win32::Networking::WinSock::{
+        AF_INET, AF_INET6, IN_ADDR, IN6_ADDR, SOCKADDR, SOCKADDR_IN, SOCKADDR_IN6, SOCKET,
+    };
+
+    #[repr(C)]
+    union SockAddrStorage {
+        v4: SOCKADDR_IN,
+        v6: SOCKADDR_IN6,
+    }
+
+    let version = QOS_VERSION {
+        MajorVersion: 1,
+        MinorVersion: 0,
+    };
+    let mut handle = HANDLE::default();
+    // SAFETY: `version` is initialized and `handle` is an out-pointer to stack memory.
+    let created = unsafe { QOSCreateHandle(&raw const version, &raw mut handle) };
+    if !created.as_bool() || handle.is_invalid() {
+        return None;
+    }
+
+    let guard = QosFlowGuard(handle);
+    let mut any_flow = false;
+
+    if let Some(raw) = tcp_raw_socket {
+        let mut flow_id: u32 = 0;
+        // SAFETY: `guard.0` is an open QoS handle and `raw` is the live connected TCP socket.
+        let ok = unsafe {
+            QOSAddSocketToFlow(
+                guard.0,
+                SOCKET(raw),
+                None,
+                QOSTrafficTypeControl,
+                Some(QOS_NON_ADAPTIVE_FLOW),
+                &raw mut flow_id,
+            )
+        };
+        if ok.as_bool() {
+            any_flow = true;
+        }
+    }
+
+    let storage = match remote_udp_addr {
+        SocketAddr::V4(v4) => SockAddrStorage {
+            v4: SOCKADDR_IN {
+                sin_family: AF_INET,
+                sin_port: v4.port().to_be(),
+                sin_addr: IN_ADDR {
+                    S_un: windows::Win32::Networking::WinSock::IN_ADDR_0 {
+                        S_addr: u32::from_ne_bytes(v4.ip().octets()),
+                    },
+                },
+                sin_zero: [0; 8],
+            },
+        },
+        SocketAddr::V6(v6) => SockAddrStorage {
+            v6: SOCKADDR_IN6 {
+                sin6_family: AF_INET6,
+                sin6_port: v6.port().to_be(),
+                sin6_flowinfo: v6.flowinfo(),
+                sin6_addr: IN6_ADDR {
+                    u: windows::Win32::Networking::WinSock::IN6_ADDR_0 {
+                        Byte: v6.ip().octets(),
+                    },
+                },
+                Anonymous: windows::Win32::Networking::WinSock::SOCKADDR_IN6_0 {
+                    sin6_scope_id: v6.scope_id(),
+                },
+            },
+        },
+    };
+    let mut udp_flow_id: u32 = 0;
+    let udp_raw = SOCKET(udp_socket.as_raw_socket() as usize);
+    // SAFETY: `guard.0` is an open QoS handle, `udp_raw` is bound, and `storage` starts with `SOCKADDR`.
+    let udp_ok = unsafe {
+        let addr_ptr: *const SOCKADDR = (&raw const storage).cast();
+        QOSAddSocketToFlow(
+            guard.0,
+            udp_raw,
+            Some(addr_ptr),
+            QOSTrafficTypeVoice,
+            Some(QOS_NON_ADAPTIVE_FLOW),
+            &raw mut udp_flow_id,
+        )
+    };
+    if udp_ok.as_bool() {
+        any_flow = true;
+    }
+
+    if !any_flow {
+        tracing::debug!("qWave QoS flows unavailable for {remote_udp_addr} (optional OS service)");
+    }
+    Some(guard)
 }
 
 fn configure_low_latency_udp_socket(sock: &UdpSocket) {

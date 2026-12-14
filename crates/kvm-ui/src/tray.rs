@@ -1,6 +1,6 @@
 //! Cross-platform system tray integration and procedural RGBA badge generator.
 
-use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
+use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 /// Live connection state reflected on the taskbar tray badge color.
@@ -28,8 +28,9 @@ pub enum TrayAction {
     OpenSettings,
     OpenDiagnostics,
     ShowOverlay,
-    ToggleUnifiedAltTab,
-    ToggleClipboard,
+    SetUnifiedAltTab(bool),
+    SetClipboard(bool),
+    SetAutoDpi(bool),
     Quit,
 }
 
@@ -39,10 +40,12 @@ pub struct TrayHandle {
     open_settings_id: MenuId,
     open_diag_id: MenuId,
     show_overlay_id: MenuId,
-    toggle_unified_id: MenuId,
-    toggle_clipboard_id: MenuId,
+    unified_item: CheckMenuItem,
+    clipboard_item: CheckMenuItem,
+    auto_dpi_item: CheckMenuItem,
     quit_id: MenuId,
     last_status: std::cell::Cell<TrayStatus>,
+    last_checks: std::cell::Cell<(bool, bool, bool)>,
 }
 
 /// Generates a crisp `size x size` RGBA tray badge tinted by [`TrayStatus`].
@@ -90,18 +93,22 @@ impl TrayHandle {
         let icon = Icon::from_rgba(icon_rgba, 32, 32)
             .map_err(|e| format!("construct tray icon bitmap: {e}"))?;
 
+        let diag_label = if cfg!(target_os = "windows") {
+            "Monitor && Diagnostics..."
+        } else {
+            "Monitor & Diagnostics..."
+        };
         let open_settings = MenuItem::new("Open Control Center...", true, None);
-        let open_diag = MenuItem::new("Monitor & Diagnostics...", true, None);
+        let open_diag = MenuItem::new(diag_label, true, None);
         let show_overlay = MenuItem::new("Preview Alt+Tab Switcher", true, None);
-        let toggle_unified = MenuItem::new("Toggle Unified Alt+Tab", true, None);
-        let toggle_clipboard = MenuItem::new("Toggle Shared Clipboard", true, None);
+        let unified_item = CheckMenuItem::new("Unified Alt+Tab", true, true, None);
+        let clipboard_item = CheckMenuItem::new("Shared Clipboard", true, true, None);
+        let auto_dpi_item = CheckMenuItem::new("Auto DPI Mouse Scaling", true, false, None);
         let quit = MenuItem::new("Quit yestkvm", true, None);
 
         let open_settings_id = open_settings.id().clone();
         let open_diag_id = open_diag.id().clone();
         let show_overlay_id = show_overlay.id().clone();
-        let toggle_unified_id = toggle_unified.id().clone();
-        let toggle_clipboard_id = toggle_clipboard.id().clone();
         let quit_id = quit.id().clone();
 
         let menu = Menu::new();
@@ -110,8 +117,9 @@ impl TrayHandle {
             &open_diag,
             &show_overlay,
             &PredefinedMenuItem::separator(),
-            &toggle_unified,
-            &toggle_clipboard,
+            &unified_item,
+            &clipboard_item,
+            &auto_dpi_item,
             &PredefinedMenuItem::separator(),
             &quit,
         ])
@@ -130,10 +138,12 @@ impl TrayHandle {
             open_settings_id,
             open_diag_id,
             show_overlay_id,
-            toggle_unified_id,
-            toggle_clipboard_id,
+            unified_item,
+            clipboard_item,
+            auto_dpi_item,
             quit_id,
             last_status: std::cell::Cell::new(TrayStatus::Standby),
+            last_checks: std::cell::Cell::new((true, true, false)),
         })
     }
 
@@ -147,6 +157,23 @@ impl TrayHandle {
             }
         }
         let _ = self.tray.set_tooltip(Some(tooltip));
+    }
+
+    /// Updates native checkmarks on tray toggle items when daemon settings change.
+    pub fn sync_checks(
+        &self,
+        unified_alt_tab: bool,
+        clipboard_enabled: bool,
+        dpi_scaling_enabled: bool,
+    ) {
+        let next = (unified_alt_tab, clipboard_enabled, dpi_scaling_enabled);
+        if self.last_checks.get() == next {
+            return;
+        }
+        self.last_checks.set(next);
+        self.unified_item.set_checked(unified_alt_tab);
+        self.clipboard_item.set_checked(clipboard_enabled);
+        self.auto_dpi_item.set_checked(dpi_scaling_enabled);
     }
 
     /// Polls pending tray clicks and menu selections without blocking the Slint UI loop.
@@ -176,11 +203,26 @@ impl TrayHandle {
             if event.id == self.show_overlay_id {
                 return Some(TrayAction::ShowOverlay);
             }
-            if event.id == self.toggle_unified_id {
-                return Some(TrayAction::ToggleUnifiedAltTab);
+            if event.id == *self.unified_item.id() {
+                let checked = self.unified_item.is_checked();
+                let mut cur = self.last_checks.get();
+                cur.0 = checked;
+                self.last_checks.set(cur);
+                return Some(TrayAction::SetUnifiedAltTab(checked));
             }
-            if event.id == self.toggle_clipboard_id {
-                return Some(TrayAction::ToggleClipboard);
+            if event.id == *self.clipboard_item.id() {
+                let checked = self.clipboard_item.is_checked();
+                let mut cur = self.last_checks.get();
+                cur.1 = checked;
+                self.last_checks.set(cur);
+                return Some(TrayAction::SetClipboard(checked));
+            }
+            if event.id == *self.auto_dpi_item.id() {
+                let checked = self.auto_dpi_item.is_checked();
+                let mut cur = self.last_checks.get();
+                cur.2 = checked;
+                self.last_checks.set(cur);
+                return Some(TrayAction::SetAutoDpi(checked));
             }
             if event.id == self.quit_id {
                 return Some(TrayAction::Quit);

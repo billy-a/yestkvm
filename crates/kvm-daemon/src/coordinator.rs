@@ -198,6 +198,7 @@ impl SessionCoordinator {
     pub fn set_unified_alt_tab(&mut self, enabled: bool) {
         self.unified_alt_tab = enabled;
         self.capture.set_swallow_alt_tab(enabled);
+        self.switcher.set_thumbnails_enabled(enabled);
         if !enabled {
             self.switcher.cancel_overlay();
             self.capture.set_overlay_active(false);
@@ -485,6 +486,7 @@ impl SessionCoordinator {
             net_ev = self.session.events().recv_async() => {
                 match net_ev {
                     Ok(SessionEvent::FastDelta(dgram)) => {
+                        self.last_input_activity = Instant::now();
                         let (dx, dy) = self.dpi_scaler.scale_delta(dgram.dx, dgram.dy);
                         if (dx != 0 || dy != 0)
                             && let Err(err) = self
@@ -705,6 +707,7 @@ impl SessionCoordinator {
                 virtual_key,
                 pressed,
             } => {
+                self.last_input_activity = Instant::now();
                 if let Some(mod_key) = vk_to_modifier(virtual_key) {
                     self.inbound_modifiers.set_pressed(mod_key, pressed);
                 }
@@ -717,6 +720,7 @@ impl SessionCoordinator {
                 }
             }
             ControlMessage::MouseButton { button, pressed } => {
+                self.last_input_activity = Instant::now();
                 if let Err(err) = self
                     .emulation
                     .emit(EmulatedInputEvent::MouseButton { button, pressed })
@@ -725,6 +729,7 @@ impl SessionCoordinator {
                 }
             }
             ControlMessage::MouseWheel { delta_x, delta_y } => {
+                self.last_input_activity = Instant::now();
                 if let Err(err) = self
                     .emulation
                     .emit(EmulatedInputEvent::MouseWheel { delta_x, delta_y })
@@ -733,6 +738,7 @@ impl SessionCoordinator {
                 }
             }
             ControlMessage::ScreenEdgeEnter { x, y } => {
+                self.last_input_activity = Instant::now();
                 if let Err(err) = self
                     .emulation
                     .emit(EmulatedInputEvent::MouseMoveAbs { x, y })
@@ -839,6 +845,7 @@ impl SessionCoordinator {
                 window_id,
                 warp_cursor,
             } => {
+                self.last_input_activity = Instant::now();
                 self.forwarding_active = false;
                 self.capture.set_forwarding_active(false);
                 self.remote_controlling_us = true;

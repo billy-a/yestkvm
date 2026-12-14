@@ -68,6 +68,7 @@ struct UiCache {
     last_error_seen: Option<String>,
     banner_expires_at: Option<std::time::Instant>,
     desired_tray: (TrayStatus, String),
+    desired_checks: (bool, bool, bool),
 }
 
 impl Default for UiCache {
@@ -91,6 +92,7 @@ impl Default for UiCache {
                 TrayStatus::Standby,
                 "yestkvm — Standby (Click to Show/Hide)".into(),
             ),
+            desired_checks: (true, true, false),
         }
     }
 }
@@ -507,6 +509,11 @@ fn apply_setup_snapshot(
         None => format!("yestkvm — Standby ({primary_ip}:{})", snap.listen_port),
     };
     cache.desired_tray = (tray_status, tray_tooltip);
+    cache.desired_checks = (
+        snap.unified_alt_tab,
+        snap.clipboard_enabled,
+        snap.dpi_scaling_enabled,
+    );
 
     s.set_version_text(format!("v{VERSION}").into());
     s.set_status_text(snap.connection_status.as_str().into());
@@ -790,6 +797,7 @@ async fn send_ipc_command(
                 let cache_ref = Arc::clone(cache);
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Ok(mut guard) = cache_ref.lock() {
+                        guard.desired_checks.1 = cfg.clipboard_enabled;
                         guard.banner_expires_at =
                             Some(std::time::Instant::now() + std::time::Duration::from_secs(4));
                     }
@@ -818,6 +826,7 @@ async fn send_ipc_command(
                 let cache_ref = Arc::clone(cache);
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Ok(mut guard) = cache_ref.lock() {
+                        guard.desired_checks.0 = cfg.unified_alt_tab;
                         guard.banner_expires_at =
                             Some(std::time::Instant::now() + std::time::Duration::from_secs(4));
                     }
@@ -852,6 +861,7 @@ async fn send_ipc_command(
                 let cache_ref = Arc::clone(cache);
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Ok(mut guard) = cache_ref.lock() {
+                        guard.desired_checks.2 = cfg.dpi_scaling_enabled;
                         guard.banner_expires_at =
                             Some(std::time::Instant::now() + std::time::Duration::from_secs(4));
                     }
@@ -1173,6 +1183,8 @@ fn main() {
                         }
                         return;
                     }
+                    #[cfg(target_os = "windows")]
+                    win32_overlay::enable_per_monitor_dpi_awareness();
                     kvm_daemon::runtime::run_daemon_blocking(cfg);
                 }
                 Err(err) => {
@@ -1702,6 +1714,11 @@ fn main() {
                 };
                 if let Ok(guard) = cache_ref.lock() {
                     handle.set_status(guard.desired_tray.0, &guard.desired_tray.1);
+                    handle.sync_checks(
+                        guard.desired_checks.0,
+                        guard.desired_checks.1,
+                        guard.desired_checks.2,
+                    );
                 }
                 while let Some(action) = handle.poll_action() {
                     match action {
@@ -1751,18 +1768,33 @@ fn main() {
                         TrayAction::ShowOverlay => {
                             let _ = tx.send(UiCommand::FetchOverlayWindows);
                         }
-                        TrayAction::ToggleUnifiedAltTab => {
-                            if let Some(s) = weak_s.upgrade() {
-                                let next = !s.get_unified_alt_tab();
-                                let _ = tx.send(UiCommand::SetUnifiedAltTab(next));
-                                let _ = tx.send(UiCommand::RefreshSetupState);
+                        TrayAction::SetUnifiedAltTab(enabled) => {
+                            if let Ok(mut guard) = cache_ref.lock() {
+                                guard.desired_checks.0 = enabled;
                             }
+                            let _ = tx.send(UiCommand::SetUnifiedAltTab(enabled));
+                            let _ = tx.send(UiCommand::RefreshSetupState);
                         }
-                        TrayAction::ToggleClipboard => {
-                            if let Some(s) = weak_s.upgrade() {
-                                let next = !s.get_clipboard_enabled();
-                                let _ = tx.send(UiCommand::SetClipboardEnabled(next));
+                        TrayAction::SetClipboard(enabled) => {
+                            if let Ok(mut guard) = cache_ref.lock() {
+                                guard.desired_checks.1 = enabled;
                             }
+                            let _ = tx.send(UiCommand::SetClipboardEnabled(enabled));
+                        }
+                        TrayAction::SetAutoDpi(enabled) => {
+                            let sensitivity_pct = {
+                                let mut guard = cache_ref.lock().expect("ui cache mutex");
+                                guard.desired_checks.2 = enabled;
+                                guard
+                                    .latest_setup
+                                    .as_ref()
+                                    .map_or(100, |s| s.mouse_sensitivity_pct)
+                            };
+                            let _ = tx.send(UiCommand::SetMouseScale {
+                                dpi_scaling_enabled: enabled,
+                                sensitivity_pct,
+                            });
+                            let _ = tx.send(UiCommand::RefreshSetupState);
                         }
                         TrayAction::Quit => {
                             let _ = slint::quit_event_loop();

@@ -207,9 +207,23 @@ pub async fn write_encrypted_payload<W: AsyncWriteExt + Unpin>(
     transport: &Mutex<snow::TransportState>,
     payload: &[u8],
 ) -> Result<(), TransportError> {
+    let mut plain_buf = Vec::with_capacity(payload.len().min(MAX_NOISE_CHUNK_PLAINTEXT) + 1);
+    let mut wire_buf = Vec::with_capacity(2 + payload.len().min(MAX_NOISE_CHUNK_PLAINTEXT) + 64);
+    write_encrypted_payload_with_bufs(writer, transport, payload, &mut plain_buf, &mut wire_buf)
+        .await
+}
+
+/// Encrypts and writes an arbitrarily sized payload using caller-provided scratch buffers,
+/// coalescing each length prefix and ciphertext into a single `write_all` call so TCP Delayed
+/// ACK never stalls a 2-byte header from its frame body.
+pub async fn write_encrypted_payload_with_bufs<W: AsyncWriteExt + Unpin>(
+    writer: &mut W,
+    transport: &Mutex<snow::TransportState>,
+    payload: &[u8],
+    plain_buf: &mut Vec<u8>,
+    wire_buf: &mut Vec<u8>,
+) -> Result<(), TransportError> {
     let total_chunks = payload.len().div_ceil(MAX_NOISE_CHUNK_PLAINTEXT).max(1);
-    let mut wire_buf = Vec::with_capacity(MAX_NOISE_CHUNK_PLAINTEXT + 64);
-    let mut plain_buf = Vec::with_capacity(MAX_NOISE_CHUNK_PLAINTEXT + 1);
 
     for idx in 0..total_chunks {
         let start = idx * MAX_NOISE_CHUNK_PLAINTEXT;
@@ -220,19 +234,19 @@ pub async fn write_encrypted_payload<W: AsyncWriteExt + Unpin>(
         plain_buf.push(is_final);
         plain_buf.extend_from_slice(&payload[start..end]);
 
-        wire_buf.resize(plain_buf.len() + 32, 0);
+        wire_buf.resize(2 + plain_buf.len() + 32, 0);
         let enc_len = {
             let mut guard = transport
                 .lock()
                 .map_err(|_| TransportError::Encryption("Noise transport lock poisoned".into()))?;
             guard
-                .write_message(&plain_buf, &mut wire_buf)
+                .write_message(plain_buf, &mut wire_buf[2..])
                 .map_err(|e| TransportError::Encryption(format!("Noise encrypt failed: {e}")))?
         };
         let frame_len = u16::try_from(enc_len)
             .map_err(|_| TransportError::Encryption("encrypted frame exceeds u16".into()))?;
-        writer.write_all(&frame_len.to_be_bytes()).await?;
-        writer.write_all(&wire_buf[..enc_len]).await?;
+        wire_buf[..2].copy_from_slice(&frame_len.to_be_bytes());
+        writer.write_all(&wire_buf[..2 + enc_len]).await?;
     }
     Ok(())
 }
@@ -242,8 +256,23 @@ pub async fn read_encrypted_payload<R: AsyncReadExt + Unpin>(
     reader: &mut R,
     transport: &Mutex<snow::TransportState>,
 ) -> Result<Vec<u8>, TransportError> {
-    let mut out = Vec::new();
     let mut plain_buf = vec![0u8; 65_536];
+    let mut cipher_buf = Vec::with_capacity(4096);
+    read_encrypted_payload_with_bufs(reader, transport, &mut plain_buf, &mut cipher_buf).await
+}
+
+/// Reads and decrypts a complete chunked Noise transport payload using caller-provided scratch
+/// buffers to avoid per-message heap allocations on the control path.
+pub async fn read_encrypted_payload_with_bufs<R: AsyncReadExt + Unpin>(
+    reader: &mut R,
+    transport: &Mutex<snow::TransportState>,
+    plain_buf: &mut Vec<u8>,
+    cipher_buf: &mut Vec<u8>,
+) -> Result<Vec<u8>, TransportError> {
+    if plain_buf.len() < 65_536 {
+        plain_buf.resize(65_536, 0);
+    }
+    let mut out = Vec::new();
 
     loop {
         let mut len_buf = [0u8; 2];
@@ -255,15 +284,15 @@ pub async fn read_encrypted_payload<R: AsyncReadExt + Unpin>(
             ));
         }
 
-        let mut cipher_buf = vec![0u8; frame_len];
-        reader.read_exact(&mut cipher_buf).await?;
+        cipher_buf.resize(frame_len, 0);
+        reader.read_exact(&mut cipher_buf[..frame_len]).await?;
 
         let dec_len = {
             let mut guard = transport
                 .lock()
                 .map_err(|_| TransportError::Encryption("Noise transport lock poisoned".into()))?;
             guard
-                .read_message(&cipher_buf, &mut plain_buf)
+                .read_message(&cipher_buf[..frame_len], plain_buf)
                 .map_err(|e| TransportError::Encryption(format!("Noise decrypt failed: {e}")))?
         };
 
@@ -288,4 +317,126 @@ pub async fn read_encrypted_payload<R: AsyncReadExt + Unpin>(
     }
 
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+    use tokio::io::AsyncWrite;
+
+    struct WriteCountingSink<W> {
+        inner: W,
+        write_calls: usize,
+    }
+
+    impl<W: AsyncWrite + Unpin> AsyncWrite for WriteCountingSink<W> {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            self.write_calls += 1;
+            Pin::new(&mut self.inner).poll_write(cx, buf)
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    fn make_transport_pair() -> (Mutex<snow::TransportState>, Mutex<snow::TransportState>) {
+        let params: snow::params::NoiseParams = NOISE_PATTERN_PAIRING.parse().unwrap();
+        let kp_i = snow::Builder::new(params.clone())
+            .generate_keypair()
+            .unwrap();
+        let kp_r = snow::Builder::new(params.clone())
+            .generate_keypair()
+            .unwrap();
+        let mut hs_i = snow::Builder::new(params.clone())
+            .local_private_key(&kp_i.private)
+            .unwrap()
+            .build_initiator()
+            .unwrap();
+        let mut hs_r = snow::Builder::new(params)
+            .local_private_key(&kp_r.private)
+            .unwrap()
+            .build_responder()
+            .unwrap();
+
+        let mut buf = vec![0u8; 4096];
+        let mut out = vec![0u8; 4096];
+        let n = hs_i.write_message(&[], &mut buf).unwrap();
+        hs_r.read_message(&buf[..n], &mut out).unwrap();
+        let n = hs_r.write_message(&[], &mut buf).unwrap();
+        hs_i.read_message(&buf[..n], &mut out).unwrap();
+        let n = hs_i.write_message(&[], &mut buf).unwrap();
+        hs_r.read_message(&buf[..n], &mut out).unwrap();
+
+        (
+            Mutex::new(hs_i.into_transport_mode().unwrap()),
+            Mutex::new(hs_r.into_transport_mode().unwrap()),
+        )
+    }
+
+    #[tokio::test]
+    async fn single_chunk_coalesces_header_and_ciphertext_into_one_write() {
+        let (tx_state, rx_state) = make_transport_pair();
+        let (client, mut server) = tokio::io::duplex(8192);
+        let mut sink = WriteCountingSink {
+            inner: client,
+            write_calls: 0,
+        };
+
+        let payload = b"ping-pong-coalesced-frame";
+        write_encrypted_payload(&mut sink, &tx_state, payload)
+            .await
+            .unwrap();
+        assert_eq!(sink.write_calls, 1);
+        drop(sink);
+
+        let recovered = read_encrypted_payload(&mut server, &rx_state)
+            .await
+            .unwrap();
+        assert_eq!(recovered, payload);
+    }
+
+    #[tokio::test]
+    async fn multi_chunk_roundtrip_with_reusable_buffers() {
+        let (tx_state, rx_state) = make_transport_pair();
+        let (mut client, mut server) = tokio::io::duplex(256 * 1024);
+
+        let payload = vec![0xA5u8; MAX_NOISE_CHUNK_PLAINTEXT * 2 + 512];
+        let expected = payload.clone();
+        let writer_task = tokio::spawn(async move {
+            let mut plain = Vec::new();
+            let mut wire = Vec::new();
+            write_encrypted_payload_with_bufs(
+                &mut client,
+                &tx_state,
+                &payload,
+                &mut plain,
+                &mut wire,
+            )
+            .await
+            .unwrap();
+        });
+
+        let mut r_plain = Vec::new();
+        let mut r_cipher = Vec::new();
+        let recovered =
+            read_encrypted_payload_with_bufs(&mut server, &rx_state, &mut r_plain, &mut r_cipher)
+                .await
+                .unwrap();
+        writer_task.await.unwrap();
+        assert_eq!(recovered, expected);
+    }
 }

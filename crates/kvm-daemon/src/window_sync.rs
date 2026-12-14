@@ -33,6 +33,7 @@ pub struct UnifiedSwitcherEngine {
     last_thumb_broadcast: HashMap<WindowId, Instant>,
     pending_icons: HashMap<[u8; 32], PendingIconTransfer>,
     requested_icons: HashSet<[u8; 32]>,
+    thumbnails_enabled: bool,
     overlay: OverlaySessionState,
 }
 
@@ -43,7 +44,7 @@ impl UnifiedSwitcherEngine {
             window_mgr,
             aggregator: UnifiedWindowAggregator::new(),
             icon_cache: IconCache::new(256),
-            thumbnail_cache: IconCache::new(64),
+            thumbnail_cache: IconCache::new(32),
             known_window_icons: HashMap::new(),
             known_window_thumbs: HashMap::new(),
             mru_seq: 1_000,
@@ -53,8 +54,13 @@ impl UnifiedSwitcherEngine {
             last_thumb_broadcast: HashMap::new(),
             pending_icons: HashMap::new(),
             requested_icons: HashSet::new(),
+            thumbnails_enabled: true,
             overlay: OverlaySessionState::new(),
         }
+    }
+
+    pub fn set_thumbnails_enabled(&mut self, enabled: bool) {
+        self.thumbnails_enabled = enabled;
     }
 
     fn next_mru_seq(&mut self) -> u64 {
@@ -330,7 +336,12 @@ impl UnifiedSwitcherEngine {
     ) -> Vec<ControlMessage> {
         let mut requests = Vec::new();
         for win in &windows {
-            for hash in [win.icon_hash, win.thumbnail_hash].into_iter().flatten() {
+            let hashes: [Option<[u8; 32]>; 2] = if self.thumbnails_enabled {
+                [win.icon_hash, win.thumbnail_hash]
+            } else {
+                [win.icon_hash, None]
+            };
+            for hash in hashes.into_iter().flatten() {
                 if !self.icon_cache.contains(&hash)
                     && !self.thumbnail_cache.contains(&hash)
                     && self.requested_icons.insert(hash)
