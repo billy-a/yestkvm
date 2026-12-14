@@ -161,6 +161,11 @@ impl SessionCoordinator {
         self.forwarding_active
     }
 
+    /// Gracefully closes the underlying hybrid transport session so standby can resume.
+    pub fn close_session(&self) {
+        self.session.close();
+    }
+
     pub fn emulation_mut(&mut self) -> &mut dyn InputEmulation {
         self.emulation.as_mut()
     }

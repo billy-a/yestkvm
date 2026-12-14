@@ -94,12 +94,50 @@ pub struct PeerMonitorItem {
     pub monitor: MonitorRect,
 }
 
+/// Peer discovered automatically over mDNS (`_yestkvm._tcp.local.`).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DiscoveredPeerItem {
+    pub peer_id: PeerId,
+    pub display_name: String,
+    pub endpoint: String,
+}
+
+/// Active 6-digit Trust-On-First-Use verification state shown in the Setup UI.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct PendingPairingInfo {
+    pub peer_id: PeerId,
+    pub display_name: String,
+    pub tofu_code: String,
+    pub incoming: bool,
+}
+
+/// Comprehensive setup & connection snapshot returned to the GUI Setup Center.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SetupStateSnapshot {
+    pub local_peer_id: PeerId,
+    pub display_name: String,
+    pub local_addresses: Vec<String>,
+    pub listen_port: u16,
+    pub udp_port: u16,
+    pub network_profile: String,
+    pub clipboard_enabled: bool,
+    pub connection_status: String,
+    pub connected_peer: Option<PeerSummary>,
+    pub pending_pairing: Option<PendingPairingInfo>,
+    pub discovered_peers: Vec<DiscoveredPeerItem>,
+    pub paired_peers: Vec<PeerSummary>,
+    pub monitors: Vec<PeerMonitorItem>,
+    pub links: Vec<MonitorLink>,
+    pub last_error: Option<String>,
+}
+
 /// Commands issued by `yestkvm-ui` or `yestkvm-cli` to `yestkvm-daemon`.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum IpcRequest {
     Ping,
     GetStatus,
     GetConfig,
+    GetSetupState,
     SetClipboardEnabled {
         enabled: bool,
     },
@@ -118,6 +156,14 @@ pub enum IpcRequest {
         source_edge: ScreenEdge,
         target_peer: PeerId,
         target_monitor_id: String,
+    },
+    ConnectPeer {
+        endpoint: String,
+    },
+    DisconnectPeer,
+    RespondPairing {
+        peer_id: PeerId,
+        approve: bool,
     },
     AddManualPeer {
         endpoint: String,
@@ -151,6 +197,7 @@ pub enum IpcResponse {
         window_count: usize,
     },
     Config(DaemonConfigSummary),
+    SetupState(Box<SetupStateSnapshot>),
     Windows(Vec<WindowInfo>),
     FocusOutcome(FocusOutcome),
     Peers(Vec<PeerSummary>),
@@ -232,5 +279,53 @@ mod tests {
         let ev_json = serde_json::to_string(&ev).unwrap();
         let decoded_ev: IpcResponse = serde_json::from_str(&ev_json).unwrap();
         assert_eq!(decoded_ev, ev);
+
+        let setup_reqs = [
+            IpcRequest::GetSetupState,
+            IpcRequest::ConnectPeer {
+                endpoint: "192.168.1.50:24800".into(),
+            },
+            IpcRequest::DisconnectPeer,
+            IpcRequest::RespondPairing {
+                peer_id: PeerId::from_bytes([3u8; 32]),
+                approve: true,
+            },
+        ];
+        for r in setup_reqs {
+            let s = serde_json::to_string(&r).unwrap();
+            assert_eq!(serde_json::from_str::<IpcRequest>(&s).unwrap(), r);
+        }
+
+        let setup_resp = IpcResponse::SetupState(Box::new(SetupStateSnapshot {
+            local_peer_id: PeerId::from_bytes([1u8; 32]),
+            display_name: "DESKTOP-A".into(),
+            local_addresses: vec!["192.168.1.10".into()],
+            listen_port: 24800,
+            udp_port: 24801,
+            network_profile: "Private".into(),
+            clipboard_enabled: true,
+            connection_status: "Ready".into(),
+            connected_peer: None,
+            pending_pairing: Some(PendingPairingInfo {
+                peer_id: PeerId::from_bytes([2u8; 32]),
+                display_name: "LAPTOP-B".into(),
+                tofu_code: "123-456".into(),
+                incoming: true,
+            }),
+            discovered_peers: vec![DiscoveredPeerItem {
+                peer_id: PeerId::from_bytes([2u8; 32]),
+                display_name: "LAPTOP-B".into(),
+                endpoint: "192.168.1.50:24800".into(),
+            }],
+            paired_peers: vec![],
+            monitors: vec![],
+            links: vec![],
+            last_error: None,
+        }));
+        assert_eq!(
+            serde_json::from_str::<IpcResponse>(&serde_json::to_string(&setup_resp).unwrap())
+                .unwrap(),
+            setup_resp
+        );
     }
 }

@@ -16,6 +16,8 @@ fn print_help() {
     println!("    windows [FILTER]    List unified cross-PC windows");
     println!("    peers               List paired local peers");
     println!("    add-peer <ip:port>  Register manual LAN endpoint fallback (bypass mDNS)");
+    println!("    connect <ip[:port]> Initiate Noise pairing/connection via running daemon");
+    println!("    disconnect          Close the active remote peer session cleanly");
     println!("    unpair <hex-id>     Remove a pinned peer from OS keystore");
 }
 
@@ -188,6 +190,36 @@ fn main() {
                 .build()
                 .expect("build CLI runtime");
             match rt.block_on(query_daemon(IpcRequest::AddManualPeer { endpoint })) {
+                Ok(IpcResponse::Ok { message }) => println!("{message}"),
+                Ok(other) => println!("daemon_response: {other:?}"),
+                Err(msg) => println!("daemon: offline ({msg})"),
+            }
+        }
+        Some("connect") => {
+            let Some(endpoint) = args.next() else {
+                eprintln!("Usage: yestkvm-cli connect <ip[:port]>");
+                std::process::exit(2);
+            };
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("build CLI runtime");
+            match rt.block_on(query_daemon(IpcRequest::ConnectPeer { endpoint })) {
+                Ok(IpcResponse::Ok { message }) => println!("{message}"),
+                Ok(IpcResponse::Error(err)) => {
+                    eprintln!("Error: {err}");
+                    std::process::exit(1);
+                }
+                Ok(other) => println!("daemon_response: {other:?}"),
+                Err(msg) => println!("daemon: offline ({msg})"),
+            }
+        }
+        Some("disconnect") => {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("build CLI runtime");
+            match rt.block_on(query_daemon(IpcRequest::DisconnectPeer)) {
                 Ok(IpcResponse::Ok { message }) => println!("{message}"),
                 Ok(other) => println!("daemon_response: {other:?}"),
                 Err(msg) => println!("daemon: offline ({msg})"),

@@ -8,7 +8,8 @@ use kvm_discovery::{DeviceIdentity, InMemorySecretStore};
 use kvm_input_capture::mock::MockInputCapture;
 use kvm_input_emulation::{EmulatedInputEvent, EmulationError, InputEmulation};
 use kvm_ipc::{
-    DaemonConfigSummary, IpcClient, IpcRequest, IpcResponse, IpcServer, PeerMonitorItem,
+    DaemonConfigSummary, DiscoveredPeerItem, IpcClient, IpcRequest, IpcResponse, IpcServer,
+    PeerMonitorItem, PendingPairingInfo, SetupStateSnapshot,
 };
 use kvm_proto::{HybridConfig, HybridListener, HybridSession, PeerAuthPolicy};
 use kvm_window_mgr::macos_logic::{
@@ -570,4 +571,127 @@ fn release_packaging_manifests_are_valid_and_pre_signpath_safe() {
             .unwrap_or_else(|e| panic!("missing or unreadable {doc}: {e}"));
         assert!(!content.trim().is_empty(), "{doc} should not be empty");
     }
+}
+
+#[tokio::test]
+async fn setup_center_ipc_roundtrips_state_connect_pairing_and_disconnect() {
+    #[cfg(windows)]
+    let endpoint = format!(r"\\.\pipe\yestkvm-test-setup-{}", std::process::id());
+    #[cfg(not(windows))]
+    let endpoint = format!("/tmp/yestkvm-test-setup-{}.sock", std::process::id());
+
+    let local_peer = PeerId::from_bytes([1u8; 32]);
+    let remote_peer = PeerId::from_bytes([2u8; 32]);
+    let mut server = IpcServer::bind(&endpoint).unwrap();
+    let srv_task = tokio::spawn(async move {
+        let mut conn = server.accept().await.unwrap();
+        let mut status = "Ready — Select a PC".to_string();
+        let mut pending = Some(PendingPairingInfo {
+            peer_id: remote_peer,
+            display_name: "LAPTOP-B".into(),
+            tofu_code: "482-910".into(),
+            incoming: true,
+        });
+
+        for _ in 0..4 {
+            let req = conn.recv::<IpcRequest>().await.unwrap();
+            let resp = match req {
+                IpcRequest::GetSetupState => {
+                    IpcResponse::SetupState(Box::new(SetupStateSnapshot {
+                        local_peer_id: local_peer,
+                        display_name: "DESKTOP-A".into(),
+                        local_addresses: vec!["192.168.1.42".into()],
+                        listen_port: 24800,
+                        udp_port: 24801,
+                        network_profile: "Private".into(),
+                        clipboard_enabled: true,
+                        connection_status: status.clone(),
+                        connected_peer: None,
+                        pending_pairing: pending.clone(),
+                        discovered_peers: vec![DiscoveredPeerItem {
+                            peer_id: remote_peer,
+                            display_name: "LAPTOP-B".into(),
+                            endpoint: "192.168.1.50:24800".into(),
+                        }],
+                        paired_peers: vec![],
+                        monitors: vec![],
+                        links: vec![],
+                        last_error: None,
+                    }))
+                }
+                IpcRequest::ConnectPeer { endpoint } => {
+                    status = format!("Connecting to {endpoint}...");
+                    IpcResponse::Ok {
+                        message: format!("Connecting to {endpoint}..."),
+                    }
+                }
+                IpcRequest::RespondPairing { peer_id, approve } => {
+                    assert_eq!(peer_id, remote_peer);
+                    pending = None;
+                    status = if approve {
+                        "Connected to LAPTOP-B".into()
+                    } else {
+                        "Rejected".into()
+                    };
+                    IpcResponse::Ok {
+                        message: "Pairing approved".into(),
+                    }
+                }
+                IpcRequest::DisconnectPeer => {
+                    status = "Ready — Select a PC".into();
+                    IpcResponse::Ok {
+                        message: "Disconnecting active session...".into(),
+                    }
+                }
+                other => IpcResponse::Error(format!("unexpected request: {other:?}")),
+            };
+            conn.send(&resp).await.unwrap();
+        }
+    });
+
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    let mut client = IpcClient::connect(&endpoint).await.unwrap();
+
+    let IpcResponse::SetupState(snap) = client.request(&IpcRequest::GetSetupState).await.unwrap()
+    else {
+        panic!("expected SetupState");
+    };
+    assert_eq!(snap.display_name, "DESKTOP-A");
+    assert_eq!(snap.local_addresses, vec!["192.168.1.42"]);
+    assert_eq!(snap.discovered_peers.len(), 1);
+    assert_eq!(snap.pending_pairing.unwrap().tofu_code, "482-910");
+
+    assert_eq!(
+        client
+            .request(&IpcRequest::ConnectPeer {
+                endpoint: "192.168.1.50:24800".into()
+            })
+            .await
+            .unwrap(),
+        IpcResponse::Ok {
+            message: "Connecting to 192.168.1.50:24800...".into()
+        }
+    );
+
+    assert_eq!(
+        client
+            .request(&IpcRequest::RespondPairing {
+                peer_id: remote_peer,
+                approve: true
+            })
+            .await
+            .unwrap(),
+        IpcResponse::Ok {
+            message: "Pairing approved".into()
+        }
+    );
+
+    assert_eq!(
+        client.request(&IpcRequest::DisconnectPeer).await.unwrap(),
+        IpcResponse::Ok {
+            message: "Disconnecting active session...".into()
+        }
+    );
+
+    srv_task.await.unwrap();
 }

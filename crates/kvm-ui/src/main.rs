@@ -4,15 +4,18 @@ mod tray;
 #[cfg(target_os = "windows")]
 mod win32_overlay;
 
-use kvm_core::{PeerId, WindowId, WindowInfo};
+use kvm_core::{PeerId, ScreenEdge, WindowId, WindowInfo};
 use kvm_ipc::{
     DEFAULT_IPC_ENDPOINT, IpcClient, IpcRequest, IpcResponse, OverlayIpcEvent, OverlayWindowItem,
+    SetupStateSnapshot,
 };
 use raw_window_handle::HasWindowHandle;
 use slint::{
-    ComponentHandle, Image, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString, VecModel,
+    CloseRequestResponse, ComponentHandle, Image, ModelRc, Rgba8Pixel, SharedPixelBuffer,
+    SharedString, VecModel,
 };
 use std::collections::HashMap;
+use std::process::{Child, Command, Stdio};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use tray::TrayAction;
@@ -20,9 +23,16 @@ use tray::TrayAction;
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 enum UiCommand {
-    RefreshSettings,
+    RefreshSetupState,
     SetClipboardEnabled(bool),
-    AddManualPeer(String),
+    ConnectPeer(String),
+    DisconnectPeer,
+    RespondPairing {
+        peer_id: PeerId,
+        approve: bool,
+    },
+    UnpairPeer(String),
+    SetQuickEdge(ScreenEdge),
     FocusWindow {
         peer_id: PeerId,
         window_id: WindowId,
@@ -36,6 +46,95 @@ struct UiCache {
     query: String,
     selected_index: usize,
     icons: HashMap<[u8; 32], (u32, u32, Vec<u8>)>,
+    latest_setup: Option<SetupStateSnapshot>,
+    last_incoming_code: Option<String>,
+    last_error_seen: Option<String>,
+}
+
+fn parse_quick_edge(raw: &str) -> Option<ScreenEdge> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "left" => Some(ScreenEdge::Left),
+        "right" => Some(ScreenEdge::Right),
+        "top" => Some(ScreenEdge::Top),
+        "bottom" => Some(ScreenEdge::Bottom),
+        _ => None,
+    }
+}
+
+fn format_local_address_badge(display_name: &str, ips: &[String], listen_port: u16) -> String {
+    let primary_ip = ips.first().map(String::as_str).unwrap_or("127.0.0.1");
+    format!("{display_name} • {primary_ip}:{listen_port}")
+}
+
+fn edge_label(edge: ScreenEdge) -> &'static str {
+    match edge {
+        ScreenEdge::Left => "Left",
+        ScreenEdge::Right => "Right",
+        ScreenEdge::Top => "Top",
+        ScreenEdge::Bottom => "Bottom",
+    }
+}
+
+async fn ensure_daemon_running(child_slot: &Arc<Mutex<Option<Child>>>) -> Result<(), String> {
+    if IpcClient::connect(DEFAULT_IPC_ENDPOINT).await.is_ok() {
+        return Ok(());
+    }
+
+    #[cfg(windows)]
+    let bin_name = "yestkvm-daemon.exe";
+    #[cfg(not(windows))]
+    let bin_name = "yestkvm-daemon";
+
+    let daemon_path = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join(bin_name)))
+        .filter(|path| path.exists())
+        .unwrap_or_else(|| std::path::PathBuf::from(bin_name));
+
+    let mut cmd = Command::new(&daemon_path);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("failed to launch {}: {e}", daemon_path.display()))?;
+    *child_slot.lock().expect("daemon child mutex") = Some(child);
+
+    for _ in 0..20 {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        if IpcClient::connect(DEFAULT_IPC_ENDPOINT).await.is_ok() {
+            return Ok(());
+        }
+    }
+    Err("Started background daemon, waiting for IPC readiness...".into())
+}
+
+fn open_system_network_settings() {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let _ = Command::new("cmd")
+            .args(["/C", "start", "", "ms-settings:network-status"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = Command::new("open")
+            .arg("x-apple.systempreferences:com.apple.Network-Settings.extension")
+            .spawn();
+    }
 }
 
 fn rgba_to_slint_image(width: u32, height: u32, rgba: &[u8]) -> Option<Image> {
@@ -114,6 +213,114 @@ fn verify_headless_self_check() {
     println!("yestkvm-ui {VERSION} self-check ok (ipc={DEFAULT_IPC_ENDPOINT})");
 }
 
+fn apply_setup_snapshot(s: &SettingsWindow, snap: &SetupStateSnapshot, cache: &mut UiCache) {
+    s.set_version_text(format!("yestkvm {VERSION} (GPL-3.0-or-later)").into());
+    s.set_status_text(snap.connection_status.as_str().into());
+    s.set_peer_name(snap.display_name.as_str().into());
+    s.set_local_address_text(
+        format_local_address_badge(&snap.display_name, &snap.local_addresses, snap.listen_port)
+            .into(),
+    );
+    s.set_network_profile(snap.network_profile.as_str().into());
+    s.set_ports_text(format!("TCP {} / UDP {}", snap.listen_port, snap.udp_port).into());
+    s.set_clipboard_enabled(snap.clipboard_enabled);
+    s.set_has_connected_peer(snap.connected_peer.is_some());
+
+    if let Some(pending) = &snap.pending_pairing {
+        s.set_has_pending_pairing(true);
+        s.set_pending_pairing_incoming(pending.incoming);
+        s.set_pending_pairing_title(
+            if pending.incoming {
+                format!("Incoming pairing request from {}", pending.display_name)
+            } else {
+                format!("Connecting to {}", pending.display_name)
+            }
+            .into(),
+        );
+        s.set_pending_tofu_code(pending.tofu_code.as_str().into());
+        if pending.incoming && cache.last_incoming_code.as_deref() != Some(&pending.tofu_code) {
+            cache.last_incoming_code = Some(pending.tofu_code.clone());
+            let _ = s.show();
+        }
+    } else {
+        s.set_has_pending_pairing(false);
+        s.set_pending_pairing_incoming(false);
+        s.set_pending_pairing_title("".into());
+        s.set_pending_tofu_code("".into());
+        cache.last_incoming_code = None;
+    }
+
+    let discovered: Vec<DiscoveredPeerRow> = snap
+        .discovered_peers
+        .iter()
+        .map(|d| DiscoveredPeerRow {
+            name: d.display_name.as_str().into(),
+            endpoint: d.endpoint.as_str().into(),
+        })
+        .collect();
+    s.set_discovered_peers(ModelRc::from(Rc::new(VecModel::from(discovered))));
+
+    let paired: Vec<PairedPeerRow> = snap
+        .paired_peers
+        .iter()
+        .map(|p| PairedPeerRow {
+            name: p.display_name.as_str().into(),
+            peer_hex: p.peer_id.short_hex().into(),
+            connected: p.connected,
+        })
+        .collect();
+    s.set_paired_peers(ModelRc::from(Rc::new(VecModel::from(paired))));
+
+    let monitor_rows: Vec<SharedString> = snap
+        .monitors
+        .iter()
+        .map(|m| {
+            format!(
+                "[{}] {} {}x{} @ {},{} DPI={}%",
+                m.peer_id.short_hex(),
+                m.monitor.id,
+                m.monitor.width,
+                m.monitor.height,
+                m.monitor.x,
+                m.monitor.y,
+                m.monitor.dpi_scale.0
+            )
+            .into()
+        })
+        .collect();
+    s.set_monitors(ModelRc::from(Rc::new(VecModel::from(monitor_rows))));
+
+    let active_edge = snap
+        .links
+        .iter()
+        .find(|l| l.source_peer == snap.local_peer_id)
+        .map(|l| edge_label(l.source_edge))
+        .unwrap_or("");
+    s.set_active_edge(active_edge.into());
+
+    if snap.last_error.is_some() && snap.last_error != cache.last_error_seen {
+        if let Some(err) = &snap.last_error {
+            s.set_banner_message(err.as_str().into());
+            s.set_banner_is_error(true);
+        }
+        cache.last_error_seen = snap.last_error.clone();
+    } else if snap.last_error.is_none() {
+        cache.last_error_seen = None;
+    }
+
+    cache.latest_setup = Some(snap.clone());
+}
+
+fn set_settings_banner(weak_settings: &slint::Weak<SettingsWindow>, msg: String, is_error: bool) {
+    let weak_s = weak_settings.clone();
+    let _ = slint::invoke_from_event_loop(move || {
+        if let Some(s) = weak_s.upgrade() {
+            s.set_banner_message(msg.into());
+            s.set_banner_is_error(is_error);
+        }
+    });
+}
+
 async fn send_ipc_command(
     cmd: UiCommand,
     weak_settings: &slint::Weak<SettingsWindow>,
@@ -121,91 +328,27 @@ async fn send_ipc_command(
     cache: &Arc<Mutex<UiCache>>,
 ) {
     match cmd {
-        UiCommand::RefreshSettings => {
+        UiCommand::RefreshSetupState => {
             let Ok(mut client) = IpcClient::connect(DEFAULT_IPC_ENDPOINT).await else {
                 let weak_s = weak_settings.clone();
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(s) = weak_s.upgrade() {
-                        s.set_status_text("Daemon: Offline (start yestkvm-daemon)".into());
+                        s.set_status_text("Daemon starting / reconnecting...".into());
                     }
                 });
                 return;
             };
-
-            let status = client.request(&IpcRequest::GetStatus).await.ok();
-            let config = client.request(&IpcRequest::GetConfig).await.ok();
-            let monitors = client.request(&IpcRequest::ListMonitors).await.ok();
-            let peers = client.request(&IpcRequest::ListPeers).await.ok();
-
-            let weak_s = weak_settings.clone();
-            let _ = slint::invoke_from_event_loop(move || {
-                let Some(s) = weak_s.upgrade() else { return };
-                s.set_version_text(format!("yestkvm {VERSION} (GPL-3.0-or-later)").into());
-                if let Some(IpcResponse::Status {
-                    active_peer,
-                    peer_count,
-                    window_count,
-                }) = status
-                {
-                    let label = match active_peer {
-                        Some(id) => format!(
-                            "Daemon: Online • Forwarding {} ({peer_count} peer, {window_count} windows)",
-                            id.short_hex()
-                        ),
-                        None => format!("Daemon: Online • Local Control ({window_count} windows)"),
-                    };
-                    s.set_status_text(label.into());
-                }
-                if let Some(IpcResponse::Config(cfg)) = config {
-                    s.set_peer_name(cfg.display_name.into());
-                    s.set_network_profile(cfg.network_profile.into());
-                    s.set_ports_text(
-                        format!("TCP {} / UDP {}", cfg.listen_port, cfg.udp_port).into(),
-                    );
-                    s.set_clipboard_enabled(cfg.clipboard_enabled);
-                }
-                if let Some(IpcResponse::Monitors { monitors, links }) = monitors {
-                    let items: Vec<SharedString> = monitors
-                        .into_iter()
-                        .map(|m| {
-                            let link_note = links
-                                .iter()
-                                .find(|l| {
-                                    l.source_peer == m.peer_id
-                                        && l.source_monitor_id == m.monitor.id
-                                })
-                                .map(|l| {
-                                    format!(" [{:?} -> {}]", l.source_edge, l.target_monitor_id)
-                                })
-                                .unwrap_or_default();
-                            format!(
-                                "[{}] {} {}x{} @ {},{} DPI={}%{}",
-                                m.peer_id.short_hex(),
-                                m.monitor.id,
-                                m.monitor.width,
-                                m.monitor.height,
-                                m.monitor.x,
-                                m.monitor.y,
-                                m.monitor.dpi_scale.0,
-                                link_note
-                            )
-                            .into()
-                        })
-                        .collect();
-                    s.set_monitors(ModelRc::from(Rc::new(VecModel::from(items))));
-                }
-                if let Some(IpcResponse::Peers(list)) = peers {
-                    let items: Vec<SharedString> = list
-                        .into_iter()
-                        .map(|p| {
-                            let state = if p.connected { "connected" } else { "paired" };
-                            format!("{} ({}) [{}]", p.display_name, p.peer_id.short_hex(), state)
-                                .into()
-                        })
-                        .collect();
-                    s.set_peers(ModelRc::from(Rc::new(VecModel::from(items))));
-                }
-            });
+            if let Ok(IpcResponse::SetupState(snap)) =
+                client.request(&IpcRequest::GetSetupState).await
+            {
+                let weak_s = weak_settings.clone();
+                let cache_ref = Arc::clone(cache);
+                let _ = slint::invoke_from_event_loop(move || {
+                    let Some(s) = weak_s.upgrade() else { return };
+                    let mut guard = cache_ref.lock().expect("ui cache mutex");
+                    apply_setup_snapshot(&s, &snap, &mut guard);
+                });
+            }
         }
         UiCommand::SetClipboardEnabled(enabled) => {
             if let Ok(mut client) = IpcClient::connect(DEFAULT_IPC_ENDPOINT).await
@@ -217,6 +360,7 @@ async fn send_ipc_command(
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(s) = weak_s.upgrade() {
                         s.set_clipboard_enabled(cfg.clipboard_enabled);
+                        s.set_banner_is_error(false);
                         s.set_banner_message(
                             if cfg.clipboard_enabled {
                                 "Clipboard synchronization enabled."
@@ -229,25 +373,135 @@ async fn send_ipc_command(
                 });
             }
         }
-        UiCommand::AddManualPeer(endpoint) => {
-            let msg = match IpcClient::connect(DEFAULT_IPC_ENDPOINT).await {
-                Ok(mut client) => match client
-                    .request(&IpcRequest::AddManualPeer { endpoint })
+        UiCommand::ConnectPeer(endpoint) => match IpcClient::connect(DEFAULT_IPC_ENDPOINT).await {
+            Ok(mut client) => match client.request(&IpcRequest::ConnectPeer { endpoint }).await {
+                Ok(IpcResponse::Ok { message }) => {
+                    set_settings_banner(weak_settings, message, false);
+                }
+                Ok(IpcResponse::Error(err)) => {
+                    set_settings_banner(weak_settings, err, true);
+                }
+                Ok(other) => set_settings_banner(weak_settings, format!("{other:?}"), false),
+                Err(e) => set_settings_banner(weak_settings, format!("IPC error: {e}"), true),
+            },
+            Err(e) => {
+                set_settings_banner(weak_settings, format!("Daemon offline: {e}"), true);
+            }
+        },
+        UiCommand::DisconnectPeer => {
+            if let Ok(mut client) = IpcClient::connect(DEFAULT_IPC_ENDPOINT).await {
+                match client.request(&IpcRequest::DisconnectPeer).await {
+                    Ok(IpcResponse::Ok { message }) => {
+                        set_settings_banner(weak_settings, message, false);
+                    }
+                    Ok(IpcResponse::Error(err)) => set_settings_banner(weak_settings, err, true),
+                    _ => {}
+                }
+            }
+        }
+        UiCommand::RespondPairing { peer_id, approve } => {
+            if let Ok(mut client) = IpcClient::connect(DEFAULT_IPC_ENDPOINT).await {
+                match client
+                    .request(&IpcRequest::RespondPairing { peer_id, approve })
                     .await
                 {
-                    Ok(IpcResponse::Ok { message }) => message,
-                    Ok(IpcResponse::Error(err)) => format!("Error: {err}"),
-                    Ok(other) => format!("{other:?}"),
-                    Err(e) => format!("IPC error: {e}"),
-                },
-                Err(e) => format!("Daemon offline: {e}"),
-            };
-            let weak_s = weak_settings.clone();
-            let _ = slint::invoke_from_event_loop(move || {
-                if let Some(s) = weak_s.upgrade() {
-                    s.set_banner_message(msg.into());
+                    Ok(IpcResponse::Ok { message }) => {
+                        set_settings_banner(weak_settings, message, !approve);
+                    }
+                    Ok(IpcResponse::Error(err)) => set_settings_banner(weak_settings, err, true),
+                    _ => {}
                 }
-            });
+            }
+        }
+        UiCommand::UnpairPeer(prefix) => {
+            let full_id = {
+                let guard = cache.lock().expect("ui cache mutex");
+                guard.latest_setup.as_ref().and_then(|snap| {
+                    snap.paired_peers
+                        .iter()
+                        .find(|p| {
+                            p.peer_id.short_hex() == prefix || p.peer_id.to_string() == prefix
+                        })
+                        .map(|p| p.peer_id)
+                })
+            };
+            let Some(peer_id) = full_id else {
+                set_settings_banner(weak_settings, format!("Peer '{prefix}' not found."), true);
+                return;
+            };
+            if let Ok(mut client) = IpcClient::connect(DEFAULT_IPC_ENDPOINT).await {
+                match client.request(&IpcRequest::UnpairPeer { peer_id }).await {
+                    Ok(IpcResponse::Ok { message }) => {
+                        set_settings_banner(weak_settings, message, false);
+                    }
+                    Ok(IpcResponse::Error(err)) => set_settings_banner(weak_settings, err, true),
+                    _ => {}
+                }
+            }
+        }
+        UiCommand::SetQuickEdge(edge) => {
+            let link_params = {
+                let guard = cache.lock().expect("ui cache mutex");
+                guard.latest_setup.as_ref().and_then(|snap| {
+                    let local_mon = snap
+                        .monitors
+                        .iter()
+                        .find(|m| m.peer_id == snap.local_peer_id)?;
+                    let target_peer = snap
+                        .connected_peer
+                        .as_ref()
+                        .map(|p| p.peer_id)
+                        .or_else(|| snap.paired_peers.first().map(|p| p.peer_id))?;
+                    let target_mon = snap
+                        .monitors
+                        .iter()
+                        .find(|m| m.peer_id == target_peer)
+                        .map(|m| m.monitor.id.clone())
+                        .unwrap_or_else(|| local_mon.monitor.id.clone());
+                    Some((
+                        snap.local_peer_id,
+                        local_mon.monitor.id.clone(),
+                        target_peer,
+                        target_mon,
+                    ))
+                })
+            };
+            let Some((source_peer, source_monitor_id, target_peer, target_monitor_id)) =
+                link_params
+            else {
+                set_settings_banner(
+                    weak_settings,
+                    "Connect to a peer PC first to link a screen edge.".into(),
+                    true,
+                );
+                return;
+            };
+
+            if let Ok(mut client) = IpcClient::connect(DEFAULT_IPC_ENDPOINT).await {
+                match client
+                    .request(&IpcRequest::SetMonitorLink {
+                        source_peer,
+                        source_monitor_id,
+                        source_edge: edge,
+                        target_peer,
+                        target_monitor_id: target_monitor_id.clone(),
+                    })
+                    .await
+                {
+                    Ok(IpcResponse::Ok { .. }) => {
+                        set_settings_banner(
+                            weak_settings,
+                            format!(
+                                "Linked {} edge of This PC -> {target_monitor_id}",
+                                edge_label(edge)
+                            ),
+                            false,
+                        );
+                    }
+                    Ok(IpcResponse::Error(err)) => set_settings_banner(weak_settings, err, true),
+                    _ => {}
+                }
+            }
         }
         UiCommand::FocusWindow { peer_id, window_id } => {
             if let Ok(mut client) = IpcClient::connect(DEFAULT_IPC_ENDPOINT).await {
@@ -305,7 +559,7 @@ fn main() {
         verify_headless_self_check();
         return;
     }
-    let show_settings_on_start = args.iter().any(|a| a == "--settings");
+    let start_minimized = args.iter().any(|a| a == "--tray" || a == "--minimized");
 
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -332,7 +586,16 @@ fn main() {
     let _ = overlay.hide();
 
     let settings = SettingsWindow::new().expect("initialize Slint SettingsWindow");
-    if show_settings_on_start {
+    settings.window().on_close_requested({
+        let weak_s = settings.as_weak();
+        move || {
+            if let Some(s) = weak_s.upgrade() {
+                let _ = s.hide();
+            }
+            CloseRequestResponse::HideWindow
+        }
+    });
+    if !start_minimized {
         let _ = settings.show();
     }
 
@@ -344,6 +607,7 @@ fn main() {
         }
     };
 
+    let daemon_child: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
     let cache = Arc::new(Mutex::new(UiCache::default()));
     let weak_ui = overlay.as_weak();
     let weak_settings = settings.as_weak();
@@ -353,6 +617,8 @@ fn main() {
     let cmd_thread_settings = weak_settings.clone();
     let cmd_thread_overlay = weak_ui.clone();
     let cmd_thread_cache = Arc::clone(&cache);
+    let daemon_child_bg = Arc::clone(&daemon_child);
+    let initial_cmd_tx = cmd_tx.clone();
     std::thread::Builder::new()
         .name("yestkvm-ui-cmd".into())
         .spawn(move || {
@@ -361,6 +627,10 @@ fn main() {
                 .build()
                 .expect("build UI command runtime");
             rt.block_on(async move {
+                if let Err(msg) = ensure_daemon_running(&daemon_child_bg).await {
+                    set_settings_banner(&cmd_thread_settings, msg, false);
+                }
+                let _ = initial_cmd_tx.send(UiCommand::RefreshSetupState);
                 while let Ok(cmd) = cmd_rx.recv_async().await {
                     send_ipc_command(
                         cmd,
@@ -373,10 +643,6 @@ fn main() {
             });
         })
         .expect("spawn UI command thread");
-
-    if show_settings_on_start {
-        let _ = cmd_tx.send(UiCommand::RefreshSettings);
-    }
 
     std::thread::Builder::new()
         .name("yestkvm-ui-ipc".into())
@@ -518,7 +784,7 @@ fn main() {
     settings.on_refresh_requested({
         let tx = cmd_tx.clone();
         move || {
-            let _ = tx.send(UiCommand::RefreshSettings);
+            let _ = tx.send(UiCommand::RefreshSetupState);
         }
     });
 
@@ -529,10 +795,68 @@ fn main() {
         }
     });
 
-    settings.on_add_manual_peer({
+    settings.on_connect_peer({
         let tx = cmd_tx.clone();
         move |endpoint| {
-            let _ = tx.send(UiCommand::AddManualPeer(endpoint.to_string()));
+            let _ = tx.send(UiCommand::ConnectPeer(endpoint.to_string()));
+            let _ = tx.send(UiCommand::RefreshSetupState);
+        }
+    });
+
+    settings.on_disconnect_peer({
+        let tx = cmd_tx.clone();
+        move || {
+            let _ = tx.send(UiCommand::DisconnectPeer);
+            let _ = tx.send(UiCommand::RefreshSetupState);
+        }
+    });
+
+    settings.on_approve_pairing({
+        let tx = cmd_tx.clone();
+        let cache_ref = Arc::clone(&cache);
+        move |approve| {
+            let peer_id = cache_ref
+                .lock()
+                .expect("ui cache mutex")
+                .latest_setup
+                .as_ref()
+                .and_then(|s| s.pending_pairing.as_ref().map(|p| p.peer_id));
+            if let Some(peer_id) = peer_id {
+                let _ = tx.send(UiCommand::RespondPairing { peer_id, approve });
+                let _ = tx.send(UiCommand::RefreshSetupState);
+            }
+        }
+    });
+
+    settings.on_unpair_peer({
+        let tx = cmd_tx.clone();
+        move |peer_hex| {
+            let _ = tx.send(UiCommand::UnpairPeer(peer_hex.to_string()));
+            let _ = tx.send(UiCommand::RefreshSetupState);
+        }
+    });
+
+    settings.on_set_quick_edge({
+        let tx = cmd_tx.clone();
+        move |edge_name| {
+            if let Some(edge) = parse_quick_edge(&edge_name) {
+                let _ = tx.send(UiCommand::SetQuickEdge(edge));
+                let _ = tx.send(UiCommand::RefreshSetupState);
+            }
+        }
+    });
+
+    settings.on_open_network_settings({
+        let weak_s = settings.as_weak();
+        move || {
+            open_system_network_settings();
+            if let Some(s) = weak_s.upgrade() {
+                s.set_banner_is_error(false);
+                s.set_banner_message(
+                    "Opened Windows Network Settings — set profile to Private for LAN pairing."
+                        .into(),
+                );
+            }
         }
     });
 
@@ -542,6 +866,18 @@ fn main() {
             let _ = tx.send(UiCommand::FetchOverlayWindows);
         }
     });
+
+    let poll_timer = slint::Timer::default();
+    poll_timer.start(
+        slint::TimerMode::Repeated,
+        std::time::Duration::from_secs(1),
+        {
+            let tx = cmd_tx.clone();
+            move || {
+                let _ = tx.send(UiCommand::RefreshSetupState);
+            }
+        },
+    );
 
     let tray_timer = slint::Timer::default();
     tray_timer.start(
@@ -557,7 +893,7 @@ fn main() {
                 while let Some(action) = handle.poll_action() {
                     match action {
                         TrayAction::OpenSettings => {
-                            let _ = tx.send(UiCommand::RefreshSettings);
+                            let _ = tx.send(UiCommand::RefreshSetupState);
                             if let Some(s) = weak_s.upgrade() {
                                 let _ = s.show();
                             }
@@ -582,6 +918,13 @@ fn main() {
 
     slint::run_event_loop_until_quit().expect("run Slint event loop");
     drop(tray_timer);
+    drop(poll_timer);
+    if let Ok(mut guard) = daemon_child.lock()
+        && let Some(mut child) = guard.take()
+    {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
 }
 
 #[cfg(test)]
@@ -627,5 +970,22 @@ mod tests {
         assert!(entry.has_icon);
         assert_eq!(entry.icon.size().width, 2);
         assert_eq!(entry.icon.size().height, 2);
+    }
+
+    #[test]
+    fn parse_quick_edge_maps_cardinals_case_insensitively() {
+        assert_eq!(parse_quick_edge("Left"), Some(ScreenEdge::Left));
+        assert_eq!(parse_quick_edge("RIGHT"), Some(ScreenEdge::Right));
+        assert_eq!(parse_quick_edge(" top "), Some(ScreenEdge::Top));
+        assert_eq!(parse_quick_edge("bottom"), Some(ScreenEdge::Bottom));
+        assert_eq!(parse_quick_edge("diagonal"), None);
+    }
+
+    #[test]
+    fn format_local_address_badge_includes_name_ips_and_port() {
+        let formatted = format_local_address_badge("DESKTOP-A", &["192.168.1.42".into()], 24800);
+        assert_eq!(formatted, "DESKTOP-A • 192.168.1.42:24800");
+        let fallback = format_local_address_badge("LAPTOP", &[], 24800);
+        assert_eq!(fallback, "LAPTOP • 127.0.0.1:24800");
     }
 }

@@ -37,33 +37,39 @@
 | [`crates/kvm-ipc`](./crates/kvm-ipc) | Local daemon <-> UI/CLI IPC protocol (`\\.\pipe\yestkvm-daemon` with remote client rejection on Windows; Unix socket on macOS/Linux) |
 | [`crates/kvm-daemon`](./crates/kvm-daemon) | Persistent background daemon binary (`yestkvm-daemon`) with `SessionCoordinator`, `UnifiedSwitcherEngine`, and UTF-8/PNG `ClipboardSyncEngine` |
 | [`crates/kvm-ui`](./crates/kvm-ui) | Pre-warmed Slint CPU Software Renderer Unified Alt+Tab overlay, Settings & Topology control window (`--settings`), and system tray badge (`yestkvm-ui`) |
-| [`crates/kvm-cli`](./crates/kvm-cli) | CLI control & diagnostics (`yestkvm-cli`: `status`, `config`, `monitors`, `clipboard`, `windows`, `peers`, `add-peer`, `unpair`) |
+| [`crates/kvm-cli`](./crates/kvm-cli) | CLI control & diagnostics (`yestkvm-cli`: `status`, `config`, `monitors`, `clipboard`, `windows`, `peers`, `connect`, `disconnect`, `add-peer`, `unpair`) |
 
 ---
 
-## Quick Usage
+## Quick Setup (Zero Terminal Needed)
+
+1. Copy `yestkvm-ui.exe`, `yestkvm-daemon.exe`, and `yestkvm-cli.exe` into a folder on both Windows PCs.
+2. **Double-click `yestkvm-ui.exe` on both PCs** — it automatically starts `yestkvm-daemon.exe` silently in the background, detects your LAN IP & Windows Firewall profile, and opens the **Setup & Control Center**.
+3. On one PC, click **Connect** next to the nearby auto-discovered PC (or enter its IP), verify the **6-digit TOFU code** matches, and click **Approve & Pair** on the receiving PC.
+4. Choose which screen edge (`Left` / `Right` / `Top` / `Bottom`) sits next to the other PC, or press **`Alt+Tab`** anytime to switch windows across both PCs (`Ctrl+Alt+Backspace` or `2x Scroll Lock` reclaims local control).
+
+### Headless / CLI Usage (Optional)
 
 ```powershell
 # Self-check OS hooks, firewall profile, DPI topology & clipboard engine safely
 yestkvm-daemon --check
 
-# Start daemon listener (use --pair on first connection to approve 6-digit TOFU code)
+# Launch system tray + Setup & Control Center (pass --tray to start minimized)
+yestkvm-ui
+
+# Or run daemon directly from terminal
 yestkvm-daemon --listen 24800 --udp-port 24801 --pair
-
-# Connect from second PC
 yestkvm-daemon --connect 192.168.1.50:24800 --pair
-
-# Launch system tray + pre-warmed overlay (pass --settings to open Control Center immediately)
-yestkvm-ui --settings
 
 # CLI queries & runtime controls
 yestkvm-cli status
 yestkvm-cli config
 yestkvm-cli monitors
+yestkvm-cli connect 192.168.1.50
+yestkvm-cli disconnect
 yestkvm-cli clipboard on
 yestkvm-cli windows code
 yestkvm-cli peers
-yestkvm-cli add-peer 192.168.1.50:24800
 yestkvm-cli unpair <peer-hex-prefix>
 ```
 

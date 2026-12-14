@@ -1,30 +1,58 @@
+export struct DiscoveredPeerRow {
+    name: string,
+    endpoint: string,
+}
+
+export struct PairedPeerRow {
+    name: string,
+    peer-hex: string,
+    connected: bool,
+}
+
 export component SettingsWindow inherits Window {
-    title: "yestkvm — Settings & Topology";
-    width: 720px;
-    height: 540px;
+    title: "yestkvm — Setup & Control Center";
+    width: 780px;
+    height: 680px;
     background: #1c1917;
 
     in property <string> version-text: "yestkvm 0.1.0 (GPL-3.0-or-later)";
-    in property <string> status-text: "Daemon: Connecting...";
+    in property <string> status-text: "Starting yestkvm daemon...";
     in property <string> peer-name: "Local PC";
+    in property <string> local-address-text: "Detecting LAN IP...";
     in property <string> network-profile: "Unknown";
     in property <string> ports-text: "TCP 24800 / UDP 24801";
     in-out property <bool> clipboard-enabled: true;
+
+    in property <bool> has-connected-peer: false;
+    in property <bool> has-pending-pairing: false;
+    in property <bool> pending-pairing-incoming: false;
+    in property <string> pending-pairing-title: "";
+    in property <string> pending-tofu-code: "";
+
+    in property <[DiscoveredPeerRow]> discovered-peers: [];
+    in property <[PairedPeerRow]> paired-peers: [];
     in property <[string]> monitors: [];
-    in property <[string]> peers: [];
+    in property <string> active-edge: "";
+
     in-out property <string> manual-endpoint: "";
     in property <string> banner-message: "";
+    in property <bool> banner-is-error: false;
 
     callback toggle-clipboard(bool);
-    callback add-manual-peer(string);
+    callback connect-peer(string);
+    callback disconnect-peer();
+    callback approve-pairing(bool);
+    callback unpair-peer(string);
+    callback set-quick-edge(string);
+    callback open-network-settings();
     callback refresh-requested();
     callback open-overlay-requested();
 
     VerticalLayout {
         padding: 18px;
-        spacing: 12px;
+        spacing: 11px;
 
-        // Top Bar
+        // Top Header & Quick Actions
         HorizontalLayout {
             spacing: 10px;
             alignment: space-between;
@@ -32,15 +60,16 @@ export component SettingsWindow inherits Window {
             VerticalLayout {
                 spacing: 2px;
                 Text {
-                    text: "yestkvm Control Center";
+                    text: "yestkvm Setup & Control Center";
                     color: #fafaf9;
                     font-size: 18px;
                     font-weight: 700;
                 }
                 Text {
-                    text: root.version-text + " • " + root.peer-name;
-                    color: #a8a29e;
+                    text: root.version-text + " • " + root.status-text;
+                    color: root.has-connected-peer ? #34d399 : #f59e0b;
                     font-size: 12px;
+                    font-weight: 600;
                 }
             }
 
@@ -48,7 +77,7 @@ export component SettingsWindow inherits Window {
                 spacing: 8px;
 
                 Rectangle {
-                    width: 90px;
+                    width: 80px;
                     height: 32px;
                     border-radius: 6px;
                     background: #292524;
@@ -68,7 +97,7 @@ export component SettingsWindow inherits Window {
                 }
 
                 Rectangle {
-                    width: 120px;
+                    width: 126px;
                     height: 32px;
                     border-radius: 6px;
                     background: #78350f;
@@ -89,7 +118,7 @@ export component SettingsWindow inherits Window {
             }
         }
 
-        // Daemon & Network Status Card
+        // Local Machine Identity & Network Card
         Rectangle {
             border-radius: 8px;
             background: #292524;
@@ -97,79 +126,74 @@ export component SettingsWindow inherits Window {
             border-color: #44403c;
 
             VerticalLayout {
-                padding: 12px;
-                spacing: 6px;
+                padding: 11px;
+                spacing: 5px;
 
                 HorizontalLayout {
                     alignment: space-between;
                     Text {
-                        text: root.status-text;
+                        text: "This PC: " + root.local-address-text;
                         color: #fafaf9;
                         font-size: 13px;
-                        font-weight: 600;
+                        font-weight: 700;
                     }
                     Text {
                         text: "Network: " + root.network-profile;
                         color: root.network-profile == "Public" ? #f87171 : #34d399;
                         font-size: 12px;
-                        font-weight: 600;
+                        font-weight: 700;
                     }
                 }
 
                 HorizontalLayout {
                     alignment: space-between;
                     Text {
-                        text: "Hybrid Transport: " + root.ports-text + " (Noise XX/IK + ChaCha20 UDP)";
+                        text: "Listening on " + root.ports-text + " (Noise XX/IK + ChaCha20 UDP)";
                         color: #d6d3d1;
                         font-size: 11px;
                     }
                     Text {
-                        text: "License: GPL-3.0-or-later";
-                        color: #f59e0b;
+                        text: "No Terminal Needed • Local LAN Only";
+                        color: #a8a29e;
                         font-size: 11px;
-                        font-weight: 600;
                     }
                 }
             }
         }
 
-        // Clipboard Sync Card
-        Rectangle {
-            height: 46px;
+        // Public Network Firewall Warning
+        if root.network-profile == "Public": Rectangle {
+            height: 44px;
             border-radius: 8px;
-            background: #292524;
+            background: #451a1a;
             border-width: 1px;
-            border-color: #44403c;
+            border-color: #dc2626;
 
             HorizontalLayout {
                 padding-left: 12px;
-                padding-right: 12px;
+                padding-right: 10px;
+                spacing: 10px;
                 alignment: space-between;
 
                 Text {
-                    text: "Cross-PC Clipboard Sync (UTF-8 Text & PNG Images <= 8 MiB)";
-                    color: #fafaf9;
-                    font-size: 12px;
+                    horizontal-stretch: 1;
+                    text: "Windows Firewall is set to Public — LAN connections between PCs may be blocked. Switch to Private or allow yestkvm-daemon.";
+                    color: #fecaca;
+                    font-size: 11px;
                     vertical-alignment: center;
+                    wrap: word-wrap;
                 }
 
                 Rectangle {
-                    width: 82px;
-                    height: 26px;
-                    border-radius: 13px;
-                    background: root.clipboard-enabled ? #065f46 : #44403c;
-                    border-width: 1px;
-                    border-color: root.clipboard-enabled ? #34d399 : #78716c;
-
+                    width: 146px;
+                    height: 28px;
+                    border-radius: 6px;
+                    background: #dc2626;
                     TouchArea {
-                        clicked => {
-                            root.clipboard-enabled = !root.clipboard-enabled;
-                            root.toggle-clipboard(root.clipboard-enabled);
-                        }
+                        clicked => { root.open-network-settings(); }
                     }
-
                     Text {
-                        text: root.clipboard-enabled ? "ENABLED" : "PAUSED";
+                        text: "Open Network Settings";
                         color: #fafaf9;
                         font-size: 11px;
                         font-weight: 700;
@@ -180,11 +204,91 @@ export component SettingsWindow inherits Window {
             }
         }
 
-        // Monitors & Peers Grid
+        // Live 6-Digit TOFU Pairing Verification Card
+        if root.has-pending-pairing: Rectangle {
+            height: 74px;
+            border-radius: 8px;
+            background: #452809;
+            border-width: 2px;
+            border-color: #f59e0b;
+
+            HorizontalLayout {
+                padding-left: 14px;
+                padding-right: 14px;
+                spacing: 12px;
+                alignment: space-between;
+
+                VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 1;
+                    spacing: 2px;
+                    Text {
+                        text: root.pending-pairing-title;
+                        color: #fef3c7;
+                        font-size: 12px;
+                        font-weight: 600;
+                    }
+                    Text {
+                        text: "Verify 6-digit code matches on both PCs:";
+                        color: #fcd34d;
+                        font-size: 11px;
+                    }
+                }
+
+                Text {
+                    text: root.pending-tofu-code;
+                    color: #ffffff;
+                    font-size: 24px;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                }
+
+                if root.pending-pairing-incoming: HorizontalLayout {
+                    spacing: 8px;
+                    Rectangle {
+                        width: 108px;
+                        height: 34px;
+                        border-radius: 6px;
+                        background: #059669;
+                        TouchArea {
+                            clicked => { root.approve-pairing(true); }
+                        }
+                        Text {
+                            text: "Approve & Pair";
+                            color: #ffffff;
+                            font-size: 12px;
+                            font-weight: 700;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+                    Rectangle {
+                        width: 68px;
+                        height: 34px;
+                        border-radius: 6px;
+                        background: #991b1b;
+                        TouchArea {
+                            clicked => { root.approve-pairing(false); }
+                        }
+                        Text {
+                            text: "Reject";
+                            color: #fecaca;
+                            font-size: 12px;
+                            font-weight: 700;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Step 1: Connect / Pair Two Columns
         HorizontalLayout {
             spacing: 12px;
             vertical-stretch: 1;
 
+            // Left: Auto-discovered LAN PCs
             Rectangle {
                 horizontal-stretch: 1;
                 border-radius: 8px;
@@ -194,35 +298,74 @@ export component SettingsWindow inherits Window {
 
                 VerticalLayout {
                     padding: 12px;
-                    spacing: 6px;
+                    spacing: 8px;
                     Text {
-                        text: "Monitors & Multi-DPI Scaling";
+                        text: "1. Nearby PCs (Auto-Discovered)";
                         color: #f59e0b;
                         font-size: 12px;
                         font-weight: 700;
                     }
-                    if root.monitors.length == 0: Text {
-                        text: "No monitors reported yet (click Refresh).";
+
+                    if root.discovered-peers.length == 0: Text {
+                        text: "Searching LAN via mDNS... Launch yestkvm-ui.exe on your other PC, or enter its IP on the right.";
                         color: #a8a29e;
                         font-size: 11px;
+                        wrap: word-wrap;
                     }
-                    for mon in root.monitors: Rectangle {
-                        height: 28px;
-                        border-radius: 4px;
+
+                    for row in root.discovered-peers: Rectangle {
+                        height: 40px;
+                        border-radius: 6px;
                         background: #1c1917;
-                        Text {
-                            x: 8px;
-                            width: parent.width - 16px;
-                            text: mon;
-                            color: #e7e5e4;
-                            font-size: 11px;
-                            vertical-alignment: center;
-                            overflow: elide;
+                        border-width: 1px;
+                        border-color: #3f3b37;
+
+                        HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 8px;
+                            spacing: 8px;
+
+                            VerticalLayout {
+                                alignment: center;
+                                horizontal-stretch: 1;
+                                Text {
+                                    text: row.name;
+                                    color: #fafaf9;
+                                    font-size: 12px;
+                                    font-weight: 600;
+                                    overflow: elide;
+                                }
+                                Text {
+                                    text: row.endpoint;
+                                    color: #a8a29e;
+                                    font-size: 10px;
+                                    overflow: elide;
+                                }
+                            }
+
+                            Rectangle {
+                                width: 72px;
+                                height: 26px;
+                                border-radius: 5px;
+                                background: root.has-connected-peer ? #44403c : #d97706;
+                                TouchArea {
+                                    clicked => { root.connect-peer(row.endpoint); }
+                                }
+                                Text {
+                                    text: "Connect";
+                                    color: root.has-connected-peer ? #a8a29e : #1c1917;
+                                    font-size: 11px;
+                                    font-weight: 700;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                            }
                         }
                     }
                 }
             }
 
+            // Right: Manual IP + Paired PCs
             Rectangle {
                 horizontal-stretch: 1;
                 border-radius: 8px;
@@ -232,9 +375,9 @@ export component SettingsWindow inherits Window {
 
                 VerticalLayout {
                     padding: 12px;
-                    spacing: 6px;
+                    spacing: 8px;
                     Text {
-                        text: "Paired LAN Peers & Manual Fallback";
+                        text: "Connect by IP & Paired Devices";
                         color: #f59e0b;
                         font-size: 12px;
                         font-weight: 700;
@@ -244,8 +387,8 @@ export component SettingsWindow inherits Window {
                         spacing: 6px;
                         Rectangle {
                             horizontal-stretch: 1;
-                            height: 30px;
-                            border-radius: 4px;
+                            height: 32px;
+                            border-radius: 5px;
                             background: #1c1917;
                             border-width: 1px;
                             border-color: #57534e;
@@ -260,16 +403,22 @@ export component SettingsWindow inherits Window {
                             }
                         }
                         Rectangle {
-                            width: 72px;
-                            height: 30px;
-                            border-radius: 4px;
-                            background: #d97706;
+                            width: 82px;
+                            height: 32px;
+                            border-radius: 5px;
+                            background: root.has-connected-peer ? #7f1d1d : #d97706;
                             TouchArea {
-                                clicked => { root.add-manual-peer(root.manual-endpoint); }
+                                clicked => {
+                                    if root.has-connected-peer {
+                                        root.disconnect-peer();
+                                    } else {
+                                        root.connect-peer(root.manual-endpoint);
+                                    }
+                                }
                             }
                             Text {
-                                text: "Add IP";
-                                color: #1c1917;
+                                text: root.has-connected-peer ? "Disconnect" : "Connect";
+                                color: root.has-connected-peer ? #fecaca : #1c1917;
                                 font-size: 11px;
                                 font-weight: 700;
                                 horizontal-alignment: center;
@@ -278,40 +427,187 @@ export component SettingsWindow inherits Window {
                         }
                     }
 
-                    if root.peers.length == 0: Text {
-                        text: "No paired peers yet. Use --pair or click Add IP.";
+                    if root.paired-peers.length == 0: Text {
+                        text: "No paired PCs yet. Enter the other PC's IP (e.g. 192.168.1.50) above and click Connect.";
                         color: #a8a29e;
                         font-size: 11px;
+                        wrap: word-wrap;
                     }
-                    for peer in root.peers: Rectangle {
-                        height: 28px;
-                        border-radius: 4px;
+
+                    for p in root.paired-peers: Rectangle {
+                        height: 38px;
+                        border-radius: 6px;
                         background: #1c1917;
-                        Text {
-                            x: 8px;
-                            width: parent.width - 16px;
-                            text: peer;
-                            color: #e7e5e4;
-                            font-size: 11px;
-                            vertical-alignment: center;
-                            overflow: elide;
+                        border-width: 1px;
+                        border-color: p.connected ? #059669 : #3f3b37;
+
+                        HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 8px;
+                            spacing: 6px;
+
+                            VerticalLayout {
+                                alignment: center;
+                                horizontal-stretch: 1;
+                                Text {
+                                    text: p.name + (p.connected ? " • CONNECTED" : "");
+                                    color: p.connected ? #34d399 : #e7e5e4;
+                                    font-size: 11px;
+                                    font-weight: 600;
+                                    overflow: elide;
+                                }
+                                Text {
+                                    text: "ID: " + p.peer-hex;
+                                    color: #a8a29e;
+                                    font-size: 10px;
+                                    overflow: elide;
+                                }
+                            }
+
+                            if p.connected: Rectangle {
+                                width: 68px;
+                                height: 24px;
+                                border-radius: 4px;
+                                background: #7f1d1d;
+                                TouchArea {
+                                    clicked => { root.disconnect-peer(); }
+                                }
+                                Text {
+                                    text: "Drop";
+                                    color: #fecaca;
+                                    font-size: 10px;
+                                    font-weight: 700;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                            }
+
+                            Rectangle {
+                                width: 54px;
+                                height: 24px;
+                                border-radius: 4px;
+                                background: #44403c;
+                                TouchArea {
+                                    clicked => { root.unpair-peer(p.peer-hex); }
+                                }
+                                Text {
+                                    text: "Unpair";
+                                    color: #e7e5e4;
+                                    font-size: 10px;
+                                    font-weight: 600;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                            }
                         }
                     }
                 }
             }
         }
 
+        // Step 2: Screen Edge Placement & Clipboard Card
+        Rectangle {
+            border-radius: 8px;
+            background: #292524;
+            border-width: 1px;
+            border-color: #44403c;
+
+            VerticalLayout {
+                padding: 11px;
+                spacing: 8px;
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: space-between;
+
+                    Text {
+                        text: "2. Screen Edge Link (where is the other PC relative to This PC?)";
+                        color: #fafaf9;
+                        font-size: 12px;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                    }
+
+                    HorizontalLayout {
+                        spacing: 6px;
+                        for edge in ["Left", "Right", "Top", "Bottom"]: Rectangle {
+                            width: 58px;
+                            height: 26px;
+                            border-radius: 5px;
+                            background: root.active-edge == edge ? #d97706 : #1c1917;
+                            border-width: 1px;
+                            border-color: root.active-edge == edge ? #fbbf24 : #57534e;
+                            TouchArea {
+                                clicked => { root.set-quick-edge(edge); }
+                            }
+                            Text {
+                                text: edge;
+                                color: root.active-edge == edge ? #1c1917 : #e7e5e4;
+                                font-size: 11px;
+                                font-weight: 700;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    alignment: space-between;
+                    Text {
+                        text: "Shared Clipboard (Text & PNG <= 8 MiB) • " + root.monitors.length + " display(s) synced";
+                        color: #d6d3d1;
+                        font-size: 11px;
+                        vertical-alignment: center;
+                    }
+
+                    Rectangle {
+                        width: 82px;
+                        height: 24px;
+                        border-radius: 12px;
+                        background: root.clipboard-enabled ? #065f46 : #44403c;
+                        border-width: 1px;
+                        border-color: root.clipboard-enabled ? #34d399 : #78716c;
+                        TouchArea {
+                            clicked => {
+                                root.clipboard-enabled = !root.clipboard-enabled;
+                                root.toggle-clipboard(root.clipboard-enabled);
+                            }
+                        }
+                        Text {
+                            text: root.clipboard-enabled ? "ENABLED" : "PAUSED";
+                            color: #fafaf9;
+                            font-size: 10px;
+                            font-weight: 700;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Status Feedback Banner + Shortcuts Footer
         if root.banner-message != "": Rectangle {
             height: 28px;
             border-radius: 6px;
-            background: #292524;
+            background: root.banner-is-error ? #451a1a : #064e3b;
             Text {
                 x: 10px;
+                width: parent.width - 20px;
                 text: root.banner-message;
-                color: #34d399;
+                color: root.banner-is-error ? #fecaca : #a7f3d0;
                 font-size: 11px;
                 vertical-alignment: center;
+                overflow: elide;
             }
+        }
+
+        Text {
+            text: "Shortcuts: Alt+Tab = Switch Windows Across PCs • Ctrl+Alt+Backspace or 2x Scroll Lock = Panic Return to This PC";
+            color: #a8a29e;
+            font-size: 11px;
+            horizontal-alignment: center;
         }
     }
 }
