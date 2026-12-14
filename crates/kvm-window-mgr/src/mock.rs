@@ -1,5 +1,5 @@
 use crate::{FocusResult, IconBitmap, WindowManager, WindowMgrError};
-use kvm_core::{WindowId, WindowInfo};
+use kvm_core::{MonitorRect, WindowId, WindowInfo};
 use std::collections::HashMap;
 use std::sync::Mutex;
 
@@ -9,6 +9,7 @@ pub struct MockWindowManager {
     windows: Mutex<Vec<WindowInfo>>,
     icons: Mutex<HashMap<WindowId, IconBitmap>>,
     centers: Mutex<HashMap<WindowId, (i32, i32)>>,
+    monitors: Mutex<Vec<MonitorRect>>,
 }
 
 impl MockWindowManager {
@@ -17,6 +18,7 @@ impl MockWindowManager {
             windows: Mutex::new(initial),
             icons: Mutex::new(HashMap::new()),
             centers: Mutex::new(HashMap::new()),
+            monitors: Mutex::new(Vec::new()),
         }
     }
 
@@ -36,6 +38,10 @@ impl MockWindowManager {
 
     pub fn set_windows(&self, next: Vec<WindowInfo>) {
         *self.windows.lock().expect("mock window mutex poisoned") = next;
+    }
+
+    pub fn set_monitors(&self, next: Vec<MonitorRect>) {
+        *self.monitors.lock().expect("mock monitor mutex poisoned") = next;
     }
 }
 
@@ -80,6 +86,14 @@ impl WindowManager for MockWindowManager {
         } else {
             Ok(None)
         }
+    }
+
+    fn list_monitors(&self) -> Result<Vec<MonitorRect>, WindowMgrError> {
+        Ok(self
+            .monitors
+            .lock()
+            .expect("mock monitor mutex poisoned")
+            .clone())
     }
 }
 

@@ -1,3 +1,4 @@
+pub mod macos_logic;
 pub mod mock;
 
 #[cfg(target_os = "windows")]
@@ -6,7 +7,7 @@ pub mod windows;
 #[cfg(target_os = "macos")]
 pub mod macos;
 
-use kvm_core::{WindowId, WindowInfo};
+use kvm_core::{MonitorRect, WindowId, WindowInfo};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
@@ -124,6 +125,11 @@ pub trait WindowManager: Send + Sync {
     /// Returns the screen-space center `(x, y)` of `window_id` for optional cursor warping.
     fn window_center(&self, _window_id: WindowId) -> Result<Option<(i32, i32)>, WindowMgrError> {
         Ok(None)
+    }
+
+    /// Enumerates attached displays with virtual desktop coordinates and DPI scaling.
+    fn list_monitors(&self) -> Result<Vec<MonitorRect>, WindowMgrError> {
+        Ok(Vec::new())
     }
 }
 

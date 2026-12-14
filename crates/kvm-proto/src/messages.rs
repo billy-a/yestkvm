@@ -1,4 +1,4 @@
-use kvm_core::{PeerId, WindowId, WindowInfo};
+use kvm_core::{MonitorRect, PeerId, ScreenEdge, WindowId, WindowInfo};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -172,6 +172,15 @@ pub enum ControlMessage {
         y: i32,
     },
     ScreenEdgeLeave,
+    ScreenEdgeReturn {
+        edge: ScreenEdge,
+        x: i32,
+        y: i32,
+    },
+    MonitorTopologySync {
+        peer_id: PeerId,
+        monitors: Vec<MonitorRect>,
+    },
     ClipboardOffer {
         offer_id: u64,
         mime: String,
@@ -198,10 +207,12 @@ impl ControlMessage {
             | Self::MouseWheel { .. }
             | Self::ScreenEdgeEnter { .. }
             | Self::ScreenEdgeLeave
+            | Self::ScreenEdgeReturn { .. }
             | Self::Heartbeat { .. } => ControlPriority::Critical,
             Self::WindowListSnapshot { .. }
             | Self::WindowDelta { .. }
-            | Self::IconRequest { .. } => ControlPriority::Normal,
+            | Self::IconRequest { .. }
+            | Self::MonitorTopologySync { .. } => ControlPriority::Normal,
             Self::IconChunk { .. } | Self::ClipboardOffer { .. } | Self::ClipboardChunk { .. } => {
                 ControlPriority::Bulk
             }

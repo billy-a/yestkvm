@@ -1,7 +1,11 @@
 use kvm_core::{
-    LockFreeDeltaCoalescer, NetworkQuality, PeerId, UnifiedWindowAggregator, WindowId, WindowInfo,
+    DpiDeltaScaler, DpiScale, EdgeDetector, LockFreeDeltaCoalescer, MonitorLink, MonitorRect,
+    MonitorTopology, NetworkQuality, PeerId, UnifiedWindowAggregator, WindowId, WindowInfo,
 };
-use kvm_daemon::{SessionCoordinator, UnifiedSwitcherEngine};
+use kvm_daemon::{
+    ClipboardPayload, ClipboardSyncEngine, MockClipboardProvider, SessionCoordinator,
+    UnifiedSwitcherEngine,
+};
 use kvm_discovery::{
     DeviceIdentity, InMemorySecretStore, MdnsPeerDiscovery, NetworkProfileStatus, PeerDiscovery,
     PinnedPeer, PinnedPeerStore, SecretStore, TofuVerificationCode, current_network_profile,
@@ -10,15 +14,19 @@ use kvm_input_capture::mock::MockInputCapture;
 use kvm_input_capture::{CaptureConfig, CapturedInputEvent, InputCapture};
 use kvm_input_emulation::mock::MockInputEmulation;
 use kvm_input_emulation::{EmulatedInputEvent, InputEmulation};
-use kvm_ipc::{DEFAULT_IPC_ENDPOINT, IpcRequest, IpcResponse, IpcServer, OverlayIpcEvent};
+use kvm_ipc::{
+    DEFAULT_IPC_ENDPOINT, DaemonConfigSummary, IpcRequest, IpcResponse, IpcServer, OverlayIpcEvent,
+    PeerMonitorItem, PeerSummary,
+};
 use kvm_proto::{
-    HybridConfig, HybridListener, HybridSession, IconCache, PeerAuthPolicy, TransportSession,
+    FocusOutcome, HybridConfig, HybridListener, HybridSession, IconCache, PeerAuthPolicy,
+    TransportSession,
 };
 use kvm_window_mgr::mock::MockWindowManager;
 use kvm_window_mgr::{FocusResult, WindowManager};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, mpsc, oneshot};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -32,6 +40,7 @@ struct DaemonArgs {
     ephemeral: bool,
     pair: bool,
     forward: bool,
+    clipboard_enabled: bool,
 }
 
 impl Default for DaemonArgs {
@@ -46,6 +55,7 @@ impl Default for DaemonArgs {
             ephemeral: false,
             pair: false,
             forward: false,
+            clipboard_enabled: true,
         }
     }
 }
@@ -66,6 +76,7 @@ fn parse_args() -> Result<DaemonArgs, String> {
             "--ephemeral" => cfg.ephemeral = true,
             "--pair" => cfg.pair = true,
             "--forward" => cfg.forward = true,
+            "--no-clipboard" => cfg.clipboard_enabled = false,
             "--listen" => {
                 let raw = args.next().ok_or("--listen requires a port")?;
                 cfg.listen_port = raw.parse().map_err(|_| format!("invalid port: {raw}"))?;
@@ -146,6 +157,27 @@ fn verify_self_check() -> Result<usize, String> {
             .cloned()
             .collect(),
     );
+
+    let clip_provider = MockClipboardProvider::new(Some(ClipboardPayload::Text("check".into())));
+    let mut clip_engine = ClipboardSyncEngine::default();
+    let _ = clip_engine.poll_local_changes(&clip_provider)?;
+    let mut dpi_scaler = DpiDeltaScaler::new(DpiScale(100), DpiScale(200));
+    let _ = dpi_scaler.scale_delta(2, 2);
+    let mut topo = MonitorTopology::new();
+    topo.set_peer_monitors(
+        peer,
+        vec![MonitorRect {
+            id: "check-mon".into(),
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            dpi_scale: DpiScale::STANDARD,
+        }],
+    );
+    let mut detector = EdgeDetector::default();
+    let _ = detector.check_cursor(&topo, peer, 100, 100);
+
     capture.stop().map_err(|e| e.to_string())?;
     Ok(aggregator.len())
 }
@@ -155,6 +187,10 @@ fn open_secret_store(ephemeral: bool) -> Box<dyn SecretStore> {
         #[cfg(target_os = "windows")]
         {
             return Box::new(kvm_discovery::windows_cred::WindowsCredentialStore::new());
+        }
+        #[cfg(target_os = "macos")]
+        {
+            return Box::new(kvm_discovery::macos_cred::MacosKeychainStore::new());
         }
     }
     Box::new(InMemorySecretStore::new())
@@ -194,6 +230,17 @@ fn create_platform_window_mgr(local_peer_id: PeerId, name: &str) -> Box<dyn Wind
     {
         let _ = (local_peer_id, name);
         Box::new(MockWindowManager::default())
+    }
+}
+
+fn create_platform_clipboard() -> Box<dyn kvm_daemon::ClipboardProvider> {
+    #[cfg(target_os = "windows")]
+    {
+        Box::new(kvm_daemon::WindowsClipboardProvider)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Box::new(MockClipboardProvider::default())
     }
 }
 
@@ -238,14 +285,55 @@ fn main() {
     rt.block_on(async_main(args));
 }
 
-#[derive(Default)]
+enum DaemonCommand {
+    FocusWindow {
+        peer_id: PeerId,
+        window_id: WindowId,
+        reply: oneshot::Sender<FocusOutcome>,
+    },
+    SetClipboardEnabled {
+        enabled: bool,
+        reply: oneshot::Sender<DaemonConfigSummary>,
+    },
+    SetMonitorLink {
+        link: MonitorLink,
+        reply: oneshot::Sender<()>,
+    },
+    GetIcon {
+        hash: [u8; 32],
+        reply: oneshot::Sender<Option<(u32, u32, Vec<u8>)>>,
+    },
+}
+
 struct IpcSnapshotState {
+    connected_peer: Option<PeerId>,
     active_peer: Option<PeerId>,
     windows: Vec<WindowInfo>,
+    monitors: Vec<PeerMonitorItem>,
+    links: Vec<MonitorLink>,
+    manual_peers: Vec<SocketAddr>,
+    config: DaemonConfigSummary,
+    cmd_tx: Option<mpsc::Sender<DaemonCommand>>,
+}
+
+impl IpcSnapshotState {
+    fn new(config: DaemonConfigSummary) -> Self {
+        Self {
+            connected_peer: None,
+            active_peer: None,
+            windows: Vec::new(),
+            monitors: Vec::new(),
+            links: Vec::new(),
+            manual_peers: Vec::new(),
+            config,
+            cmd_tx: None,
+        }
+    }
 }
 
 fn spawn_local_ipc_server(
     ipc_state: Arc<Mutex<IpcSnapshotState>>,
+    store: Arc<Mutex<Box<dyn SecretStore>>>,
     overlay_bcast: broadcast::Sender<OverlayIpcEvent>,
 ) {
     tokio::spawn(async move {
@@ -265,6 +353,7 @@ fn spawn_local_ipc_server(
             match server.accept().await {
                 Ok(mut conn) => {
                     let state_ref = Arc::clone(&ipc_state);
+                    let store_ref = Arc::clone(&store);
                     let mut overlay_rx = overlay_bcast.subscribe();
                     tokio::spawn(async move {
                         loop {
@@ -287,6 +376,36 @@ fn spawn_local_ipc_server(
                                     };
                                     let _ = conn.send(&resp).await;
                                 }
+                                Ok(IpcRequest::GetConfig) => {
+                                    let cfg = {
+                                        state_ref.lock().expect("ipc snapshot mutex").config.clone()
+                                    };
+                                    let _ = conn.send(&IpcResponse::Config(cfg)).await;
+                                }
+                                Ok(IpcRequest::SetClipboardEnabled { enabled }) => {
+                                    let (cmd_tx, cfg) = {
+                                        let mut guard =
+                                            state_ref.lock().expect("ipc snapshot mutex");
+                                        guard.config.clipboard_enabled = enabled;
+                                        (guard.cmd_tx.clone(), guard.config.clone())
+                                    };
+                                    if let Some(tx) = cmd_tx {
+                                        let (reply_tx, reply_rx) = oneshot::channel();
+                                        if tx
+                                            .send(DaemonCommand::SetClipboardEnabled {
+                                                enabled,
+                                                reply: reply_tx,
+                                            })
+                                            .await
+                                            .is_ok()
+                                            && let Ok(updated) = reply_rx.await
+                                        {
+                                            let _ = conn.send(&IpcResponse::Config(updated)).await;
+                                            continue;
+                                        }
+                                    }
+                                    let _ = conn.send(&IpcResponse::Config(cfg)).await;
+                                }
                                 Ok(IpcRequest::ListWindows { filter }) => {
                                     let filtered: Vec<WindowInfo> = {
                                         let guard = state_ref.lock().expect("ipc snapshot mutex");
@@ -308,8 +427,180 @@ fn spawn_local_ipc_server(
                                     };
                                     let _ = conn.send(&IpcResponse::Windows(filtered)).await;
                                 }
+                                Ok(IpcRequest::FocusWindow { peer_id, window_id }) => {
+                                    let cmd_tx = {
+                                        state_ref.lock().expect("ipc snapshot mutex").cmd_tx.clone()
+                                    };
+                                    let resp = if let Some(tx) = cmd_tx {
+                                        let (reply_tx, reply_rx) = oneshot::channel();
+                                        if tx
+                                            .send(DaemonCommand::FocusWindow {
+                                                peer_id,
+                                                window_id,
+                                                reply: reply_tx,
+                                            })
+                                            .await
+                                            .is_ok()
+                                        {
+                                            match reply_rx.await {
+                                                Ok(outcome) => IpcResponse::FocusOutcome(outcome),
+                                                Err(_) => IpcResponse::Error(
+                                                    "focus command cancelled".into(),
+                                                ),
+                                            }
+                                        } else {
+                                            IpcResponse::FocusOutcome(FocusOutcome::NotFound)
+                                        }
+                                    } else {
+                                        IpcResponse::FocusOutcome(FocusOutcome::NotFound)
+                                    };
+                                    let _ = conn.send(&resp).await;
+                                }
                                 Ok(IpcRequest::ListPeers) => {
-                                    let _ = conn.send(&IpcResponse::Peers(Vec::new())).await;
+                                    let active = {
+                                        state_ref.lock().expect("ipc snapshot mutex").connected_peer
+                                    };
+                                    let pinned = {
+                                        let guard = store_ref.lock().expect("secret store mutex");
+                                        PinnedPeerStore::load_all(guard.as_ref())
+                                            .unwrap_or_default()
+                                    };
+                                    let mut peers: Vec<PeerSummary> = pinned
+                                        .into_iter()
+                                        .map(|p| PeerSummary {
+                                            connected: active == Some(p.peer_id),
+                                            peer_id: p.peer_id,
+                                            display_name: p.display_name,
+                                        })
+                                        .collect();
+                                    if let Some(active_id) = active
+                                        && !peers.iter().any(|p| p.peer_id == active_id)
+                                    {
+                                        peers.push(PeerSummary {
+                                            peer_id: active_id,
+                                            display_name: format!("peer-{}", active_id.short_hex()),
+                                            connected: true,
+                                        });
+                                    }
+                                    let _ = conn.send(&IpcResponse::Peers(peers)).await;
+                                }
+                                Ok(IpcRequest::ListMonitors) => {
+                                    let (monitors, links) = {
+                                        let guard = state_ref.lock().expect("ipc snapshot mutex");
+                                        (guard.monitors.clone(), guard.links.clone())
+                                    };
+                                    let _ =
+                                        conn.send(&IpcResponse::Monitors { monitors, links }).await;
+                                }
+                                Ok(IpcRequest::SetMonitorLink {
+                                    source_peer,
+                                    source_monitor_id,
+                                    source_edge,
+                                    target_peer,
+                                    target_monitor_id,
+                                }) => {
+                                    let link = MonitorLink {
+                                        source_peer,
+                                        source_monitor_id,
+                                        source_edge,
+                                        target_peer,
+                                        target_monitor_id,
+                                    };
+                                    let cmd_tx = {
+                                        let mut guard =
+                                            state_ref.lock().expect("ipc snapshot mutex");
+                                        guard.links.retain(|existing| {
+                                            !(existing.source_peer == link.source_peer
+                                                && existing.source_monitor_id
+                                                    == link.source_monitor_id
+                                                && existing.source_edge == link.source_edge)
+                                        });
+                                        guard.links.push(link.clone());
+                                        guard.cmd_tx.clone()
+                                    };
+                                    if let Some(tx) = cmd_tx {
+                                        let (reply_tx, reply_rx) = oneshot::channel();
+                                        let _ = tx
+                                            .send(DaemonCommand::SetMonitorLink {
+                                                link,
+                                                reply: reply_tx,
+                                            })
+                                            .await;
+                                        let _ = reply_rx.await;
+                                    }
+                                    let _ = conn
+                                        .send(&IpcResponse::Ok {
+                                            message: "monitor link updated".into(),
+                                        })
+                                        .await;
+                                }
+                                Ok(IpcRequest::AddManualPeer { endpoint }) => {
+                                    let resp = match endpoint.parse::<SocketAddr>() {
+                                        Ok(addr) => {
+                                            let mut guard =
+                                                state_ref.lock().expect("ipc snapshot mutex");
+                                            if !guard.manual_peers.contains(&addr) {
+                                                guard.manual_peers.push(addr);
+                                            }
+                                            IpcResponse::Ok {
+                                                message: format!(
+                                                    "added manual peer fallback {addr}"
+                                                ),
+                                            }
+                                        }
+                                        Err(e) => IpcResponse::Error(format!(
+                                            "invalid peer <ip:port> '{endpoint}': {e}"
+                                        )),
+                                    };
+                                    let _ = conn.send(&resp).await;
+                                }
+                                Ok(IpcRequest::UnpairPeer { peer_id }) => {
+                                    let removed = {
+                                        let mut guard =
+                                            store_ref.lock().expect("secret store mutex");
+                                        PinnedPeerStore::remove_peer(guard.as_mut(), &peer_id)
+                                    };
+                                    let resp = match removed {
+                                        Ok(true) => IpcResponse::Ok {
+                                            message: format!(
+                                                "unpaired peer {}",
+                                                peer_id.short_hex()
+                                            ),
+                                        },
+                                        Ok(false) => IpcResponse::Error(format!(
+                                            "peer {} not found in keystore",
+                                            peer_id.short_hex()
+                                        )),
+                                        Err(e) => IpcResponse::Error(format!("unpair failed: {e}")),
+                                    };
+                                    let _ = conn.send(&resp).await;
+                                }
+                                Ok(IpcRequest::GetIcon { hash }) => {
+                                    let cmd_tx = {
+                                        state_ref.lock().expect("ipc snapshot mutex").cmd_tx.clone()
+                                    };
+                                    let mut icon_resp =
+                                        IpcResponse::Error("icon unavailable".into());
+                                    if let Some(tx) = cmd_tx {
+                                        let (reply_tx, reply_rx) = oneshot::channel();
+                                        if tx
+                                            .send(DaemonCommand::GetIcon {
+                                                hash,
+                                                reply: reply_tx,
+                                            })
+                                            .await
+                                            .is_ok()
+                                            && let Ok(Some((width, height, rgba))) = reply_rx.await
+                                        {
+                                            icon_resp = IpcResponse::Icon {
+                                                hash,
+                                                width,
+                                                height,
+                                                rgba,
+                                            };
+                                        }
+                                    }
+                                    let _ = conn.send(&icon_resp).await;
                                 }
                                 Ok(IpcRequest::SubscribeOverlay) => {
                                     while let Ok(ev) = overlay_rx.recv().await {
@@ -319,13 +610,6 @@ fn spawn_local_ipc_server(
                                         }
                                     }
                                     break;
-                                }
-                                Ok(other) => {
-                                    let _ = conn
-                                        .send(&IpcResponse::Error(format!(
-                                            "IPC command not active in single-session mode: {other:?}"
-                                        )))
-                                        .await;
                                 }
                                 Err(_) => break,
                             }
@@ -368,13 +652,38 @@ async fn async_main(args: DaemonArgs) {
         name = %args.display_name,
         listen_port = args.listen_port,
         udp_port = args.udp_port,
+        clipboard = args.clipboard_enabled,
         profile = ?profile,
-        "yestkvm-daemon Phase 1B starting"
+        "yestkvm-daemon starting"
     );
 
-    let ipc_state = Arc::new(Mutex::new(IpcSnapshotState::default()));
+    let daemon_cfg = DaemonConfigSummary {
+        display_name: args.display_name.clone(),
+        listen_port: args.listen_port,
+        udp_port: args.udp_port,
+        clipboard_enabled: args.clipboard_enabled,
+        network_profile: format!("{profile:?}"),
+    };
+    let mut initial_state = IpcSnapshotState::new(daemon_cfg.clone());
+    if let Ok(local_mons) =
+        create_platform_window_mgr(local_peer_id, &args.display_name).list_monitors()
+    {
+        initial_state.monitors = local_mons
+            .into_iter()
+            .map(|monitor| PeerMonitorItem {
+                peer_id: local_peer_id,
+                monitor,
+            })
+            .collect();
+    }
+
+    let ipc_state = Arc::new(Mutex::new(initial_state));
     let (overlay_bcast_tx, _) = broadcast::channel::<OverlayIpcEvent>(64);
-    spawn_local_ipc_server(Arc::clone(&ipc_state), overlay_bcast_tx.clone());
+    spawn_local_ipc_server(
+        Arc::clone(&ipc_state),
+        Arc::clone(&store),
+        overlay_bcast_tx.clone(),
+    );
 
     let (overlay_tx, overlay_rx) = flume::unbounded::<OverlayIpcEvent>();
     std::thread::spawn(move || {
@@ -466,19 +775,34 @@ async fn async_main(args: DaemonArgs) {
 
     let remote_peer_id = session.peer_id();
     let session = Arc::new(session);
-    let mut coordinator = SessionCoordinator::start_with_windows(
+    let mut coordinator = SessionCoordinator::start_full(
         session,
+        local_peer_id,
         create_platform_capture(),
         create_platform_emulation(),
         create_platform_window_mgr(local_peer_id, &args.display_name),
+        create_platform_clipboard(),
         Some(overlay_tx),
         config.network_quality,
         args.forward,
+        args.clipboard_enabled,
     )
     .expect("start SessionCoordinator");
 
     if let Err(err) = coordinator.sync_local_windows() {
         tracing::warn!(%err, "initial local window sync failed");
+    }
+    if let Err(err) = coordinator.sync_local_monitors() {
+        tracing::warn!(%err, "initial local monitor sync failed");
+    }
+
+    let (cmd_tx, mut cmd_rx) = mpsc::channel::<DaemonCommand>(64);
+    {
+        let mut guard = ipc_state.lock().expect("ipc snapshot mutex");
+        for link in guard.links.clone() {
+            coordinator.add_monitor_link(link);
+        }
+        guard.cmd_tx = Some(cmd_tx);
     }
 
     #[cfg(target_os = "windows")]
@@ -495,43 +819,59 @@ async fn async_main(args: DaemonArgs) {
         Err(_) => None,
     };
 
+    let mut clipboard_tick = tokio::time::interval(std::time::Duration::from_millis(250));
+    clipboard_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut edge_tick = tokio::time::interval(std::time::Duration::from_millis(16));
+    edge_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
     loop {
-        if let Some(rx) = &watcher_rx {
-            tokio::select! {
-                step_res = coordinator.step() => {
-                    match step_res {
-                        Ok(Some(reason)) => {
-                            tracing::info!(%reason, "session ended cleanly");
-                            break;
-                        }
-                        Ok(None) => {}
-                        Err(err) => {
-                            tracing::error!(%err, "session terminated with error");
-                            break;
-                        }
+        tokio::select! {
+            step_res = coordinator.step() => {
+                match step_res {
+                    Ok(Some(reason)) => {
+                        tracing::info!(%reason, "session ended cleanly");
+                        break;
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        tracing::error!(%err, "session terminated with error");
+                        break;
                     }
                 }
-                Ok(_) = rx.recv_async() => {
-                    while rx.try_recv().is_ok() {}
-                    let _ = coordinator.sync_local_windows();
+            }
+            Some(cmd) = cmd_rx.recv() => {
+                handle_daemon_command(cmd, &mut coordinator, &ipc_state);
+            }
+            _ = clipboard_tick.tick() => {
+                if let Err(err) = coordinator.sync_clipboard_now() {
+                    tracing::debug!(%err, "clipboard poll skipped");
                 }
             }
-        } else {
-            match coordinator.step().await {
-                Ok(Some(reason)) => {
-                    tracing::info!(%reason, "session ended cleanly");
-                    break;
+            _ = edge_tick.tick(), if !coordinator.topology().links().is_empty() => {
+                #[cfg(target_os = "windows")]
+                if let Some((cx, cy)) = kvm_window_mgr::windows::cursor_pos() {
+                    let _ = coordinator.process_local_cursor_pos(cx, cy);
                 }
-                Ok(None) => {}
-                Err(err) => {
-                    tracing::error!(%err, "session terminated with error");
-                    break;
+            }
+            win_ev = async {
+                match &watcher_rx {
+                    Some(rx) => rx.recv_async().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                if win_ev.is_ok() {
+                    if let Some(rx) = &watcher_rx {
+                        while rx.try_recv().is_ok() {}
+                    }
+                    let _ = coordinator.sync_local_windows();
                 }
             }
         }
 
         if let Ok(mut guard) = ipc_state.lock() {
+            guard.connected_peer = Some(remote_peer_id);
             guard.active_peer = coordinator.is_forwarding_active().then_some(remote_peer_id);
+            guard.config.clipboard_enabled = coordinator.is_clipboard_enabled();
             guard.windows = coordinator
                 .switcher()
                 .aggregator()
@@ -539,10 +879,58 @@ async fn async_main(args: DaemonArgs) {
                 .into_iter()
                 .cloned()
                 .collect();
+            guard.monitors = coordinator
+                .topology()
+                .all_monitors()
+                .iter()
+                .map(|(peer_id, monitor)| PeerMonitorItem {
+                    peer_id: *peer_id,
+                    monitor: monitor.clone(),
+                })
+                .collect();
+            guard.links = coordinator.topology().links().to_vec();
         }
     }
 
+    if let Ok(mut guard) = ipc_state.lock() {
+        guard.cmd_tx = None;
+        guard.connected_peer = None;
+        guard.active_peer = None;
+    }
     let _ = discovery.stop();
+}
+
+fn handle_daemon_command(
+    cmd: DaemonCommand,
+    coordinator: &mut SessionCoordinator,
+    ipc_state: &Arc<Mutex<IpcSnapshotState>>,
+) {
+    match cmd {
+        DaemonCommand::FocusWindow {
+            peer_id,
+            window_id,
+            reply,
+        } => {
+            let outcome = coordinator.focus_window_via_ipc(peer_id, window_id);
+            let _ = reply.send(outcome);
+        }
+        DaemonCommand::SetClipboardEnabled { enabled, reply } => {
+            coordinator.set_clipboard_enabled(enabled);
+            let cfg = {
+                let mut guard = ipc_state.lock().expect("ipc snapshot mutex");
+                guard.config.clipboard_enabled = enabled;
+                guard.config.clone()
+            };
+            let _ = reply.send(cfg);
+        }
+        DaemonCommand::SetMonitorLink { link, reply } => {
+            coordinator.add_monitor_link(link);
+            let _ = reply.send(());
+        }
+        DaemonCommand::GetIcon { hash, reply } => {
+            let _ = reply.send(coordinator.switcher().get_cached_icon(&hash));
+        }
+    }
 }
 
 #[cfg(test)]

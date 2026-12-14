@@ -5,7 +5,7 @@ use crate::{
     AltTabCandidateFlags, FocusResult, IconBitmap, WindowChangeEvent, WindowManager,
     WindowMgrError, bgra_to_rgba_scaled, passes_alt_tab_filter,
 };
-use kvm_core::{PeerId, WindowId, WindowInfo};
+use kvm_core::{DpiScale, MonitorRect, PeerId, WindowId, WindowInfo};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
@@ -13,12 +13,13 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{SystemTime, UNIX_EPOCH};
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_ACCESS_DENIED, HANDLE, HWND, LPARAM, RECT, WPARAM,
+    CloseHandle, ERROR_ACCESS_DENIED, HANDLE, HWND, LPARAM, POINT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, DeleteObject, GetDC, GetDIBits,
-    GetObjectW, HBITMAP, HDC, ReleaseDC,
+    BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, DeleteObject,
+    EnumDisplayMonitors, GetDC, GetDIBits, GetMonitorInfoW, GetObjectW, HBITMAP, HDC, HMONITOR,
+    MONITORINFOEXW, ReleaseDC,
 };
 use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
 use windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES;
@@ -27,13 +28,14 @@ use windows::Win32::System::Threading::{
     PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Shell::{SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGetFileInfoW};
 use windows::Win32::UI::WindowsAndMessaging::{
     ASFW_ANY, AllowSetForegroundWindow, BringWindowToTop, DestroyIcon, DispatchMessageW,
     EnumWindows, GA_ROOTOWNER, GCLP_HICON, GCLP_HICONSM, GWL_EXSTYLE, GetAncestor,
-    GetClassLongPtrW, GetForegroundWindow, GetIconInfo, GetLastActivePopup, GetMessageW,
-    GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, HICON, ICON_BIG,
-    ICON_SMALL, ICON_SMALL2, ICONINFO, IsIconic, IsWindow, IsWindowVisible, MSG,
+    GetClassLongPtrW, GetCursorPos, GetForegroundWindow, GetIconInfo, GetLastActivePopup,
+    GetMessageW, GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, HICON,
+    ICON_BIG, ICON_SMALL, ICON_SMALL2, ICONINFO, IsIconic, IsWindow, IsWindowVisible, MSG,
     PostThreadMessageW, SMTO_ABORTIFHUNG, SW_RESTORE, SendMessageTimeoutW, SetForegroundWindow,
     ShowWindow, TranslateMessage, WM_GETICON, WM_QUIT, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
     WS_EX_TOOLWINDOW,
@@ -327,6 +329,91 @@ impl WindowManager for WindowsWindowManager {
         }
         Ok(None)
     }
+
+    fn list_monitors(&self) -> Result<Vec<MonitorRect>, WindowMgrError> {
+        let mut monitors: Vec<MonitorRect> = Vec::new();
+        let vec_ptr = &raw mut monitors;
+        // SAFETY: `enum_monitors_proc` writes only during synchronous `EnumDisplayMonitors`.
+        let ok = unsafe {
+            EnumDisplayMonitors(
+                None,
+                None,
+                Some(enum_monitors_proc),
+                LPARAM(vec_ptr as isize),
+            )
+        };
+        if !ok.as_bool() && monitors.is_empty() {
+            return Err(WindowMgrError::Backend("EnumDisplayMonitors failed".into()));
+        }
+        Ok(monitors)
+    }
+}
+
+/// Queries the current cursor position in virtual desktop coordinates.
+pub fn cursor_pos() -> Option<(i32, i32)> {
+    let mut pt = POINT::default();
+    // SAFETY: Writes screen cursor coordinates into stack `POINT`.
+    if unsafe { GetCursorPos(&mut pt) }.is_ok() {
+        Some((pt.x, pt.y))
+    } else {
+        None
+    }
+}
+
+unsafe extern "system" fn enum_monitors_proc(
+    hmonitor: HMONITOR,
+    _hdc: HDC,
+    _clip: *mut RECT,
+    lparam: LPARAM,
+) -> BOOL {
+    let vec_ptr = lparam.0 as *mut Vec<MonitorRect>;
+    if vec_ptr.is_null() {
+        return BOOL(1);
+    }
+
+    let mut info = MONITORINFOEXW::default();
+    info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+    // SAFETY: `info` has valid `cbSize` set for `GetMonitorInfoW`.
+    if unsafe { GetMonitorInfoW(hmonitor, (&raw mut info.monitorInfo).cast()) }.as_bool() {
+        let mut dpi_x = 96u32;
+        let mut dpi_y = 96u32;
+        // SAFETY: Best-effort per-monitor DPI query; falls back to 96 DPI on failure.
+        let dpi =
+            if unsafe { GetDpiForMonitor(hmonitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) }
+                .is_ok()
+                && dpi_x > 0
+            {
+                dpi_x
+            } else {
+                96
+            };
+
+        let raw_name = &info.szDevice;
+        let nul_pos = raw_name
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(raw_name.len());
+        let decoded = String::from_utf16_lossy(&raw_name[..nul_pos])
+            .trim()
+            .to_string();
+        // SAFETY: `vec_ptr` points to a valid `Vec<MonitorRect>` on `list_monitors`'s stack frame.
+        let list = unsafe { &mut *vec_ptr };
+        let id = if decoded.is_empty() {
+            format!("monitor-{}", list.len() + 1)
+        } else {
+            decoded
+        };
+        let rc = info.monitorInfo.rcMonitor;
+        list.push(MonitorRect {
+            id,
+            x: rc.left,
+            y: rc.top,
+            width: (rc.right - rc.left).max(1),
+            height: (rc.bottom - rc.top).max(1),
+            dpi_scale: DpiScale::from_dpi(dpi),
+        });
+    }
+    BOOL(1)
 }
 
 unsafe extern "system" fn enum_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
@@ -867,6 +954,12 @@ mod tests {
         let list = mgr.list_windows().expect("EnumWindows succeeds");
         for win in list.iter().take(3) {
             let _ = mgr.extract_icon(win.window_id);
+        }
+        let monitors = mgr.list_monitors().expect("EnumDisplayMonitors succeeds");
+        for mon in monitors {
+            assert!(mon.width > 0);
+            assert!(mon.height > 0);
+            assert!(mon.dpi_scale.0 >= 50);
         }
     }
 }

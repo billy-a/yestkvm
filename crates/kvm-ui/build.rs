@@ -1,8 +1,10 @@
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=ui/overlay.slint");
+    println!("cargo:rerun-if-changed=ui/settings.slint");
+    println!("cargo:rerun-if-changed=ui/app.slint");
 
-    slint_build::compile("ui/overlay.slint").expect("compile Slint UnifiedOverlay UI");
+    slint_build::compile("ui/app.slint").expect("compile Slint yestkvm UI");
 
     #[cfg(all(windows, target_env = "msvc"))]
     {

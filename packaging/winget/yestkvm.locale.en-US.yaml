@@ -1,0 +1,27 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.6.0.schema.json
+PackageIdentifier: yestkvm.yestkvm
+PackageVersion: 0.1.0
+PackageLocale: en-US
+Publisher: yestkvm contributors
+PublisherUrl: https://github.com/yestkvm/yestkvm
+PackageName: yestkvm
+PackageUrl: https://github.com/yestkvm/yestkvm
+License: GPL-3.0-or-later
+LicenseUrl: https://github.com/yestkvm/yestkvm/blob/main/LICENSE
+Copyright: GPL-3.0-or-later
+ShortDescription: Local-first open-source Rust Software KVM with Cross-PC Unified Alt+Tab (<16 ms).
+Description: >-
+  yestkvm shares one keyboard, mouse, and clipboard across paired PCs over an encrypted hybrid
+  Raw UDP + Noise TCP LAN channel while unifying windows into a pre-warmed Slint Alt+Tab overlay.
+Tags:
+  - kvm
+  - software-kvm
+  - input-sharing
+  - alt-tab
+  - rust
+  - open-source
+InstallationNotes: >-
+  Pre-SignPath releases are per-user installs built cleanly on GitHub Actions without telemetry.
+  Verify SHA256SUMS.txt if Windows Defender SmartScreen prompts before SignPath EV signing is active.
+ManifestType: defaultLocale
+ManifestVersion: 1.6.0

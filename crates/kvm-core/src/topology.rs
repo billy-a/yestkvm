@@ -48,6 +48,71 @@ impl MonitorTopology {
         self.links.push(link);
     }
 
+    pub fn remove_peer(&mut self, peer_id: PeerId) {
+        self.monitors.retain(|(id, _)| *id != peer_id);
+        self.links
+            .retain(|l| l.source_peer != peer_id && l.target_peer != peer_id);
+    }
+
+    pub fn remove_link(
+        &mut self,
+        source_peer: PeerId,
+        source_monitor_id: &str,
+        source_edge: ScreenEdge,
+    ) -> bool {
+        let before = self.links.len();
+        self.links.retain(|existing| {
+            !(existing.source_peer == source_peer
+                && existing.source_monitor_id == source_monitor_id
+                && existing.source_edge == source_edge)
+        });
+        self.links.len() != before
+    }
+
+    pub fn peer_monitors(&self, peer_id: PeerId) -> Vec<MonitorRect> {
+        self.monitors
+            .iter()
+            .filter_map(|(id, mon)| (*id == peer_id).then_some(mon.clone()))
+            .collect()
+    }
+
+    pub fn all_monitors(&self) -> &[(PeerId, MonitorRect)] {
+        &self.monitors
+    }
+
+    pub fn links(&self) -> &[MonitorLink] {
+        &self.links
+    }
+
+    pub fn find_monitor_at(&self, peer_id: PeerId, x: i32, y: i32) -> Option<&MonitorRect> {
+        self.monitors.iter().find_map(|(id, mon)| {
+            if *id != peer_id {
+                return None;
+            }
+            let max_x = mon.x + mon.width.max(1);
+            let max_y = mon.y + mon.height.max(1);
+            if x >= mon.x && x < max_x && y >= mon.y && y < max_y {
+                Some(mon)
+            } else {
+                None
+            }
+        })
+    }
+
+    pub fn detect_edge_crossing_at(
+        &self,
+        source_peer: PeerId,
+        cursor_x: i32,
+        cursor_y: i32,
+        threshold_px: i32,
+    ) -> Option<(ScreenEdge, EdgeTransition)> {
+        let mon = self.find_monitor_at(source_peer, cursor_x, cursor_y)?;
+        let edge = monitor_edge_hit(mon, cursor_x, cursor_y, threshold_px.max(1), 0)?;
+        let transition =
+            self.resolve_edge_crossing(source_peer, &mon.id, edge, cursor_x, cursor_y)?;
+        Some((edge, transition))
+    }
+
     /// Resolves a screen-edge crossing into proportional target monitor coordinates.
     ///
     /// Mapping uses normalized `[0.0, 1.0]` span ratios rather than raw pixels so monitors
@@ -131,4 +196,171 @@ fn map_axis_proportional(
     let safe_dst_len = (dst_len.max(1) - 1) as f64;
     let ratio = ((pos - src_origin) as f64 / safe_src_len).clamp(0.0, 1.0);
     dst_origin + (ratio * safe_dst_len).round() as i32
+}
+
+fn monitor_edge_hit(
+    mon: &MonitorRect,
+    x: i32,
+    y: i32,
+    threshold_px: i32,
+    corner_deadzone_px: i32,
+) -> Option<ScreenEdge> {
+    let min_x = mon.x;
+    let max_x = mon.x + mon.width.max(1) - 1;
+    let min_y = mon.y;
+    let max_y = mon.y + mon.height.max(1) - 1;
+    let dz = corner_deadzone_px.max(0);
+
+    let in_vertical_span = mon.height <= dz * 2 || (y >= min_y + dz && y <= max_y - dz);
+    let in_horizontal_span = mon.width <= dz * 2 || (x >= min_x + dz && x <= max_x - dz);
+
+    if x < min_x + threshold_px && in_vertical_span {
+        Some(ScreenEdge::Left)
+    } else if x > max_x - threshold_px && in_vertical_span {
+        Some(ScreenEdge::Right)
+    } else if y < min_y + threshold_px && in_horizontal_span {
+        Some(ScreenEdge::Top)
+    } else if y > max_y - threshold_px && in_horizontal_span {
+        Some(ScreenEdge::Bottom)
+    } else {
+        None
+    }
+}
+
+/// Scales raw relative mouse deltas across mixed-DPI displays while preserving
+/// sub-pixel fractional remainders so slow cursor movement never stalls.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct DpiDeltaScaler {
+    source_dpi: crate::types::DpiScale,
+    target_dpi: crate::types::DpiScale,
+    rem_x: f64,
+    rem_y: f64,
+}
+
+impl Default for DpiDeltaScaler {
+    fn default() -> Self {
+        Self::new(
+            crate::types::DpiScale::STANDARD,
+            crate::types::DpiScale::STANDARD,
+        )
+    }
+}
+
+impl DpiDeltaScaler {
+    pub fn new(source_dpi: crate::types::DpiScale, target_dpi: crate::types::DpiScale) -> Self {
+        Self {
+            source_dpi,
+            target_dpi,
+            rem_x: 0.0,
+            rem_y: 0.0,
+        }
+    }
+
+    pub fn set_scales(
+        &mut self,
+        source_dpi: crate::types::DpiScale,
+        target_dpi: crate::types::DpiScale,
+    ) {
+        if self.source_dpi != source_dpi || self.target_dpi != target_dpi {
+            self.source_dpi = source_dpi;
+            self.target_dpi = target_dpi;
+            self.reset_remainder();
+        }
+    }
+
+    pub fn reset_remainder(&mut self) {
+        self.rem_x = 0.0;
+        self.rem_y = 0.0;
+    }
+
+    pub fn ratio(&self) -> f64 {
+        self.target_dpi.factor() / self.source_dpi.factor()
+    }
+
+    pub fn scale_delta(&mut self, dx: i32, dy: i32) -> (i32, i32) {
+        if self.source_dpi == self.target_dpi {
+            return (dx, dy);
+        }
+        let ratio = self.ratio();
+        let sx = f64::from(dx) * ratio + self.rem_x;
+        let sy = f64::from(dy) * ratio + self.rem_y;
+        let out_x = sx.trunc() as i32;
+        let out_y = sy.trunc() as i32;
+        self.rem_x = sx - f64::from(out_x);
+        self.rem_y = sy - f64::from(out_y);
+        (out_x, out_y)
+    }
+}
+
+/// Stateful screen-edge crossing detector with corner deadzones and return hysteresis.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EdgeDetector {
+    threshold_px: i32,
+    corner_deadzone_px: i32,
+    rearm_distance_px: i32,
+    armed: bool,
+}
+
+impl Default for EdgeDetector {
+    fn default() -> Self {
+        Self::new(1, 8, 16)
+    }
+}
+
+impl EdgeDetector {
+    pub fn new(threshold_px: i32, corner_deadzone_px: i32, rearm_distance_px: i32) -> Self {
+        Self {
+            threshold_px: threshold_px.max(1),
+            corner_deadzone_px: corner_deadzone_px.max(0),
+            rearm_distance_px: rearm_distance_px.max(1),
+            armed: true,
+        }
+    }
+
+    pub fn is_armed(&self) -> bool {
+        self.armed
+    }
+
+    /// Disarms edge triggering after returning from a remote peer until cursor moves inward.
+    pub fn mark_returned(&mut self) {
+        self.armed = false;
+    }
+
+    pub fn rearm(&mut self) {
+        self.armed = true;
+    }
+
+    /// Evaluates cursor position against local monitor links; returns `Some` when armed
+    /// and a linked edge outside the corner deadzone is touched.
+    pub fn check_cursor(
+        &mut self,
+        topology: &MonitorTopology,
+        local_peer: PeerId,
+        cursor_x: i32,
+        cursor_y: i32,
+    ) -> Option<(ScreenEdge, EdgeTransition)> {
+        let mon = topology.find_monitor_at(local_peer, cursor_x, cursor_y)?;
+
+        if !self.armed {
+            // Re-arm once cursor moves away from any linked monitor edge by `rearm_distance_px`.
+            let near_any_edge =
+                monitor_edge_hit(mon, cursor_x, cursor_y, self.rearm_distance_px, 0).is_some();
+            if !near_any_edge {
+                self.armed = true;
+            }
+            return None;
+        }
+
+        let edge = monitor_edge_hit(
+            mon,
+            cursor_x,
+            cursor_y,
+            self.threshold_px,
+            self.corner_deadzone_px,
+        )?;
+        let transition =
+            topology.resolve_edge_crossing(local_peer, &mon.id, edge, cursor_x, cursor_y)?;
+        self.armed = false;
+        Some((edge, transition))
+    }
 }

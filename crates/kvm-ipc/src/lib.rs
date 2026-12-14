@@ -1,6 +1,7 @@
 pub mod transport;
 
-use kvm_core::{PeerId, WindowId, WindowInfo};
+use kvm_core::{MonitorLink, MonitorRect, WindowId, WindowInfo};
+pub use kvm_core::{PeerId, ScreenEdge};
 use kvm_proto::FocusOutcome;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -76,11 +77,32 @@ pub enum OverlayIpcEvent {
     Hide,
 }
 
+/// Snapshot of active daemon runtime settings for tray/settings UI and CLI.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DaemonConfigSummary {
+    pub display_name: String,
+    pub listen_port: u16,
+    pub udp_port: u16,
+    pub clipboard_enabled: bool,
+    pub network_profile: String,
+}
+
+/// Monitor rectangle owned by a specific peer.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct PeerMonitorItem {
+    pub peer_id: PeerId,
+    pub monitor: MonitorRect,
+}
+
 /// Commands issued by `yestkvm-ui` or `yestkvm-cli` to `yestkvm-daemon`.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum IpcRequest {
     Ping,
     GetStatus,
+    GetConfig,
+    SetClipboardEnabled {
+        enabled: bool,
+    },
     ListWindows {
         filter: String,
     },
@@ -89,6 +111,20 @@ pub enum IpcRequest {
         window_id: WindowId,
     },
     ListPeers,
+    ListMonitors,
+    SetMonitorLink {
+        source_peer: PeerId,
+        source_monitor_id: String,
+        source_edge: ScreenEdge,
+        target_peer: PeerId,
+        target_monitor_id: String,
+    },
+    AddManualPeer {
+        endpoint: String,
+    },
+    UnpairPeer {
+        peer_id: PeerId,
+    },
     GetIcon {
         hash: [u8; 32],
     },
@@ -114,14 +150,22 @@ pub enum IpcResponse {
         peer_count: usize,
         window_count: usize,
     },
+    Config(DaemonConfigSummary),
     Windows(Vec<WindowInfo>),
     FocusOutcome(FocusOutcome),
     Peers(Vec<PeerSummary>),
+    Monitors {
+        monitors: Vec<PeerMonitorItem>,
+        links: Vec<MonitorLink>,
+    },
     Icon {
         hash: [u8; 32],
         width: u32,
         height: u32,
         rgba: Vec<u8>,
+    },
+    Ok {
+        message: String,
     },
     OverlayEvent(OverlayIpcEvent),
     Error(String),
@@ -130,6 +174,7 @@ pub enum IpcResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kvm_core::DpiScale;
 
     #[test]
     fn ipc_messages_roundtrip_json() {
@@ -140,12 +185,44 @@ mod tests {
         let decoded: IpcRequest = serde_json::from_str(&json).unwrap();
         assert_eq!(decoded, req);
 
+        let link_req = IpcRequest::SetMonitorLink {
+            source_peer: PeerId::from_bytes([1u8; 32]),
+            source_monitor_id: "DISPLAY1".into(),
+            source_edge: ScreenEdge::Right,
+            target_peer: PeerId::from_bytes([2u8; 32]),
+            target_monitor_id: "DISPLAY2".into(),
+        };
+        assert_eq!(
+            serde_json::from_str::<IpcRequest>(&serde_json::to_string(&link_req).unwrap()).unwrap(),
+            link_req
+        );
+
         let resp = IpcResponse::Pong {
             version: "0.1.0".into(),
         };
         let resp_json = serde_json::to_string(&resp).unwrap();
         let decoded_resp: IpcResponse = serde_json::from_str(&resp_json).unwrap();
         assert_eq!(decoded_resp, resp);
+
+        let mon_resp = IpcResponse::Monitors {
+            monitors: vec![PeerMonitorItem {
+                peer_id: PeerId::from_bytes([1u8; 32]),
+                monitor: MonitorRect {
+                    id: "DISPLAY1".into(),
+                    x: 0,
+                    y: 0,
+                    width: 1920,
+                    height: 1080,
+                    dpi_scale: DpiScale(100),
+                },
+            }],
+            links: vec![],
+        };
+        assert_eq!(
+            serde_json::from_str::<IpcResponse>(&serde_json::to_string(&mon_resp).unwrap())
+                .unwrap(),
+            mon_resp
+        );
 
         let ev = IpcResponse::OverlayEvent(OverlayIpcEvent::Show {
             query: "pr".into(),

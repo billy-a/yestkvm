@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  macOS App Bundle Info.plist for yestkvm (Phase 2 Readiness).
+  Deliberately omits Screen Recording TCC prompts because yestkvm uses Accessibility
+  (AXUIElement) + app bundle icons rather than capturing screen pixels for Unified Alt+Tab.
+-->
+<plist version="1.0">
+<dict>
+  <key>CFBundleDevelopmentRegion</key>
+  <string>en</string>
+  <key>CFBundleExecutable</key>
+  <string>yestkvm-ui</string>
+  <key>CFBundleIdentifier</key>
+  <string>dev.yestkvm.app</string>
+  <key>CFBundleInfoDictionaryVersion</key>
+  <string>6.0</string>
+  <key>CFBundleName</key>
+  <string>yestkvm</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>CFBundleShortVersionString</key>
+  <string>0.1.0</string>
+  <key>CFBundleVersion</key>
+  <string>0.1.0</string>
+  <key>LSMinimumSystemVersion</key>
+  <string>13.0</string>
+  <key>LSUIElement</key>
+  <true/>
+  <key>NSAccessibilityUsageDescription</key>
+  <string>yestkvm uses Accessibility (AXUIElement) to enumerate and focus windows during cross-PC Unified Alt+Tab without capturing screen pixels.</string>
+  <key>NSLocalNetworkUsageDescription</key>
+  <string>yestkvm discovers and connects to paired PCs exclusively on your local area network via mDNS and Noise-encrypted TCP/UDP.</string>
+  <key>NSBonjourServices</key>
+  <array>
+    <string>_yestkvm._tcp</string>
+  </array>
+</dict>
+</plist>

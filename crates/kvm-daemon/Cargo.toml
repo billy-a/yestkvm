@@ -23,12 +23,25 @@ kvm-input-emulation = { workspace = true }
 kvm-ipc = { workspace = true }
 kvm-proto = { workspace = true }
 kvm-window-mgr = { workspace = true }
+png = { workspace = true }
+sha2 = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+] }
+
 [target.'cfg(all(windows, target_env = "msvc"))'.build-dependencies]
 winresource = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }
 
 [lints]
 workspace = true

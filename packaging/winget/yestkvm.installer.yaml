@@ -1,0 +1,21 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.6.0.schema.json
+PackageIdentifier: yestkvm.yestkvm
+PackageVersion: 0.1.0
+InstallerLocale: en-US
+Platform:
+  - Windows.Desktop
+MinimumOSVersion: 10.0.19041.0
+InstallerType: wix
+Scope: user
+UpgradeBehavior: install
+Commands:
+  - yestkvm-daemon
+  - yestkvm-ui
+  - yestkvm-cli
+Installers:
+  - Architecture: x64
+    InstallerUrl: https://github.com/yestkvm/yestkvm/releases/download/v0.1.0/yestkvm-0.1.0-windows-x86_64.msi
+    InstallerSha256: REPLACE_WITH_RELEASE_SHA256
+    ProductCode: "{8B7F4A21-3C90-4E52-91D6-7F2A8C4E1B03}"
+ManifestType: installer
+ManifestVersion: 1.6.0

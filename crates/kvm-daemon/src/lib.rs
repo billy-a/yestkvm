@@ -1,5 +1,12 @@
+pub mod clipboard;
 pub mod coordinator;
 pub mod window_sync;
 
+#[cfg(target_os = "windows")]
+pub use clipboard::WindowsClipboardProvider;
+pub use clipboard::{
+    CLIPBOARD_CHUNK_SIZE, ClipboardPayload, ClipboardProvider, ClipboardSyncEngine,
+    MAX_CLIPBOARD_BYTES, MIME_IMAGE_PNG, MIME_TEXT_PLAIN, MockClipboardProvider,
+};
 pub use coordinator::SessionCoordinator;
 pub use window_sync::UnifiedSwitcherEngine;

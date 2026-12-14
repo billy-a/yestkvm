@@ -4,6 +4,9 @@ pub mod mdns;
 #[cfg(target_os = "windows")]
 pub mod windows_cred;
 
+#[cfg(target_os = "macos")]
+pub mod macos_cred;
+
 use kvm_core::PeerId;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};

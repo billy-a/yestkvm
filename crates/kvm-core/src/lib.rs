@@ -7,7 +7,10 @@ pub mod types;
 pub use coalescer::{CoalescedDelta, LockFreeDeltaCoalescer, NetworkQuality};
 pub use modifiers::{ModifierKey, ModifierState};
 pub use mru::{OverlaySessionState, UnifiedWindowAggregator};
-pub use topology::{EdgeTransition, MonitorLink, MonitorTopology, map_edge_coordinates};
+pub use topology::{
+    DpiDeltaScaler, EdgeDetector, EdgeTransition, MonitorLink, MonitorTopology,
+    map_edge_coordinates,
+};
 pub use types::{DpiScale, KvmState, MonitorRect, PeerId, ScreenEdge, WindowId, WindowInfo};
 
 #[cfg(test)]
@@ -199,5 +202,71 @@ mod tests {
         assert_eq!(committed.window_id, WindowId(1));
         assert!(!overlay.active);
         assert!(overlay.visible_windows.is_empty());
+    }
+
+    #[test]
+    fn dpi_delta_scaler_preserves_subpixel_remainders_across_mixed_dpi() {
+        let mut up = DpiDeltaScaler::new(DpiScale(100), DpiScale(200));
+        assert_eq!(up.scale_delta(3, -2), (6, -4));
+
+        let mut down = DpiDeltaScaler::new(DpiScale(200), DpiScale(100));
+        assert_eq!(down.scale_delta(1, -1), (0, 0));
+        assert_eq!(down.scale_delta(1, -1), (1, -1));
+    }
+
+    #[test]
+    fn edge_detector_respects_corner_deadzone_and_rearm() {
+        let p1 = peer(1);
+        let p2 = peer(2);
+        let mut topo = MonitorTopology::new();
+        topo.set_peer_monitors(
+            p1,
+            vec![MonitorRect {
+                id: "m1".into(),
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                dpi_scale: DpiScale(100),
+            }],
+        );
+        topo.set_peer_monitors(
+            p2,
+            vec![MonitorRect {
+                id: "m2".into(),
+                x: 0,
+                y: 0,
+                width: 2560,
+                height: 1440,
+                dpi_scale: DpiScale(150),
+            }],
+        );
+        topo.add_link(MonitorLink {
+            source_peer: p1,
+            source_monitor_id: "m1".into(),
+            source_edge: ScreenEdge::Right,
+            target_peer: p2,
+            target_monitor_id: "m2".into(),
+        });
+
+        let mut detector = EdgeDetector::default();
+        // Top-right corner [X] inside deadzone does not accidentally trigger transition.
+        assert!(detector.check_cursor(&topo, p1, 1919, 2).is_none());
+        assert!(detector.is_armed());
+
+        // Middle of linked right edge triggers transition and disarms detector.
+        let (edge, transition) = detector
+            .check_cursor(&topo, p1, 1919, 540)
+            .expect("edge crossing expected");
+        assert_eq!(edge, ScreenEdge::Right);
+        assert_eq!(transition.target_peer, p2);
+        assert!(!detector.is_armed());
+
+        // Returning near the edge stays disarmed until cursor moves inward >= rearm_distance_px.
+        assert!(detector.check_cursor(&topo, p1, 1919, 540).is_none());
+        assert!(detector.check_cursor(&topo, p1, 1910, 540).is_none());
+        assert!(detector.check_cursor(&topo, p1, 1880, 540).is_none());
+        assert!(detector.is_armed());
+        assert!(detector.check_cursor(&topo, p1, 1919, 540).is_some());
     }
 }

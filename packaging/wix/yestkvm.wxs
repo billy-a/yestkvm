@@ -1,0 +1,62 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Per-user WiX v4 MSI installer for yestkvm (pre-SignPath $0 public release).
+  Deliberately installs in LocalAppData without System Service elevation or UIAccess
+  until SignPath Foundation EV code signing is active in Phase 1.5.
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package
+    Name="yestkvm"
+    Manufacturer="yestkvm contributors"
+    Version="$(var.Version)"
+    UpgradeCode="8b7f4a21-3c90-4e52-91d6-7f2a8c4e1b03"
+    Scope="perUser">
+    <MajorUpgrade DowngradeErrorMessage="A newer version of yestkvm is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="UserProgramsFolder" Name="Programs">
+        <Directory Id="INSTALLFOLDER" Name="yestkvm">
+          <Component Id="CoreBinaries" Guid="5c1e0c42-1a48-4b7b-8891-1f85a6f0d101">
+            <File Id="DaemonExe" Source="$(var.BinDir)\yestkvm-daemon.exe" KeyPath="yes" />
+            <File Id="UiExe" Source="$(var.BinDir)\yestkvm-ui.exe" />
+            <File Id="CliExe" Source="$(var.BinDir)\yestkvm-cli.exe" />
+          </Component>
+          <Component Id="DocsAndLicense" Guid="6a3e8f10-7c21-4d8a-9f12-2d9e41c7b202">
+            <File Id="LicenseFile" Source="$(var.RootDir)\LICENSE" KeyPath="yes" />
+            <File Id="PrivacyFile" Source="$(var.RootDir)\PRIVACY.md" />
+            <File Id="SigningPolicyFile" Source="$(var.RootDir)\CODE_SIGNING_POLICY.md" />
+          </Component>
+        </Directory>
+      </Directory>
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="AppMenuFolder" Name="yestkvm">
+        <Component Id="MenuShortcuts" Guid="7d2a9f44-91b5-4f63-b240-3c47d9e8f303">
+          <Shortcut
+            Id="YestkvmSettingsShortcut"
+            Name="yestkvm Settings"
+            Description="Open yestkvm Unified Alt+Tab Control Center"
+            Target="[INSTALLFOLDER]yestkvm-ui.exe"
+            Arguments="--settings"
+            WorkingDirectory="INSTALLFOLDER" />
+          <Shortcut
+            Id="YestkvmOverlayShortcut"
+            Name="yestkvm Tray &amp; Overlay"
+            Description="Start pre-warmed yestkvm tray &amp; Unified Alt+Tab overlay"
+            Target="[INSTALLFOLDER]yestkvm-ui.exe"
+            WorkingDirectory="INSTALLFOLDER" />
+          <RemoveFolder Id="CleanAppMenuFolder" On="uninstall" />
+          <RegistryValue Root="HKCU" Key="Software\yestkvm" Name="installed" Type="integer" Value="1" KeyPath="yes" />
+        </Component>
+      </Directory>
+    </StandardDirectory>
+
+    <Feature Id="MainFeature" Title="yestkvm (Per-User Open-Source Software KVM)" Level="1">
+      <ComponentRef Id="CoreBinaries" />
+      <ComponentRef Id="DocsAndLicense" />
+      <ComponentRef Id="MenuShortcuts" />
+    </Feature>
+  </Package>
+</Wix>

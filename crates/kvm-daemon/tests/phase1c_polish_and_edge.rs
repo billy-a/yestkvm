@@ -1,0 +1,573 @@
+use kvm_core::{DpiScale, MonitorLink, MonitorRect, NetworkQuality, PeerId, ScreenEdge};
+use kvm_daemon::clipboard::encode_rgba_png;
+use kvm_daemon::{
+    CLIPBOARD_CHUNK_SIZE, ClipboardPayload, ClipboardProvider, MockClipboardProvider,
+    SessionCoordinator,
+};
+use kvm_discovery::{DeviceIdentity, InMemorySecretStore};
+use kvm_input_capture::mock::MockInputCapture;
+use kvm_input_emulation::{EmulatedInputEvent, EmulationError, InputEmulation};
+use kvm_ipc::{
+    DaemonConfigSummary, IpcClient, IpcRequest, IpcResponse, IpcServer, PeerMonitorItem,
+};
+use kvm_proto::{HybridConfig, HybridListener, HybridSession, PeerAuthPolicy};
+use kvm_window_mgr::macos_logic::{
+    MACOS_ELECTRON_MAX_ATTEMPTS, MacosAttemptResult, MacosElectronRetryPolicy, MacosFocusOutcome,
+    MacosPermissions, MacosShortcutMode, SecureInputDecision, evaluate_secure_input,
+};
+use kvm_window_mgr::mock::MockWindowManager;
+use kvm_window_mgr::{FocusResult, IconBitmap, WindowManager, WindowMgrError};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+fn loopback_addr(port: u16) -> SocketAddr {
+    SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)
+}
+
+async fn make_paired_sessions() -> (PeerId, Arc<HybridSession>, PeerId, Arc<HybridSession>) {
+    let mut store_a = InMemorySecretStore::new();
+    let mut store_b = InMemorySecretStore::new();
+    let id_a = DeviceIdentity::load_or_create(&mut store_a).unwrap();
+    let id_b = DeviceIdentity::load_or_create(&mut store_b).unwrap();
+
+    let listener = HybridListener::bind(
+        loopback_addr(0),
+        loopback_addr(0),
+        id_b.keypair.clone(),
+        "Target",
+        HybridConfig::default(),
+    )
+    .await
+    .unwrap();
+    let addr = listener.local_tcp_addr().unwrap();
+
+    let allow = PeerAuthPolicy::TofuPairing(Arc::new(|_, _| true));
+    let allow_srv = allow.clone();
+    let accept_task = tokio::spawn(async move { listener.accept(allow_srv).await.unwrap() });
+    let sess_a = Arc::new(
+        HybridSession::connect_pairing(
+            addr,
+            loopback_addr(0),
+            &id_a.keypair,
+            "Host",
+            allow,
+            HybridConfig::default(),
+        )
+        .await
+        .unwrap(),
+    );
+    let sess_b = Arc::new(accept_task.await.unwrap());
+    (id_a.peer_id(), sess_a, id_b.peer_id(), sess_b)
+}
+
+struct SharedEmu(Arc<Mutex<Vec<EmulatedInputEvent>>>);
+
+impl InputEmulation for SharedEmu {
+    fn emit(&mut self, event: EmulatedInputEvent) -> Result<(), EmulationError> {
+        self.0.lock().unwrap().push(event);
+        Ok(())
+    }
+
+    fn release_modifiers(&mut self, _held: &[kvm_core::ModifierKey]) -> Result<(), EmulationError> {
+        Ok(())
+    }
+}
+
+struct SharedClipboard(Arc<MockClipboardProvider>);
+
+impl ClipboardProvider for SharedClipboard {
+    fn sequence_number(&self) -> u64 {
+        self.0.sequence_number()
+    }
+
+    fn read(&self) -> Result<Option<ClipboardPayload>, String> {
+        self.0.read()
+    }
+
+    fn write(&self, payload: &ClipboardPayload) -> Result<(), String> {
+        self.0.write(payload)
+    }
+}
+
+struct SharedWindowMgr(Arc<MockWindowManager>);
+
+impl WindowManager for SharedWindowMgr {
+    fn list_windows(&self) -> Result<Vec<kvm_core::WindowInfo>, WindowMgrError> {
+        self.0.list_windows()
+    }
+
+    fn extract_icon(
+        &self,
+        window_id: kvm_core::WindowId,
+    ) -> Result<Option<IconBitmap>, WindowMgrError> {
+        self.0.extract_icon(window_id)
+    }
+
+    fn focus_window(&self, window_id: kvm_core::WindowId) -> Result<FocusResult, WindowMgrError> {
+        self.0.focus_window(window_id)
+    }
+
+    fn window_center(
+        &self,
+        window_id: kvm_core::WindowId,
+    ) -> Result<Option<(i32, i32)>, WindowMgrError> {
+        self.0.window_center(window_id)
+    }
+
+    fn list_monitors(&self) -> Result<Vec<MonitorRect>, WindowMgrError> {
+        self.0.list_monitors()
+    }
+}
+
+#[tokio::test]
+async fn clipboard_text_and_png_replicate_over_encrypted_loopback_without_echo() {
+    let (id_a, sess_a, id_b, sess_b) = make_paired_sessions().await;
+
+    let clip_a = Arc::new(MockClipboardProvider::new(None));
+    let clip_b = Arc::new(MockClipboardProvider::new(None));
+
+    let mut coord_a = SessionCoordinator::start_full(
+        Arc::clone(&sess_a),
+        id_a,
+        Box::new(MockInputCapture::new()),
+        Box::new(SharedEmu(Arc::new(Mutex::new(Vec::new())))),
+        Box::new(MockWindowManager::default()),
+        Box::new(SharedClipboard(Arc::clone(&clip_a))),
+        None,
+        NetworkQuality::WifiGood,
+        false,
+        true,
+    )
+    .unwrap();
+
+    let mut coord_b = SessionCoordinator::start_full(
+        Arc::clone(&sess_b),
+        id_b,
+        Box::new(MockInputCapture::new()),
+        Box::new(SharedEmu(Arc::new(Mutex::new(Vec::new())))),
+        Box::new(MockWindowManager::default()),
+        Box::new(SharedClipboard(Arc::clone(&clip_b))),
+        None,
+        NetworkQuality::WifiGood,
+        false,
+        true,
+    )
+    .unwrap();
+
+    let b_task = tokio::spawn(async move {
+        let mut poll = tokio::time::interval(Duration::from_millis(15));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            tokio::select! {
+                _ = tokio::time::sleep_until(deadline) => break,
+                _ = poll.tick() => {
+                    // Continuously attempt local poll on target B to prove zero echo loop back to A.
+                    let _ = coord_b.sync_clipboard_now();
+                }
+                res = coord_b.step() => {
+                    if !matches!(res, Ok(None)) {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    // 1. Replicate UTF-8 text.
+    clip_a.set_local(Some(ClipboardPayload::Text(
+        "yestkvm Phase 1C clipboard 🚀".into(),
+    )));
+    let sent_text = coord_a.sync_clipboard_now().unwrap();
+    assert_eq!(sent_text, 2);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline {
+        if clip_b.snapshot()
+            == Some(ClipboardPayload::Text(
+                "yestkvm Phase 1C clipboard 🚀".into(),
+            ))
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        clip_b.snapshot(),
+        Some(ClipboardPayload::Text(
+            "yestkvm Phase 1C clipboard 🚀".into()
+        ))
+    );
+
+    // Drain any transient events on A and confirm clip_b did NOT echo text back to A.
+    clip_a.set_local(None);
+    for _ in 0..3 {
+        let _ = tokio::time::timeout(Duration::from_millis(20), coord_a.step()).await;
+    }
+    assert_eq!(clip_a.snapshot(), None);
+
+    // 2. Replicate >16 KiB high-entropy PNG (chunked on Bulk priority lane).
+    let width = 160u32;
+    let height = 160u32;
+    let mut rgba = vec![0u8; (width * height * 4) as usize];
+    let mut seed: u32 = 0x1357_9BDF;
+    for byte in &mut rgba {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        *byte = (seed >> 24) as u8;
+    }
+    let png_bytes = encode_rgba_png(width, height, &rgba).unwrap();
+    assert!(png_bytes.len() > CLIPBOARD_CHUNK_SIZE);
+
+    clip_a.set_local(Some(ClipboardPayload::Png(png_bytes.clone())));
+    let sent_png_msgs = coord_a.sync_clipboard_now().unwrap();
+    assert!(sent_png_msgs >= 3);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline {
+        if clip_b.snapshot() == Some(ClipboardPayload::Png(png_bytes.clone())) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(clip_b.snapshot(), Some(ClipboardPayload::Png(png_bytes)));
+
+    sess_a.close();
+    sess_b.close();
+    let _ = b_task.await;
+}
+
+#[tokio::test]
+async fn multi_dpi_edge_transition_warps_proportionally_and_scales_deltas() {
+    let (id_a, sess_a, id_b, sess_b) = make_paired_sessions().await;
+
+    let wm_a = Arc::new(MockWindowManager::default());
+    wm_a.set_monitors(vec![MonitorRect {
+        id: "MON-1080P".into(),
+        x: 0,
+        y: 0,
+        width: 1920,
+        height: 1080,
+        dpi_scale: DpiScale(100),
+    }]);
+    let wm_b = Arc::new(MockWindowManager::default());
+    wm_b.set_monitors(vec![MonitorRect {
+        id: "MON-4K".into(),
+        x: 0,
+        y: 0,
+        width: 3840,
+        height: 2160,
+        dpi_scale: DpiScale(200),
+    }]);
+
+    let events_b = Arc::new(Mutex::new(Vec::new()));
+    let mut coord_a = SessionCoordinator::start_full(
+        Arc::clone(&sess_a),
+        id_a,
+        Box::new(MockInputCapture::new()),
+        Box::new(SharedEmu(Arc::new(Mutex::new(Vec::new())))),
+        Box::new(SharedWindowMgr(Arc::clone(&wm_a))),
+        Box::new(MockClipboardProvider::default()),
+        None,
+        NetworkQuality::Ethernet,
+        false,
+        true,
+    )
+    .unwrap();
+
+    let mut coord_b = SessionCoordinator::start_full(
+        Arc::clone(&sess_b),
+        id_b,
+        Box::new(MockInputCapture::new()),
+        Box::new(SharedEmu(Arc::clone(&events_b))),
+        Box::new(SharedWindowMgr(Arc::clone(&wm_b))),
+        Box::new(MockClipboardProvider::default()),
+        None,
+        NetworkQuality::Ethernet,
+        false,
+        true,
+    )
+    .unwrap();
+
+    coord_a.sync_local_monitors().unwrap();
+    coord_b.sync_local_monitors().unwrap();
+
+    // Deliver MonitorTopologySync messages deterministically between peers.
+    let sync_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < sync_deadline {
+        if !coord_a.topology().peer_monitors(id_b).is_empty()
+            && !coord_b.topology().peer_monitors(id_a).is_empty()
+        {
+            break;
+        }
+        let _ = tokio::time::timeout(Duration::from_millis(20), coord_a.step()).await;
+        let _ = tokio::time::timeout(Duration::from_millis(20), coord_b.step()).await;
+    }
+
+    let known_b_mons = coord_a.topology().peer_monitors(id_b);
+    assert_eq!(known_b_mons.len(), 1);
+    assert_eq!(known_b_mons[0].dpi_scale, DpiScale(200));
+
+    coord_a.add_monitor_link(MonitorLink {
+        source_peer: id_a,
+        source_monitor_id: "MON-1080P".into(),
+        source_edge: ScreenEdge::Right,
+        target_peer: id_b,
+        target_monitor_id: "MON-4K".into(),
+    });
+
+    // Cross right edge at midpoint of 1080p screen -> expects 2160p midpoint warp and forwarding active.
+    let (edge, transition) = coord_a
+        .process_local_cursor_pos(1919, 540)
+        .expect("edge transition should fire");
+    assert_eq!(edge, ScreenEdge::Right);
+    assert_eq!(transition.x, 1);
+    assert!((transition.y - 1080).abs() <= 1);
+    assert!(coord_a.is_forwarding_active());
+
+    let events_b_ref = Arc::clone(&events_b);
+    let b_task = tokio::spawn(async move {
+        let _ = tokio::time::timeout(Duration::from_millis(250), async {
+            loop {
+                if let Ok(Some(_)) = coord_b.step().await {
+                    break;
+                }
+            }
+        })
+        .await;
+    });
+
+    // Push raw delta (5, -3) on 100% host; 200% target should scale to (10, -6).
+    coord_a.coalescer().push_delta(5, -3);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    sess_a.close();
+    sess_b.close();
+    let _ = b_task.await;
+
+    let recorded = events_b_ref.lock().unwrap();
+    let has_warp = recorded.iter().any(|ev| {
+        matches!(
+            ev,
+            EmulatedInputEvent::MouseMoveAbs { x, y } if *x == 1 && (*y - 1080).abs() <= 1
+        )
+    });
+    assert!(
+        has_warp,
+        "expected proportional MouseMoveAbs warp in {recorded:?}"
+    );
+
+    let has_scaled_delta = recorded
+        .iter()
+        .any(|ev| matches!(ev, EmulatedInputEvent::MouseMoveDelta { dx: 10, dy: -6 }));
+    assert!(
+        has_scaled_delta,
+        "expected 2.0x DPI-scaled delta (10, -6) in {recorded:?}"
+    );
+}
+
+#[tokio::test]
+async fn local_ipc_serves_config_monitors_clipboard_and_manual_peer_roundtrip() {
+    #[cfg(windows)]
+    let endpoint = format!(r"\\.\pipe\yestkvm-test-phase1c-{}", std::process::id());
+    #[cfg(not(windows))]
+    let endpoint = format!("/tmp/yestkvm-test-phase1c-{}.sock", std::process::id());
+
+    let mut server = IpcServer::bind(&endpoint).unwrap();
+    let srv_task = tokio::spawn(async move {
+        let mut conn = server.accept().await.unwrap();
+        let mut clipboard_enabled = true;
+        let peer = PeerId::from_bytes([7u8; 32]);
+        for _ in 0..6 {
+            let req = conn.recv::<IpcRequest>().await.unwrap();
+            let resp = match req {
+                IpcRequest::GetConfig => IpcResponse::Config(DaemonConfigSummary {
+                    display_name: "TestNode".into(),
+                    listen_port: 24800,
+                    udp_port: 24801,
+                    clipboard_enabled,
+                    network_profile: "Private".into(),
+                }),
+                IpcRequest::SetClipboardEnabled { enabled } => {
+                    clipboard_enabled = enabled;
+                    IpcResponse::Config(DaemonConfigSummary {
+                        display_name: "TestNode".into(),
+                        listen_port: 24800,
+                        udp_port: 24801,
+                        clipboard_enabled,
+                        network_profile: "Private".into(),
+                    })
+                }
+                IpcRequest::ListMonitors => IpcResponse::Monitors {
+                    monitors: vec![PeerMonitorItem {
+                        peer_id: peer,
+                        monitor: MonitorRect {
+                            id: "DISPLAY1".into(),
+                            x: 0,
+                            y: 0,
+                            width: 1920,
+                            height: 1080,
+                            dpi_scale: DpiScale(100),
+                        },
+                    }],
+                    links: vec![],
+                },
+                IpcRequest::SetMonitorLink { .. } => IpcResponse::Ok {
+                    message: "monitor link updated".into(),
+                },
+                IpcRequest::AddManualPeer { endpoint } => IpcResponse::Ok {
+                    message: format!("added {endpoint}"),
+                },
+                IpcRequest::UnpairPeer { peer_id } => IpcResponse::Ok {
+                    message: format!("unpaired {}", peer_id.short_hex()),
+                },
+                other => IpcResponse::Error(format!("unexpected: {other:?}")),
+            };
+            conn.send(&resp).await.unwrap();
+        }
+    });
+
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    let mut client = IpcClient::connect(&endpoint).await.unwrap();
+
+    let IpcResponse::Config(cfg) = client.request(&IpcRequest::GetConfig).await.unwrap() else {
+        panic!("expected Config response");
+    };
+    assert!(cfg.clipboard_enabled);
+
+    let IpcResponse::Config(toggled) = client
+        .request(&IpcRequest::SetClipboardEnabled { enabled: false })
+        .await
+        .unwrap()
+    else {
+        panic!("expected updated Config");
+    };
+    assert!(!toggled.clipboard_enabled);
+
+    let IpcResponse::Monitors { monitors, .. } =
+        client.request(&IpcRequest::ListMonitors).await.unwrap()
+    else {
+        panic!("expected Monitors");
+    };
+    assert_eq!(monitors[0].monitor.id, "DISPLAY1");
+
+    let peer_a = PeerId::from_bytes([1u8; 32]);
+    let peer_b = PeerId::from_bytes([2u8; 32]);
+    assert_eq!(
+        client
+            .request(&IpcRequest::SetMonitorLink {
+                source_peer: peer_a,
+                source_monitor_id: "DISPLAY1".into(),
+                source_edge: ScreenEdge::Right,
+                target_peer: peer_b,
+                target_monitor_id: "DISPLAY2".into(),
+            })
+            .await
+            .unwrap(),
+        IpcResponse::Ok {
+            message: "monitor link updated".into()
+        }
+    );
+
+    assert_eq!(
+        client
+            .request(&IpcRequest::AddManualPeer {
+                endpoint: "192.168.1.99:24800".into()
+            })
+            .await
+            .unwrap(),
+        IpcResponse::Ok {
+            message: "added 192.168.1.99:24800".into()
+        }
+    );
+
+    assert_eq!(
+        client
+            .request(&IpcRequest::UnpairPeer { peer_id: peer_b })
+            .await
+            .unwrap(),
+        IpcResponse::Ok {
+            message: "unpaired 02020202".into()
+        }
+    );
+
+    srv_task.await.unwrap();
+}
+
+#[test]
+fn macos_phase2_readiness_enforces_accessibility_first_and_electron_retry() {
+    let perms = MacosPermissions {
+        accessibility_granted: true,
+        input_monitoring_granted: true,
+        screen_recording_granted: false,
+    };
+    assert!(perms.can_enumerate_windows_without_screen_recording());
+    assert!(perms.can_capture_global_input());
+
+    let focus = MacosElectronRetryPolicy::run_focus_retry(MACOS_ELECTRON_MAX_ATTEMPTS, |attempt| {
+        if attempt == 2 {
+            MacosAttemptResult::Raised
+        } else {
+            MacosAttemptResult::NotReady
+        }
+    });
+    assert_eq!(focus, MacosFocusOutcome::Focused { attempts: 2 });
+    assert_eq!(
+        MacosShortcutMode::default(),
+        MacosShortcutMode::OptionTabDefault
+    );
+    assert_eq!(
+        evaluate_secure_input(true),
+        SecureInputDecision::PauseForwarding
+    );
+}
+
+#[test]
+fn release_packaging_manifests_are_valid_and_pre_signpath_safe() {
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let root = manifest_dir.parent().unwrap().parent().unwrap();
+
+    let scoop_raw = std::fs::read_to_string(root.join("packaging/scoop/yestkvm.json")).unwrap();
+    let scoop: serde_json::Value = serde_json::from_str(&scoop_raw).unwrap();
+    assert_eq!(scoop["license"], "GPL-3.0-or-later");
+    let bins = scoop["bin"].as_array().unwrap();
+    assert!(bins.iter().any(|v| v == "yestkvm-daemon.exe"));
+    assert!(bins.iter().any(|v| v == "yestkvm-ui.exe"));
+    assert!(bins.iter().any(|v| v == "yestkvm-cli.exe"));
+
+    let wix = std::fs::read_to_string(root.join("packaging/wix/yestkvm.wxs")).unwrap();
+    assert!(wix.contains("Scope=\"perUser\""));
+    assert!(!wix.contains("ServiceInstall"));
+    assert!(!wix.contains("NT AUTHORITY\\SYSTEM"));
+    assert!(!wix.contains("uiAccess=\"true\""));
+
+    let info_plist = std::fs::read_to_string(root.join("packaging/macos/Info.plist")).unwrap();
+    assert!(info_plist.contains("_yestkvm._tcp"));
+    assert!(!info_plist.contains("NSScreenCaptureUsageDescription"));
+
+    let cask = std::fs::read_to_string(root.join("packaging/homebrew/yestkvm.rb")).unwrap();
+    assert!(cask.contains("xattr -cr"));
+
+    for rel in [
+        ".github/workflows/release.yml",
+        "packaging/winget/yestkvm.yaml",
+        "packaging/winget/yestkvm.installer.yaml",
+        "packaging/winget/yestkvm.locale.en-US.yaml",
+        "packaging/macos/Entitlements.plist",
+    ] {
+        let content = std::fs::read_to_string(root.join(rel))
+            .unwrap_or_else(|e| panic!("missing or unreadable {rel}: {e}"));
+        assert!(!content.trim().is_empty(), "{rel} should not be empty");
+        assert!(
+            !content.contains("uiAccess=\"true\""),
+            "{rel} must stay pre-SignPath safe"
+        );
+    }
+
+    for doc in ["docs/SIGNPATH_CHECKLIST.md", "docs/RELEASE_GUIDE.md"] {
+        let content = std::fs::read_to_string(root.join(doc))
+            .unwrap_or_else(|e| panic!("missing or unreadable {doc}: {e}"));
+        assert!(!content.trim().is_empty(), "{doc} should not be empty");
+    }
+}

@@ -1,0 +1,317 @@
+export component SettingsWindow inherits Window {
+    title: "yestkvm — Settings & Topology";
+    width: 720px;
+    height: 540px;
+    background: #1c1917;
+
+    in property <string> version-text: "yestkvm 0.1.0 (GPL-3.0-or-later)";
+    in property <string> status-text: "Daemon: Connecting...";
+    in property <string> peer-name: "Local PC";
+    in property <string> network-profile: "Unknown";
+    in property <string> ports-text: "TCP 24800 / UDP 24801";
+    in-out property <bool> clipboard-enabled: true;
+    in property <[string]> monitors: [];
+    in property <[string]> peers: [];
+    in-out property <string> manual-endpoint: "";
+    in property <string> banner-message: "";
+
+    callback toggle-clipboard(bool);
+    callback add-manual-peer(string);
+    callback refresh-requested();
+    callback open-overlay-requested();
+
+    VerticalLayout {
+        padding: 18px;
+        spacing: 12px;
+
+        // Top Bar
+        HorizontalLayout {
+            spacing: 10px;
+            alignment: space-between;
+
+            VerticalLayout {
+                spacing: 2px;
+                Text {
+                    text: "yestkvm Control Center";
+                    color: #fafaf9;
+                    font-size: 18px;
+                    font-weight: 700;
+                }
+                Text {
+                    text: root.version-text + " • " + root.peer-name;
+                    color: #a8a29e;
+                    font-size: 12px;
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 8px;
+
+                Rectangle {
+                    width: 90px;
+                    height: 32px;
+                    border-radius: 6px;
+                    background: #292524;
+                    border-width: 1px;
+                    border-color: #44403c;
+                    TouchArea {
+                        clicked => { root.refresh-requested(); }
+                    }
+                    Text {
+                        text: "Refresh";
+                        color: #fafaf9;
+                        font-size: 12px;
+                        font-weight: 600;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+
+                Rectangle {
+                    width: 120px;
+                    height: 32px;
+                    border-radius: 6px;
+                    background: #78350f;
+                    border-width: 1px;
+                    border-color: #d97706;
+                    TouchArea {
+                        clicked => { root.open-overlay-requested(); }
+                    }
+                    Text {
+                        text: "Alt+Tab Switcher";
+                        color: #fef3c7;
+                        font-size: 12px;
+                        font-weight: 600;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+        }
+
+        // Daemon & Network Status Card
+        Rectangle {
+            border-radius: 8px;
+            background: #292524;
+            border-width: 1px;
+            border-color: #44403c;
+
+            VerticalLayout {
+                padding: 12px;
+                spacing: 6px;
+
+                HorizontalLayout {
+                    alignment: space-between;
+                    Text {
+                        text: root.status-text;
+                        color: #fafaf9;
+                        font-size: 13px;
+                        font-weight: 600;
+                    }
+                    Text {
+                        text: "Network: " + root.network-profile;
+                        color: root.network-profile == "Public" ? #f87171 : #34d399;
+                        font-size: 12px;
+                        font-weight: 600;
+                    }
+                }
+
+                HorizontalLayout {
+                    alignment: space-between;
+                    Text {
+                        text: "Hybrid Transport: " + root.ports-text + " (Noise XX/IK + ChaCha20 UDP)";
+                        color: #d6d3d1;
+                        font-size: 11px;
+                    }
+                    Text {
+                        text: "License: GPL-3.0-or-later";
+                        color: #f59e0b;
+                        font-size: 11px;
+                        font-weight: 600;
+                    }
+                }
+            }
+        }
+
+        // Clipboard Sync Card
+        Rectangle {
+            height: 46px;
+            border-radius: 8px;
+            background: #292524;
+            border-width: 1px;
+            border-color: #44403c;
+
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                alignment: space-between;
+
+                Text {
+                    text: "Cross-PC Clipboard Sync (UTF-8 Text & PNG Images <= 8 MiB)";
+                    color: #fafaf9;
+                    font-size: 12px;
+                    vertical-alignment: center;
+                }
+
+                Rectangle {
+                    width: 82px;
+                    height: 26px;
+                    border-radius: 13px;
+                    background: root.clipboard-enabled ? #065f46 : #44403c;
+                    border-width: 1px;
+                    border-color: root.clipboard-enabled ? #34d399 : #78716c;
+
+                    TouchArea {
+                        clicked => {
+                            root.clipboard-enabled = !root.clipboard-enabled;
+                            root.toggle-clipboard(root.clipboard-enabled);
+                        }
+                    }
+
+                    Text {
+                        text: root.clipboard-enabled ? "ENABLED" : "PAUSED";
+                        color: #fafaf9;
+                        font-size: 11px;
+                        font-weight: 700;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+        }
+
+        // Monitors & Peers Grid
+        HorizontalLayout {
+            spacing: 12px;
+            vertical-stretch: 1;
+
+            Rectangle {
+                horizontal-stretch: 1;
+                border-radius: 8px;
+                background: #292524;
+                border-width: 1px;
+                border-color: #44403c;
+
+                VerticalLayout {
+                    padding: 12px;
+                    spacing: 6px;
+                    Text {
+                        text: "Monitors & Multi-DPI Scaling";
+                        color: #f59e0b;
+                        font-size: 12px;
+                        font-weight: 700;
+                    }
+                    if root.monitors.length == 0: Text {
+                        text: "No monitors reported yet (click Refresh).";
+                        color: #a8a29e;
+                        font-size: 11px;
+                    }
+                    for mon in root.monitors: Rectangle {
+                        height: 28px;
+                        border-radius: 4px;
+                        background: #1c1917;
+                        Text {
+                            x: 8px;
+                            width: parent.width - 16px;
+                            text: mon;
+                            color: #e7e5e4;
+                            font-size: 11px;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                    }
+                }
+            }
+
+            Rectangle {
+                horizontal-stretch: 1;
+                border-radius: 8px;
+                background: #292524;
+                border-width: 1px;
+                border-color: #44403c;
+
+                VerticalLayout {
+                    padding: 12px;
+                    spacing: 6px;
+                    Text {
+                        text: "Paired LAN Peers & Manual Fallback";
+                        color: #f59e0b;
+                        font-size: 12px;
+                        font-weight: 700;
+                    }
+
+                    HorizontalLayout {
+                        spacing: 6px;
+                        Rectangle {
+                            horizontal-stretch: 1;
+                            height: 30px;
+                            border-radius: 4px;
+                            background: #1c1917;
+                            border-width: 1px;
+                            border-color: #57534e;
+                            TextInput {
+                                x: 8px;
+                                width: parent.width - 16px;
+                                text <=> root.manual-endpoint;
+                                color: #fafaf9;
+                                font-size: 12px;
+                                vertical-alignment: center;
+                                single-line: true;
+                            }
+                        }
+                        Rectangle {
+                            width: 72px;
+                            height: 30px;
+                            border-radius: 4px;
+                            background: #d97706;
+                            TouchArea {
+                                clicked => { root.add-manual-peer(root.manual-endpoint); }
+                            }
+                            Text {
+                                text: "Add IP";
+                                color: #1c1917;
+                                font-size: 11px;
+                                font-weight: 700;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+
+                    if root.peers.length == 0: Text {
+                        text: "No paired peers yet. Use --pair or click Add IP.";
+                        color: #a8a29e;
+                        font-size: 11px;
+                    }
+                    for peer in root.peers: Rectangle {
+                        height: 28px;
+                        border-radius: 4px;
+                        background: #1c1917;
+                        Text {
+                            x: 8px;
+                            width: parent.width - 16px;
+                            text: peer;
+                            color: #e7e5e4;
+                            font-size: 11px;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                    }
+                }
+            }
+        }
+
+        if root.banner-message != "": Rectangle {
+            height: 28px;
+            border-radius: 6px;
+            background: #292524;
+            Text {
+                x: 10px;
+                text: root.banner-message;
+                color: #34d399;
+                font-size: 11px;
+                vertical-alignment: center;
+            }
+        }
+    }
+}

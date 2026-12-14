@@ -45,6 +45,12 @@ impl UnifiedSwitcherEngine {
         self.local_peer_id
     }
 
+    pub fn list_local_monitors(&self) -> Result<Vec<kvm_core::MonitorRect>, String> {
+        self.window_mgr
+            .list_monitors()
+            .map_err(|e| format!("list monitors failed: {e}"))
+    }
+
     pub fn aggregator(&self) -> &UnifiedWindowAggregator {
         &self.aggregator
     }

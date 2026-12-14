@@ -1,0 +1,822 @@
+//! Cross-PC clipboard synchronization engine (UTF-8 text & PNG images) with
+//! echo-loop suppression, 16 KiB `Bulk` chunking, and 8 MiB payload safety bounds.
+
+use kvm_proto::ControlMessage;
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::io::Cursor;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Maximum clipboard payload accepted or transmitted over the control stream (8 MiB).
+pub const MAX_CLIPBOARD_BYTES: usize = 8 * 1024 * 1024;
+/// Chunk size per `ControlMessage::ClipboardChunk` sent on the `Bulk` lane.
+pub const CLIPBOARD_CHUNK_SIZE: usize = 16 * 1024;
+/// Wire MIME type for UTF-8 plain text.
+pub const MIME_TEXT_PLAIN: &str = "text/plain;charset=utf-8";
+/// Wire MIME type for PNG images.
+pub const MIME_IMAGE_PNG: &str = "image/png";
+
+/// Supported cross-PC clipboard contents.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ClipboardPayload {
+    Text(String),
+    Png(Vec<u8>),
+}
+
+impl ClipboardPayload {
+    pub fn mime(&self) -> &'static str {
+        match self {
+            Self::Text(_) => MIME_TEXT_PLAIN,
+            Self::Png(_) => MIME_IMAGE_PNG,
+        }
+    }
+
+    pub fn encode_wire(&self) -> Vec<u8> {
+        match self {
+            Self::Text(text) => text.as_bytes().to_vec(),
+            Self::Png(bytes) => bytes.clone(),
+        }
+    }
+
+    pub fn decode_wire(mime: &str, bytes: &[u8]) -> Result<Self, String> {
+        if bytes.len() > MAX_CLIPBOARD_BYTES {
+            return Err(format!(
+                "clipboard payload exceeds {MAX_CLIPBOARD_BYTES} byte limit ({} bytes)",
+                bytes.len()
+            ));
+        }
+        match mime {
+            MIME_TEXT_PLAIN => {
+                let text = std::str::from_utf8(bytes)
+                    .map_err(|e| format!("invalid UTF-8 clipboard text: {e}"))?;
+                Ok(Self::Text(text.to_string()))
+            }
+            MIME_IMAGE_PNG => {
+                // Validate PNG structure before applying to OS clipboard.
+                let _ = decode_png_rgba(bytes)?;
+                Ok(Self::Png(bytes.to_vec()))
+            }
+            other => Err(format!("unsupported clipboard MIME type: {other}")),
+        }
+    }
+
+    pub fn content_hash(&self) -> [u8; 32] {
+        let mut hasher = Sha256::new();
+        hasher.update(self.mime().as_bytes());
+        hasher.update([0u8]);
+        match self {
+            Self::Text(text) => hasher.update(text.as_bytes()),
+            Self::Png(bytes) => hasher.update(bytes),
+        }
+        hasher.finalize().into()
+    }
+}
+
+/// Encodes tightly packed RGBA pixels into PNG bytes using pure-Rust `png`.
+pub fn encode_rgba_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| "PNG dimensions overflow".to_string())?;
+    if rgba.len() != expected {
+        return Err(format!(
+            "RGBA length mismatch: expected {expected} bytes for {width}x{height}, got {}",
+            rgba.len()
+        ));
+    }
+    let mut out = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut out, width, height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder
+            .write_header()
+            .map_err(|e| format!("PNG header error: {e}"))?;
+        writer
+            .write_image_data(rgba)
+            .map_err(|e| format!("PNG write error: {e}"))?;
+        writer
+            .finish()
+            .map_err(|e| format!("PNG finish error: {e}"))?;
+    }
+    if out.len() > MAX_CLIPBOARD_BYTES {
+        return Err("encoded PNG exceeds 8 MiB clipboard limit".into());
+    }
+    Ok(out)
+}
+
+/// Decodes a PNG buffer into `(width, height, rgba_bytes)` with 8-bit RGBA normalization.
+pub fn decode_png_rgba(png_bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+    if png_bytes.len() > MAX_CLIPBOARD_BYTES {
+        return Err("PNG buffer exceeds 8 MiB clipboard limit".into());
+    }
+    let mut decoder = png::Decoder::new(Cursor::new(png_bytes));
+    decoder.set_transformations(
+        png::Transformations::EXPAND | png::Transformations::STRIP_16 | png::Transformations::ALPHA,
+    );
+    let mut reader = decoder
+        .read_info()
+        .map_err(|e| format!("PNG decode header error: {e}"))?;
+    let output_len = reader
+        .output_buffer_size()
+        .ok_or_else(|| "PNG output buffer size overflow".to_string())?;
+    if output_len > MAX_CLIPBOARD_BYTES * 4 {
+        return Err("decoded PNG pixel buffer exceeds safety ceiling".into());
+    }
+    let mut buf = vec![0u8; output_len];
+    let info = reader
+        .next_frame(&mut buf)
+        .map_err(|e| format!("PNG decode frame error: {e}"))?;
+    buf.truncate(info.buffer_size());
+
+    let rgba = match info.color_type {
+        png::ColorType::Rgba => buf,
+        png::ColorType::Rgb => {
+            let mut expanded = Vec::with_capacity((info.width * info.height * 4) as usize);
+            for chunk in buf.as_chunks::<3>().0 {
+                expanded.extend_from_slice(&[chunk[0], chunk[1], chunk[2], 255]);
+            }
+            expanded
+        }
+        png::ColorType::GrayscaleAlpha => {
+            let mut expanded = Vec::with_capacity((info.width * info.height * 4) as usize);
+            for chunk in buf.as_chunks::<2>().0 {
+                expanded.extend_from_slice(&[chunk[0], chunk[0], chunk[0], chunk[1]]);
+            }
+            expanded
+        }
+        png::ColorType::Grayscale => {
+            let mut expanded = Vec::with_capacity((info.width * info.height * 4) as usize);
+            for &g in &buf {
+                expanded.extend_from_slice(&[g, g, g, 255]);
+            }
+            expanded
+        }
+        other => {
+            return Err(format!("unsupported decoded PNG color type: {other:?}"));
+        }
+    };
+
+    Ok((info.width, info.height, rgba))
+}
+
+/// OS clipboard backend abstraction.
+pub trait ClipboardProvider: Send + Sync {
+    /// Returns a monotonically incrementing OS clipboard sequence counter (or 0 if unsupported).
+    fn sequence_number(&self) -> u64;
+
+    /// Reads the current text or PNG image payload from the clipboard, if supported.
+    fn read(&self) -> Result<Option<ClipboardPayload>, String>;
+
+    /// Writes `payload` to the local OS clipboard.
+    fn write(&self, payload: &ClipboardPayload) -> Result<(), String>;
+}
+
+/// Deterministic in-memory clipboard test double for CI & unit tests.
+#[derive(Default)]
+pub struct MockClipboardProvider {
+    current: Mutex<Option<ClipboardPayload>>,
+    seq: AtomicU64,
+}
+
+impl MockClipboardProvider {
+    pub fn new(initial: Option<ClipboardPayload>) -> Self {
+        let initial_seq = u64::from(initial.is_some());
+        Self {
+            current: Mutex::new(initial),
+            seq: AtomicU64::new(initial_seq),
+        }
+    }
+
+    pub fn set_local(&self, payload: Option<ClipboardPayload>) {
+        *self.current.lock().expect("mock clipboard poisoned") = payload;
+        self.seq.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub fn snapshot(&self) -> Option<ClipboardPayload> {
+        self.current
+            .lock()
+            .expect("mock clipboard poisoned")
+            .clone()
+    }
+}
+
+impl ClipboardProvider for MockClipboardProvider {
+    fn sequence_number(&self) -> u64 {
+        self.seq.load(Ordering::Acquire)
+    }
+
+    fn read(&self) -> Result<Option<ClipboardPayload>, String> {
+        Ok(self.snapshot())
+    }
+
+    fn write(&self, payload: &ClipboardPayload) -> Result<(), String> {
+        *self.current.lock().expect("mock clipboard poisoned") = Some(payload.clone());
+        self.seq.fetch_add(1, Ordering::AcqRel);
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug)]
+struct IncomingOffer {
+    mime: String,
+    total_len: usize,
+    buffer: Vec<u8>,
+    received: usize,
+}
+
+/// Coordinates bidirectional clipboard replication with echo-loop suppression and chunking.
+#[derive(Debug)]
+pub struct ClipboardSyncEngine {
+    enabled: bool,
+    next_offer_id: u64,
+    last_sequence_num: u64,
+    last_seen_local_hash: Option<[u8; 32]>,
+    last_applied_remote_hash: Option<[u8; 32]>,
+    incoming: HashMap<u64, IncomingOffer>,
+}
+
+impl Default for ClipboardSyncEngine {
+    fn default() -> Self {
+        Self::new(true)
+    }
+}
+
+impl ClipboardSyncEngine {
+    pub fn new(enabled: bool) -> Self {
+        Self {
+            enabled,
+            next_offer_id: 1,
+            last_sequence_num: 0,
+            last_seen_local_hash: None,
+            last_applied_remote_hash: None,
+            incoming: HashMap::new(),
+        }
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    pub fn set_enabled(&mut self, enabled: bool) {
+        self.enabled = enabled;
+        if !enabled {
+            self.incoming.clear();
+        }
+    }
+
+    /// Checks for local clipboard modifications and chunks changed payloads into `Bulk` messages.
+    pub fn poll_local_changes(
+        &mut self,
+        provider: &dyn ClipboardProvider,
+    ) -> Result<Vec<ControlMessage>, String> {
+        let seq = provider.sequence_number();
+        if !self.enabled {
+            self.last_sequence_num = seq;
+            return Ok(Vec::new());
+        }
+        if seq != 0 && seq == self.last_sequence_num {
+            return Ok(Vec::new());
+        }
+        self.last_sequence_num = seq;
+
+        let Some(payload) = provider.read()? else {
+            return Ok(Vec::new());
+        };
+        let hash = payload.content_hash();
+
+        // Loop suppression: never re-broadcast content just applied from a peer or unchanged hash.
+        if self.last_applied_remote_hash == Some(hash) || self.last_seen_local_hash == Some(hash) {
+            self.last_seen_local_hash = Some(hash);
+            return Ok(Vec::new());
+        }
+
+        let wire = payload.encode_wire();
+        if wire.len() > MAX_CLIPBOARD_BYTES {
+            return Ok(Vec::new());
+        }
+
+        self.last_seen_local_hash = Some(hash);
+        self.last_applied_remote_hash = None;
+
+        let offer_id = self.next_offer_id;
+        self.next_offer_id = self.next_offer_id.wrapping_add(1).max(1);
+        let total_len = wire.len() as u32;
+
+        let mut msgs = vec![ControlMessage::ClipboardOffer {
+            offer_id,
+            mime: payload.mime().to_string(),
+            total_len,
+        }];
+        if wire.is_empty() {
+            msgs.push(ControlMessage::ClipboardChunk {
+                offer_id,
+                offset: 0,
+                data: Vec::new(),
+            });
+        } else {
+            for (idx, chunk) in wire.chunks(CLIPBOARD_CHUNK_SIZE).enumerate() {
+                msgs.push(ControlMessage::ClipboardChunk {
+                    offer_id,
+                    offset: (idx * CLIPBOARD_CHUNK_SIZE) as u32,
+                    data: chunk.to_vec(),
+                });
+            }
+        }
+        Ok(msgs)
+    }
+
+    /// Reassembles incoming `ClipboardOffer` / `ClipboardChunk` frames and applies finished
+    /// payloads onto `provider`. Returns `Ok(true)` when the local clipboard was updated.
+    pub fn handle_remote_message(
+        &mut self,
+        msg: &ControlMessage,
+        provider: &dyn ClipboardProvider,
+    ) -> Result<bool, String> {
+        if !self.enabled {
+            return Ok(false);
+        }
+
+        match msg {
+            ControlMessage::ClipboardOffer {
+                offer_id,
+                mime,
+                total_len,
+            } => {
+                let total = *total_len as usize;
+                if total > MAX_CLIPBOARD_BYTES {
+                    return Err(format!(
+                        "remote clipboard offer {offer_id} exceeds 8 MiB cap ({total} bytes)"
+                    ));
+                }
+                if mime != MIME_TEXT_PLAIN && mime != MIME_IMAGE_PNG {
+                    return Err(format!("unsupported remote clipboard MIME: {mime}"));
+                }
+                self.incoming.insert(
+                    *offer_id,
+                    IncomingOffer {
+                        mime: mime.clone(),
+                        total_len: total,
+                        buffer: vec![0u8; total],
+                        received: 0,
+                    },
+                );
+                Ok(false)
+            }
+            ControlMessage::ClipboardChunk {
+                offer_id,
+                offset,
+                data,
+            } => {
+                let Some(offer) = self.incoming.get_mut(offer_id) else {
+                    return Ok(false);
+                };
+                let start = *offset as usize;
+                let end = start
+                    .checked_add(data.len())
+                    .ok_or_else(|| "clipboard chunk offset overflow".to_string())?;
+                if end > offer.total_len {
+                    self.incoming.remove(offer_id);
+                    return Err("remote clipboard chunk out of bounds".into());
+                }
+                offer.buffer[start..end].copy_from_slice(data);
+                offer.received = offer.received.saturating_add(data.len());
+                if offer.received < offer.total_len {
+                    return Ok(false);
+                }
+
+                let finished = self
+                    .incoming
+                    .remove(offer_id)
+                    .expect("offer verified present");
+                let payload = ClipboardPayload::decode_wire(&finished.mime, &finished.buffer)?;
+                let hash = payload.content_hash();
+
+                if self.last_seen_local_hash == Some(hash) {
+                    return Ok(false);
+                }
+
+                // Invariant: record both hashes BEFORE writing clipboard so any immediate
+                // polling cycle never echoes the remote update back to peers.
+                self.last_applied_remote_hash = Some(hash);
+                self.last_seen_local_hash = Some(hash);
+                provider.write(&payload)?;
+                self.last_sequence_num = provider.sequence_number();
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod windows_backend {
+    use super::{
+        ClipboardPayload, ClipboardProvider, MAX_CLIPBOARD_BYTES, decode_png_rgba, encode_rgba_png,
+    };
+    use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND};
+    use windows::Win32::Graphics::Gdi::{BI_BITFIELDS, BI_RGB, BITMAPINFOHEADER};
+    use windows::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
+        IsClipboardFormatAvailable, OpenClipboard, SetClipboardData,
+    };
+    use windows::Win32::System::Memory::{
+        GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
+    };
+
+    const CF_DIB_FMT: u32 = 8;
+    const CF_UNICODETEXT_FMT: u32 = 13;
+    const OPEN_RETRY_COUNT: usize = 5;
+
+    /// Windows native clipboard backend supporting `CF_UNICODETEXT` and `CF_DIB` <-> PNG.
+    #[derive(Default)]
+    pub struct WindowsClipboardProvider;
+
+    struct ClipboardGuard;
+
+    impl Drop for ClipboardGuard {
+        fn drop(&mut self) {
+            // SAFETY: Paired exclusively with a successful `OpenClipboard`.
+            unsafe {
+                let _ = CloseClipboard();
+            }
+        }
+    }
+
+    fn open_clipboard_with_retry() -> Result<ClipboardGuard, String> {
+        for attempt in 0..OPEN_RETRY_COUNT {
+            // SAFETY: Opens desktop clipboard for short read/write transaction.
+            if unsafe { OpenClipboard(Some(HWND::default())) }.is_ok() {
+                return Ok(ClipboardGuard);
+            }
+            if attempt + 1 < OPEN_RETRY_COUNT {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        }
+        Err("OpenClipboard failed after retries".into())
+    }
+
+    fn read_dib_as_png(bytes: &[u8]) -> Result<Vec<u8>, String> {
+        let header_size = std::mem::size_of::<BITMAPINFOHEADER>();
+        if bytes.len() < header_size {
+            return Err("CF_DIB buffer smaller than BITMAPINFOHEADER".into());
+        }
+        // SAFETY: Alignment-safe unaligned copy of BITMAPINFOHEADER from clipboard bytes.
+        let hdr: BITMAPINFOHEADER =
+            unsafe { std::ptr::read_unaligned(bytes.as_ptr().cast::<BITMAPINFOHEADER>()) };
+
+        let width_i32 = hdr.biWidth;
+        let height_i32 = hdr.biHeight;
+        if width_i32 <= 0 || height_i32 == 0 {
+            return Err("invalid CF_DIB dimensions".into());
+        }
+        let width = width_i32 as u32;
+        let top_down = height_i32 < 0;
+        let height = height_i32.unsigned_abs();
+        if width > 4096 || height > 4096 {
+            return Err("CF_DIB dimensions exceed 4096px safety bound".into());
+        }
+
+        let bpp = u32::from(hdr.biBitCount);
+        if bpp != 24 && bpp != 32 {
+            return Err(format!("unsupported CF_DIB bit depth: {bpp}"));
+        }
+
+        let bi_size = hdr.biSize as usize;
+        if bi_size < header_size || bytes.len() < bi_size {
+            return Err("invalid CF_DIB biSize".into());
+        }
+        let mask_offset = if hdr.biCompression == BI_BITFIELDS.0 && bi_size == header_size {
+            12usize
+        } else {
+            0usize
+        };
+        let pixel_offset = bi_size.saturating_add(mask_offset);
+        let row_stride = (((width as usize) * (bpp as usize)).div_ceil(32)) * 4;
+        let required = pixel_offset
+            .checked_add(
+                row_stride
+                    .checked_mul(height as usize)
+                    .ok_or("DIB overflow")?,
+            )
+            .ok_or("DIB byte range overflow")?;
+        if bytes.len() < required {
+            return Err("truncated CF_DIB pixel data".into());
+        }
+        if hdr.biCompression != BI_RGB.0 && hdr.biCompression != BI_BITFIELDS.0 {
+            return Err(format!(
+                "unsupported CF_DIB compression {}",
+                hdr.biCompression
+            ));
+        }
+
+        let pixel_data = &bytes[pixel_offset..];
+        let mut rgba = vec![0u8; (width as usize) * (height as usize) * 4];
+        for dst_y in 0..height as usize {
+            let src_y = if top_down {
+                dst_y
+            } else {
+                (height as usize) - 1 - dst_y
+            };
+            let src_row = &pixel_data[src_y * row_stride..];
+            let dst_row = &mut rgba[dst_y * (width as usize) * 4..];
+            for x in 0..width as usize {
+                if bpp == 32 {
+                    let s = x * 4;
+                    let d = x * 4;
+                    dst_row[d] = src_row[s + 2];
+                    dst_row[d + 1] = src_row[s + 1];
+                    dst_row[d + 2] = src_row[s];
+                    dst_row[d + 3] = if src_row[s + 3] == 0 {
+                        255
+                    } else {
+                        src_row[s + 3]
+                    };
+                } else {
+                    let s = x * 3;
+                    let d = x * 4;
+                    dst_row[d] = src_row[s + 2];
+                    dst_row[d + 1] = src_row[s + 1];
+                    dst_row[d + 2] = src_row[s];
+                    dst_row[d + 3] = 255;
+                }
+            }
+        }
+        encode_rgba_png(width, height, &rgba)
+    }
+
+    fn build_dib_from_png(png_bytes: &[u8]) -> Result<Vec<u8>, String> {
+        let (width, height, rgba) = decode_png_rgba(png_bytes)?;
+        let header_size = std::mem::size_of::<BITMAPINFOHEADER>();
+        let pixel_bytes = (width as usize) * (height as usize) * 4;
+        let mut out = vec![0u8; header_size + pixel_bytes];
+
+        let hdr = BITMAPINFOHEADER {
+            biSize: header_size as u32,
+            biWidth: width as i32,
+            // Bottom-up positive height maximizes compatibility across legacy Win32 apps.
+            biHeight: height as i32,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            biSizeImage: pixel_bytes as u32,
+            biXPelsPerMeter: 0,
+            biYPelsPerMeter: 0,
+            biClrUsed: 0,
+            biClrImportant: 0,
+        };
+        // SAFETY: `out` is sized for `BITMAPINFOHEADER` + `pixel_bytes`.
+        unsafe {
+            std::ptr::write_unaligned(out.as_mut_ptr().cast::<BITMAPINFOHEADER>(), hdr);
+        }
+
+        let pixels = &mut out[header_size..];
+        let row_bytes = (width as usize) * 4;
+        for dst_y in 0..height as usize {
+            let src_y = (height as usize) - 1 - dst_y;
+            let src_row = &rgba[src_y * row_bytes..(src_y + 1) * row_bytes];
+            let dst_row = &mut pixels[dst_y * row_bytes..(dst_y + 1) * row_bytes];
+            for (src_px, dst_px) in src_row
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(dst_row.as_chunks_mut::<4>().0.iter_mut())
+            {
+                dst_px[0] = src_px[2];
+                dst_px[1] = src_px[1];
+                dst_px[2] = src_px[0];
+                dst_px[3] = src_px[3];
+            }
+        }
+        Ok(out)
+    }
+
+    fn write_clipboard_global(format: u32, bytes: &[u8]) -> Result<(), String> {
+        let _guard = open_clipboard_with_retry()?;
+        // SAFETY: Clears previous clipboard contents while open.
+        unsafe { EmptyClipboard() }.map_err(|e| format!("EmptyClipboard failed: {e}"))?;
+
+        // SAFETY: Allocates movable global block sized to `bytes.len()`.
+        let hglobal = unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes.len()) }
+            .map_err(|e| format!("GlobalAlloc failed: {e}"))?;
+        let locked = unsafe { GlobalLock(hglobal) };
+        if locked.is_null() {
+            // SAFETY: Allocation has not been transferred to OS yet, so freeing on error is required.
+            unsafe {
+                let _ = GlobalFree(Some(hglobal));
+            }
+            return Err("GlobalLock failed".into());
+        }
+        // SAFETY: `locked` points to `bytes.len()` writable bytes from `GlobalAlloc`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), locked.cast::<u8>(), bytes.len());
+            // Invariant: ALWAYS unlock `GlobalUnlock` BEFORE calling `SetClipboardData`.
+            let _ = GlobalUnlock(hglobal);
+        }
+
+        // SAFETY: Ownership transfers to Windows if `SetClipboardData` succeeds.
+        match unsafe { SetClipboardData(format, Some(HANDLE(hglobal.0))) } {
+            Ok(_) => Ok(()),
+            Err(e) => {
+                // SAFETY: SetClipboardData failed, so caller retains ownership and must free.
+                unsafe {
+                    let _ = GlobalFree(Some(hglobal));
+                }
+                Err(format!("SetClipboardData failed: {e}"))
+            }
+        }
+    }
+
+    impl ClipboardProvider for WindowsClipboardProvider {
+        fn sequence_number(&self) -> u64 {
+            // SAFETY: Thread-safe read of global clipboard change counter.
+            u64::from(unsafe { GetClipboardSequenceNumber() })
+        }
+
+        fn read(&self) -> Result<Option<ClipboardPayload>, String> {
+            let has_text = unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT_FMT) }.is_ok();
+            let has_dib = !has_text && unsafe { IsClipboardFormatAvailable(CF_DIB_FMT) }.is_ok();
+            if !has_text && !has_dib {
+                return Ok(None);
+            }
+
+            let _guard = open_clipboard_with_retry()?;
+            if has_text {
+                let Ok(handle) = (unsafe { GetClipboardData(CF_UNICODETEXT_FMT) }) else {
+                    return Ok(None);
+                };
+                let hglobal = HGLOBAL(handle.0);
+                let size = unsafe { GlobalSize(hglobal) }.min(MAX_CLIPBOARD_BYTES * 2);
+                let ptr = unsafe { GlobalLock(hglobal) };
+                if ptr.is_null() || size < 2 {
+                    if !ptr.is_null() {
+                        unsafe {
+                            let _ = GlobalUnlock(hglobal);
+                        }
+                    }
+                    return Ok(None);
+                }
+                // SAFETY: `ptr` spans at least `size / 2` valid UTF-16 code units while locked.
+                let slice = unsafe { std::slice::from_raw_parts(ptr.cast::<u16>(), size / 2) };
+                let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+                let text = String::from_utf16_lossy(&slice[..end]);
+                unsafe {
+                    let _ = GlobalUnlock(hglobal);
+                }
+                if text.len() > MAX_CLIPBOARD_BYTES {
+                    return Ok(None);
+                }
+                return Ok(Some(ClipboardPayload::Text(text)));
+            }
+
+            let Ok(handle) = (unsafe { GetClipboardData(CF_DIB_FMT) }) else {
+                return Ok(None);
+            };
+            let hglobal = HGLOBAL(handle.0);
+            let size = unsafe { GlobalSize(hglobal) };
+            if size == 0 || size > MAX_CLIPBOARD_BYTES * 4 {
+                return Ok(None);
+            }
+            let ptr = unsafe { GlobalLock(hglobal) };
+            if ptr.is_null() {
+                return Ok(None);
+            }
+            // SAFETY: `ptr` spans `size` bytes while locked.
+            let dib_bytes = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), size) }.to_vec();
+            unsafe {
+                let _ = GlobalUnlock(hglobal);
+            }
+            let png = read_dib_as_png(&dib_bytes)?;
+            Ok(Some(ClipboardPayload::Png(png)))
+        }
+
+        fn write(&self, payload: &ClipboardPayload) -> Result<(), String> {
+            match payload {
+                ClipboardPayload::Text(text) => {
+                    let mut utf16: Vec<u16> = text.encode_utf16().collect();
+                    utf16.push(0);
+                    let byte_len = utf16.len() * 2;
+                    let mut bytes = Vec::with_capacity(byte_len);
+                    for unit in utf16 {
+                        bytes.extend_from_slice(&unit.to_le_bytes());
+                    }
+                    write_clipboard_global(CF_UNICODETEXT_FMT, &bytes)
+                }
+                ClipboardPayload::Png(png_bytes) => {
+                    let dib = build_dib_from_png(png_bytes)?;
+                    write_clipboard_global(CF_DIB_FMT, &dib)
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub use windows_backend::WindowsClipboardProvider;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clipboard_text_sync_suppresses_echo_loops() {
+        let local_provider = MockClipboardProvider::new(None);
+        let remote_provider = MockClipboardProvider::new(None);
+        let mut sender = ClipboardSyncEngine::default();
+        let mut receiver = ClipboardSyncEngine::default();
+
+        local_provider.set_local(Some(ClipboardPayload::Text("hello from local pc".into())));
+        let outbound = sender
+            .poll_local_changes(&local_provider)
+            .expect("poll succeeds");
+        assert_eq!(outbound.len(), 2);
+
+        // Immediate second poll with unchanged sequence emits nothing.
+        assert!(
+            sender
+                .poll_local_changes(&local_provider)
+                .expect("second poll")
+                .is_empty()
+        );
+
+        let mut applied = false;
+        for msg in &outbound {
+            if receiver
+                .handle_remote_message(msg, &remote_provider)
+                .expect("apply chunk")
+            {
+                applied = true;
+            }
+        }
+        assert!(applied);
+        assert_eq!(
+            remote_provider.snapshot(),
+            Some(ClipboardPayload::Text("hello from local pc".into()))
+        );
+
+        // Receiver polling immediately after applying remote clipboard MUST NOT echo it back.
+        let echo = receiver
+            .poll_local_changes(&remote_provider)
+            .expect("post-apply poll");
+        assert!(echo.is_empty());
+    }
+
+    #[test]
+    fn clipboard_png_chunks_large_payload_at_16kib_and_roundtrips() {
+        // High-entropy RGBA pixels exceed 16 KiB even after PNG compression, testing chunked Bulk transfer.
+        let width = 160u32;
+        let height = 160u32;
+        let mut rgba = vec![0u8; (width * height * 4) as usize];
+        let mut state: u32 = 0x9E37_79B9;
+        for byte in &mut rgba {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            *byte = (state >> 24) as u8;
+        }
+        let png_bytes = encode_rgba_png(width, height, &rgba).expect("encode png");
+        assert!(png_bytes.len() > CLIPBOARD_CHUNK_SIZE);
+
+        let local = MockClipboardProvider::new(Some(ClipboardPayload::Png(png_bytes.clone())));
+        let remote = MockClipboardProvider::new(None);
+        let mut sender = ClipboardSyncEngine::default();
+        let mut receiver = ClipboardSyncEngine::default();
+
+        let frames = sender.poll_local_changes(&local).expect("poll png");
+        assert!(frames.len() >= 3);
+        let mut applied = false;
+        for frame in &frames {
+            if receiver
+                .handle_remote_message(frame, &remote)
+                .expect("apply png chunk")
+            {
+                applied = true;
+            }
+        }
+        assert!(applied);
+        let Some(ClipboardPayload::Png(received_png)) = remote.snapshot() else {
+            panic!("expected PNG payload");
+        };
+        let (dw, dh, decoded_rgba) = decode_png_rgba(&received_png).expect("decode roundtrip");
+        assert_eq!((dw, dh), (width, height));
+        assert_eq!(decoded_rgba, rgba);
+    }
+
+    #[test]
+    fn clipboard_rejects_oversized_remote_offer() {
+        let provider = MockClipboardProvider::new(None);
+        let mut engine = ClipboardSyncEngine::default();
+        let err = engine
+            .handle_remote_message(
+                &ControlMessage::ClipboardOffer {
+                    offer_id: 77,
+                    mime: MIME_TEXT_PLAIN.into(),
+                    total_len: (MAX_CLIPBOARD_BYTES as u32) + 1,
+                },
+                &provider,
+            )
+            .expect_err("oversized offer must fail");
+        assert!(err.contains("8 MiB"));
+    }
+}

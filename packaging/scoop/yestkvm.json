@@ -1,0 +1,40 @@
+{
+  "version": "0.1.0",
+  "description": "100% Free, Open-Source, Local-First Rust Software KVM with Cross-PC Unified Alt+Tab (<16 ms)",
+  "homepage": "https://github.com/yestkvm/yestkvm",
+  "license": "GPL-3.0-or-later",
+  "architecture": {
+    "64bit": {
+      "url": "https://github.com/yestkvm/yestkvm/releases/download/v0.1.0/yestkvm-0.1.0-windows-x86_64.zip",
+      "hash": "REPLACE_WITH_RELEASE_SHA256"
+    }
+  },
+  "bin": [
+    "yestkvm-daemon.exe",
+    "yestkvm-ui.exe",
+    "yestkvm-cli.exe"
+  ],
+  "shortcuts": [
+    [
+      "yestkvm-ui.exe",
+      "yestkvm Settings",
+      "--settings"
+    ]
+  ],
+  "notes": [
+    "Pre-SignPath releases are built cleanly on GitHub Actions from open source and are not EV Authenticode signed yet.",
+    "Run `yestkvm-daemon --check` to verify local self-checks and inspect firewall network profile guidance.",
+    "All paired keys and pinned peers are stored inside Windows Credential Manager (never plaintext JSON)."
+  ],
+  "checkver": "github",
+  "autoupdate": {
+    "architecture": {
+      "64bit": {
+        "url": "https://github.com/yestkvm/yestkvm/releases/download/v$version/yestkvm-$version-windows-x86_64.zip"
+      }
+    },
+    "hash": {
+      "url": "$baseurl/SHA256SUMS.txt"
+    }
+  }
+}

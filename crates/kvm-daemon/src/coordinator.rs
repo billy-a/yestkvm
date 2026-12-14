@@ -1,5 +1,10 @@
+use crate::clipboard::{ClipboardProvider, ClipboardSyncEngine, MockClipboardProvider};
 use crate::window_sync::UnifiedSwitcherEngine;
-use kvm_core::{LockFreeDeltaCoalescer, ModifierKey, ModifierState, NetworkQuality};
+use kvm_core::{
+    DpiDeltaScaler, DpiScale, EdgeDetector, EdgeTransition, LockFreeDeltaCoalescer, ModifierKey,
+    ModifierState, MonitorLink, MonitorRect, MonitorTopology, NetworkQuality, PeerId, ScreenEdge,
+    WindowId,
+};
 use kvm_input_capture::logic::vk_to_modifier;
 use kvm_input_capture::{CaptureConfig, CapturedInputEvent, InputCapture};
 use kvm_input_emulation::{EmulatedInputEvent, InputEmulation};
@@ -14,7 +19,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::task::JoinHandle;
 
 /// Coordinates bidirectional input capture, 8000Hz mouse coalescing, OS emulation,
-/// cross-PC Unified Alt+Tab state, and SHA-256 icon synchronization over [`HybridSession`].
+/// cross-PC Unified Alt+Tab state, clipboard sync, multi-DPI topology, and SHA-256 icon
+/// synchronization over [`HybridSession`].
 pub struct SessionCoordinator {
     session: Arc<HybridSession>,
     coalescer: Arc<LockFreeDeltaCoalescer>,
@@ -25,6 +31,11 @@ pub struct SessionCoordinator {
     capture_rx: flume::Receiver<CapturedInputEvent>,
     emulation: Box<dyn InputEmulation>,
     switcher: UnifiedSwitcherEngine,
+    clipboard_engine: ClipboardSyncEngine,
+    clipboard_provider: Box<dyn ClipboardProvider>,
+    topology: MonitorTopology,
+    edge_detector: EdgeDetector,
+    dpi_scaler: DpiDeltaScaler,
     overlay_tx: Option<flume::Sender<OverlayIpcEvent>>,
     outbound_modifiers: ModifierState,
     inbound_modifiers: ModifierState,
@@ -52,12 +63,40 @@ impl SessionCoordinator {
 
     pub fn start_with_windows(
         session: Arc<HybridSession>,
-        mut capture: Box<dyn InputCapture>,
+        capture: Box<dyn InputCapture>,
         emulation: Box<dyn InputEmulation>,
         window_mgr: Box<dyn WindowManager>,
         overlay_tx: Option<flume::Sender<OverlayIpcEvent>>,
         network_quality: NetworkQuality,
         initial_forwarding: bool,
+    ) -> Result<Self, String> {
+        // Use a deterministic local peer ID distinct from remote peer ID until explicit wiring.
+        Self::start_full(
+            session,
+            PeerId::from_bytes([0u8; 32]),
+            capture,
+            emulation,
+            window_mgr,
+            Box::new(MockClipboardProvider::default()),
+            overlay_tx,
+            network_quality,
+            initial_forwarding,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_full(
+        session: Arc<HybridSession>,
+        local_peer_id: PeerId,
+        mut capture: Box<dyn InputCapture>,
+        emulation: Box<dyn InputEmulation>,
+        window_mgr: Box<dyn WindowManager>,
+        clipboard_provider: Box<dyn ClipboardProvider>,
+        overlay_tx: Option<flume::Sender<OverlayIpcEvent>>,
+        network_quality: NetworkQuality,
+        initial_forwarding: bool,
+        clipboard_enabled: bool,
     ) -> Result<Self, String> {
         let coalescer = Arc::new(LockFreeDeltaCoalescer::new());
         let capture_rx = capture
@@ -70,8 +109,6 @@ impl SessionCoordinator {
         let pump_stop = Arc::new(AtomicBool::new(false));
         let pump_handle = Some(pump.spawn(network_quality, Arc::clone(&pump_stop)));
 
-        // Use a deterministic local peer ID distinct from remote peer ID until explicit wiring.
-        let local_peer_id = kvm_core::PeerId::from_bytes([0u8; 32]);
         let switcher = UnifiedSwitcherEngine::new(local_peer_id, window_mgr);
 
         Ok(Self {
@@ -84,6 +121,11 @@ impl SessionCoordinator {
             capture_rx,
             emulation,
             switcher,
+            clipboard_engine: ClipboardSyncEngine::new(clipboard_enabled),
+            clipboard_provider,
+            topology: MonitorTopology::new(),
+            edge_detector: EdgeDetector::default(),
+            dpi_scaler: DpiDeltaScaler::default(),
             overlay_tx,
             outbound_modifiers: ModifierState::new(),
             inbound_modifiers: ModifierState::new(),
@@ -123,11 +165,133 @@ impl SessionCoordinator {
         self.emulation.as_mut()
     }
 
+    pub fn clipboard_engine(&self) -> &ClipboardSyncEngine {
+        &self.clipboard_engine
+    }
+
+    pub fn set_clipboard_enabled(&mut self, enabled: bool) {
+        self.clipboard_engine.set_enabled(enabled);
+    }
+
+    pub fn is_clipboard_enabled(&self) -> bool {
+        self.clipboard_engine.is_enabled()
+    }
+
+    pub fn topology(&self) -> &MonitorTopology {
+        &self.topology
+    }
+
+    pub fn topology_mut(&mut self) -> &mut MonitorTopology {
+        &mut self.topology
+    }
+
+    pub fn add_monitor_link(&mut self, link: MonitorLink) {
+        self.topology.add_link(link);
+    }
+
+    pub fn dpi_scaler(&self) -> &DpiDeltaScaler {
+        &self.dpi_scaler
+    }
+
+    pub fn edge_detector_mut(&mut self) -> &mut EdgeDetector {
+        &mut self.edge_detector
+    }
+
     /// Enumerates local active windows and transmits an updated `WindowListSnapshot` to the peer.
     pub fn sync_local_windows(&mut self) -> Result<(), String> {
         let snapshot = self.switcher.refresh_local_windows()?;
         let _ = self.session.send_control(snapshot);
         Ok(())
+    }
+
+    /// Enumerates local physical displays and broadcasts `MonitorTopologySync` to the peer.
+    pub fn sync_local_monitors(&mut self) -> Result<Vec<MonitorRect>, String> {
+        let monitors = self.switcher.list_local_monitors()?;
+        let local_peer = self.switcher.local_peer_id();
+        self.topology
+            .set_peer_monitors(local_peer, monitors.clone());
+        self.refresh_dpi_scaler();
+        let _ = self
+            .session
+            .send_control(ControlMessage::MonitorTopologySync {
+                peer_id: local_peer,
+                monitors: monitors.clone(),
+            });
+        Ok(monitors)
+    }
+
+    /// Polls local clipboard changes and sends chunked `Bulk` frames if modified.
+    pub fn sync_clipboard_now(&mut self) -> Result<usize, String> {
+        let msgs = self
+            .clipboard_engine
+            .poll_local_changes(self.clipboard_provider.as_ref())?;
+        let count = msgs.len();
+        for msg in msgs {
+            let _ = self.session.send_control(msg);
+        }
+        Ok(count)
+    }
+
+    /// Evaluates cursor position for screen-edge transition to the connected remote peer.
+    pub fn process_local_cursor_pos(
+        &mut self,
+        cursor_x: i32,
+        cursor_y: i32,
+    ) -> Option<(ScreenEdge, EdgeTransition)> {
+        if self.forwarding_active {
+            return None;
+        }
+        let local_peer = self.switcher.local_peer_id();
+        let (edge, transition) =
+            self.edge_detector
+                .check_cursor(&self.topology, local_peer, cursor_x, cursor_y)?;
+        if transition.target_peer != self.session.peer_id() {
+            return None;
+        }
+        let _ = self.pump.flush_now();
+        let _ = self.session.send_control(ControlMessage::ScreenEdgeEnter {
+            x: transition.x,
+            y: transition.y,
+        });
+        self.set_forwarding_active(true);
+        Some((edge, transition))
+    }
+
+    /// Focuses either a local window or asks the connected remote peer to escalate focus.
+    pub fn focus_window_via_ipc(
+        &mut self,
+        target_peer: PeerId,
+        window_id: WindowId,
+    ) -> FocusOutcome {
+        if target_peer == self.switcher.local_peer_id() {
+            let (outcome, _) = self.switcher.focus_local(window_id, false);
+            self.set_forwarding_active(false);
+            outcome
+        } else {
+            let _ = self.pump.flush_now();
+            let _ = self.session.send_control(ControlMessage::FocusWindowReq {
+                window_id,
+                warp_cursor: true,
+            });
+            self.set_forwarding_active(true);
+            FocusOutcome::Focused
+        }
+    }
+
+    fn refresh_dpi_scaler(&mut self) {
+        let remote_dpi = self
+            .topology
+            .peer_monitors(self.session.peer_id())
+            .first()
+            .map(|m| m.dpi_scale)
+            .unwrap_or(DpiScale::STANDARD);
+        let local_dpi = self
+            .topology
+            .peer_monitors(self.switcher.local_peer_id())
+            .first()
+            .map(|m| m.dpi_scale)
+            .unwrap_or(DpiScale::STANDARD);
+        self.dpi_scaler.set_scales(remote_dpi, local_dpi);
     }
 
     /// Processes one outbound or inbound event, returning `Ok(Some(reason))` upon disconnect.
@@ -143,12 +307,12 @@ impl SessionCoordinator {
             net_ev = self.session.events().recv_async() => {
                 match net_ev {
                     Ok(SessionEvent::FastDelta(dgram)) => {
-                        self.emulation
-                            .emit(EmulatedInputEvent::MouseMoveDelta {
-                                dx: dgram.dx,
-                                dy: dgram.dy,
-                            })
-                            .map_err(|e| format!("emulate delta: {e}"))?;
+                        let (dx, dy) = self.dpi_scaler.scale_delta(dgram.dx, dgram.dy);
+                        if dx != 0 || dy != 0 {
+                            self.emulation
+                                .emit(EmulatedInputEvent::MouseMoveDelta { dx, dy })
+                                .map_err(|e| format!("emulate delta: {e}"))?;
+                        }
                         Ok(None)
                     }
                     Ok(SessionEvent::Control(msg)) => {
@@ -158,11 +322,13 @@ impl SessionCoordinator {
                     Ok(SessionEvent::Disconnected(reason)) => {
                         self.release_local_inbound_modifiers();
                         self.switcher.remove_peer(self.session.peer_id());
+                        self.topology.remove_peer(self.session.peer_id());
                         Ok(Some(reason))
                     }
                     Err(_) => {
                         self.release_local_inbound_modifiers();
                         self.switcher.remove_peer(self.session.peer_id());
+                        self.topology.remove_peer(self.session.peer_id());
                         Ok(Some("session event channel closed".into()))
                     }
                 }
@@ -324,8 +490,40 @@ impl SessionCoordinator {
                     .emit(EmulatedInputEvent::MouseWheel { delta_x, delta_y })
                     .map_err(|e| format!("emulate wheel: {e}"))?;
             }
+            ControlMessage::ScreenEdgeEnter { x, y } => {
+                self.emulation
+                    .emit(EmulatedInputEvent::MouseMoveAbs { x, y })
+                    .map_err(|e| format!("warp cursor on screen edge enter: {e}"))?;
+                self.forwarding_active = false;
+                self.capture.set_forwarding_active(false);
+            }
             ControlMessage::ScreenEdgeLeave => {
                 self.release_local_inbound_modifiers();
+            }
+            ControlMessage::ScreenEdgeReturn { edge: _, x, y } => {
+                self.set_forwarding_active(false);
+                self.edge_detector.mark_returned();
+                self.emulation
+                    .emit(EmulatedInputEvent::MouseMoveAbs { x, y })
+                    .map_err(|e| format!("warp cursor on screen edge return: {e}"))?;
+            }
+            ControlMessage::MonitorTopologySync { peer_id, monitors } => {
+                let effective_peer = if peer_id == PeerId::from_bytes([0u8; 32]) {
+                    self.session.peer_id()
+                } else {
+                    peer_id
+                };
+                self.topology.set_peer_monitors(effective_peer, monitors);
+                self.refresh_dpi_scaler();
+            }
+            msg @ (ControlMessage::ClipboardOffer { .. }
+            | ControlMessage::ClipboardChunk { .. }) => {
+                if let Err(err) = self
+                    .clipboard_engine
+                    .handle_remote_message(&msg, self.clipboard_provider.as_ref())
+                {
+                    tracing::warn!(%err, "failed applying remote clipboard message");
+                }
             }
             ControlMessage::WindowListSnapshot { peer_id, windows } => {
                 let effective_peer = if peer_id == kvm_core::PeerId::from_bytes([0u8; 32]) {
@@ -394,9 +592,7 @@ impl SessionCoordinator {
                     tracing::debug!(?window_id, ?outcome, "remote focus handoff complete");
                 }
             }
-            other => {
-                tracing::debug!(?other, "control message reserved for Phase 1C");
-            }
+            ControlMessage::WindowDelta { .. } | ControlMessage::Heartbeat { .. } => {}
         }
         Ok(())
     }
