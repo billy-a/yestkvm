@@ -9,9 +9,7 @@ InstallerType: wix
 Scope: user
 UpgradeBehavior: install
 Commands:
-  - yestkvm-daemon
-  - yestkvm-ui
-  - yestkvm-cli
+  - yestkvm
 Installers:
   - Architecture: x64
     InstallerUrl: https://github.com/yestkvm/yestkvm/releases/download/v0.1.0/yestkvm-0.1.0-windows-x86_64.msi

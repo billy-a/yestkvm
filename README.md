@@ -36,15 +36,15 @@
 | [`crates/kvm-window-mgr`](./crates/kvm-window-mgr) | `WindowManager` trait + Windows 4-layer `EnumWindows`/`DWMWA_CLOAKED` filter, `SendMessageTimeoutW` icons, `EnumDisplayMonitors`/`GetDpiForMonitor`, `SetWinEventHook` watcher + macOS Accessibility-first / 3× Electron retry logic |
 | [`crates/kvm-ipc`](./crates/kvm-ipc) | Local daemon <-> UI/CLI IPC protocol (`\\.\pipe\yestkvm-daemon` with remote client rejection on Windows; Unix socket on macOS/Linux) |
 | [`crates/kvm-daemon`](./crates/kvm-daemon) | Persistent background daemon binary (`yestkvm-daemon`) with `SessionCoordinator`, `UnifiedSwitcherEngine`, and UTF-8/PNG `ClipboardSyncEngine` |
-| [`crates/kvm-ui`](./crates/kvm-ui) | Pre-warmed Slint CPU Software Renderer Unified Alt+Tab overlay, Settings & Topology control window (`--settings`), and system tray badge (`yestkvm-ui`) |
+| [`crates/kvm-ui`](./crates/kvm-ui) | Produces the single standalone `yestkvm` executable bundling the Slint CPU Software Renderer (`--settings`, `--tray`, Unified Alt+Tab overlay), embedded background KVM daemon, and CLI (`--daemon`, `status`, etc.) |
 | [`crates/kvm-cli`](./crates/kvm-cli) | CLI control & diagnostics (`yestkvm-cli`: `status`, `config`, `monitors`, `clipboard`, `windows`, `peers`, `connect`, `disconnect`, `add-peer`, `unpair`) |
 
 ---
 
 ## Quick Setup (Zero Terminal Needed)
 
-1. Copy `yestkvm-ui.exe`, `yestkvm-daemon.exe`, and `yestkvm-cli.exe` into a folder on both Windows PCs.
-2. **Double-click `yestkvm-ui.exe` on both PCs** — it automatically starts `yestkvm-daemon.exe` silently in the background, detects your LAN IP & Windows Firewall profile, and opens the **Setup & Control Center**.
+1. Copy **`yestkvm.exe`** into a folder on both Windows PCs (single standalone binary — no external `.dll` or companion `.exe` needed).
+2. **Double-click `yestkvm.exe` on both PCs** — it runs the background KVM engine in-process, detects your LAN IP & Windows Firewall profile, and opens the **Setup & Control Center** alongside a taskbar tray icon.
 3. On one PC, click **Connect** next to the nearby auto-discovered PC (or enter its IP), verify the **6-digit TOFU code** matches, and click **Approve & Pair** on the receiving PC.
 4. Choose which screen edge (`Left` / `Right` / `Top` / `Bottom`) sits next to the other PC, or press **`Alt+Tab`** anytime to switch windows across both PCs (`Ctrl+Alt+Backspace` or `2x Scroll Lock` reclaims local control).
 
@@ -52,25 +52,26 @@
 
 ```powershell
 # Self-check OS hooks, firewall profile, DPI topology & clipboard engine safely
-yestkvm-daemon --check
+yestkvm --check
 
 # Launch system tray + Setup & Control Center (pass --tray to start minimized)
-yestkvm-ui
+yestkvm
+yestkvm --tray
 
-# Or run daemon directly from terminal
-yestkvm-daemon --listen 24800 --udp-port 24801 --pair
-yestkvm-daemon --connect 192.168.1.50:24800 --pair
+# Or run headless daemon mode directly from terminal
+yestkvm --daemon --listen 24800 --udp-port 24801 --pair
+yestkvm --daemon --connect 192.168.1.50:24800 --pair
 
 # CLI queries & runtime controls
-yestkvm-cli status
-yestkvm-cli config
-yestkvm-cli monitors
-yestkvm-cli connect 192.168.1.50
-yestkvm-cli disconnect
-yestkvm-cli clipboard on
-yestkvm-cli windows code
-yestkvm-cli peers
-yestkvm-cli unpair <peer-hex-prefix>
+yestkvm status
+yestkvm config
+yestkvm monitors
+yestkvm connect 192.168.1.50
+yestkvm disconnect
+yestkvm clipboard on
+yestkvm windows code
+yestkvm peers
+yestkvm unpair <peer-hex-prefix>
 ```
 
 ---

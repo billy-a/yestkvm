@@ -5,6 +5,10 @@ edition.workspace = true
 license.workspace = true
 authors.workspace = true
 
+[lib]
+name = "kvm_cli"
+path = "src/lib.rs"
+
 [[bin]]
 name = "yestkvm-cli"
 path = "src/main.rs"

@@ -77,6 +77,7 @@ pub enum OverlayIpcEvent {
         height: u32,
         rgba: Vec<u8>,
     },
+    ShowSettings,
     Hide,
 }
 
@@ -171,6 +172,7 @@ pub enum IpcRequest {
     GetSetupState,
     ProbeLatency,
     PanicReclaim,
+    ShowMainWindow,
     SetClipboardEnabled {
         enabled: bool,
     },
@@ -320,6 +322,7 @@ mod tests {
             IpcRequest::GetSetupState,
             IpcRequest::ProbeLatency,
             IpcRequest::PanicReclaim,
+            IpcRequest::ShowMainWindow,
             IpcRequest::SetUnifiedAltTab { enabled: false },
             IpcRequest::ConnectPeer {
                 endpoint: "192.168.1.50:24800".into(),

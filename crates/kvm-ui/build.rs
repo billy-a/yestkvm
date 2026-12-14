@@ -10,7 +10,7 @@ fn main() {
     {
         let mut res = winresource::WindowsResource::new();
         res.set("ProductName", "yestkvm");
-        res.set("FileDescription", "yestkvm Unified Alt+Tab Overlay");
+        res.set("FileDescription", "yestkvm — Open-Source Software KVM");
         res.set("ProductVersion", env!("CARGO_PKG_VERSION"));
         res.set("LegalCopyright", "GPL-3.0-or-later");
         res.compile().expect("embed Windows PE version metadata");

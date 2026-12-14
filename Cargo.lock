@@ -2953,7 +2953,9 @@ name = "kvm-ui"
 version = "0.1.0"
 dependencies = [
  "flume",
+ "kvm-cli",
  "kvm-core",
+ "kvm-daemon",
  "kvm-ipc",
  "raw-window-handle",
  "slint",

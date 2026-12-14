@@ -390,6 +390,17 @@ impl WindowManager for WindowsWindowManager {
             return Ok(None);
         }
 
+        // Skip capturing our own process's windows (in-process GUI + daemon shares PID) to avoid
+        // synchronous `WM_PRINT` re-entrancy against the Slint event loop.
+        let mut owner_pid = 0u32;
+        // SAFETY: Reads owning PID of valid `hwnd`.
+        unsafe {
+            GetWindowThreadProcessId(hwnd, Some(&mut owner_pid));
+        }
+        if owner_pid == std::process::id() {
+            return Ok(None);
+        }
+
         let mut rect = RECT::default();
         // SAFETY: Reads screen bounds of `hwnd`.
         if unsafe { GetWindowRect(hwnd, &mut rect) }.is_err() {

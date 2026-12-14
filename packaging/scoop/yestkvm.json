@@ -10,20 +10,18 @@
     }
   },
   "bin": [
-    "yestkvm-daemon.exe",
-    "yestkvm-ui.exe",
-    "yestkvm-cli.exe"
+    "yestkvm.exe"
   ],
   "shortcuts": [
     [
-      "yestkvm-ui.exe",
-      "yestkvm Settings",
+      "yestkvm.exe",
+      "yestkvm",
       "--settings"
     ]
   ],
   "notes": [
     "Pre-SignPath releases are built cleanly on GitHub Actions from open source and are not EV Authenticode signed yet.",
-    "Run `yestkvm-daemon --check` to verify local self-checks and inspect firewall network profile guidance.",
+    "Run `yestkvm --check` to verify local self-checks and inspect firewall network profile guidance.",
     "All paired keys and pinned peers are stored inside Windows Credential Manager (never plaintext JSON)."
   ],
   "checkver": "github",

@@ -410,6 +410,7 @@ async fn unified_alttab_fuzzy_search_and_remote_focus_handoff() {
             }
             OverlayIpcEvent::Hide => saw_hide = true,
             OverlayIpcEvent::IconLoaded { .. } => {}
+            OverlayIpcEvent::ShowSettings => {}
         }
     }
     assert!(saw_show && saw_update && saw_hide);

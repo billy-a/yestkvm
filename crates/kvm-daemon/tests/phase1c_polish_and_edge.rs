@@ -541,17 +541,18 @@ fn release_packaging_manifests_are_valid_and_pre_signpath_safe() {
     let scoop: serde_json::Value = serde_json::from_str(&scoop_raw).unwrap();
     assert_eq!(scoop["license"], "GPL-3.0-or-later");
     let bins = scoop["bin"].as_array().unwrap();
-    assert!(bins.iter().any(|v| v == "yestkvm-daemon.exe"));
-    assert!(bins.iter().any(|v| v == "yestkvm-ui.exe"));
-    assert!(bins.iter().any(|v| v == "yestkvm-cli.exe"));
+    assert_eq!(bins.len(), 1);
+    assert!(bins.iter().any(|v| v == "yestkvm.exe"));
 
     let wix = std::fs::read_to_string(root.join("packaging/wix/yestkvm.wxs")).unwrap();
+    assert!(wix.contains("yestkvm.exe"));
     assert!(wix.contains("Scope=\"perUser\""));
     assert!(!wix.contains("ServiceInstall"));
     assert!(!wix.contains("NT AUTHORITY\\SYSTEM"));
     assert!(!wix.contains("uiAccess=\"true\""));
 
     let info_plist = std::fs::read_to_string(root.join("packaging/macos/Info.plist")).unwrap();
+    assert!(info_plist.contains("<string>yestkvm</string>"));
     assert!(info_plist.contains("_yestkvm._tcp"));
     assert!(!info_plist.contains("NSScreenCaptureUsageDescription"));
 

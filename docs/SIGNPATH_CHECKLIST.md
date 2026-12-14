@@ -8,7 +8,7 @@ Free code signing via [SignPath Foundation](https://signpath.org/) requires clea
 - [x] Zero telemetry, zero analytics, zero cloud account/relay in [`PRIVACY.md`](../PRIVACY.md).
 - [x] Documented signing & manual approver policy in [`CODE_SIGNING_POLICY.md`](../CODE_SIGNING_POLICY.md).
 - [x] Reproducible public GitHub Actions builds in [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) and [`.github/workflows/release.yml`](../.github/workflows/release.yml).
-- [x] Consistent Windows PE version resources via `winresource` (`yestkvm-daemon.exe`, `yestkvm-ui.exe`, `yestkvm-cli.exe`).
+- [x] Consistent Windows PE version resources via `winresource` (`yestkvm.exe`).
 - [x] Clean per-user WiX v4 MSI installer ([`packaging/wix/yestkvm.wxs`](../packaging/wix/yestkvm.wxs)) without `ServiceInstall` or `uiAccess="true"` pre-signing.
 - [x] `SHA256SUMS.txt` published for every release artifact.
 

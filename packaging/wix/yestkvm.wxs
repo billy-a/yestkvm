@@ -18,9 +18,7 @@
       <Directory Id="UserProgramsFolder" Name="Programs">
         <Directory Id="INSTALLFOLDER" Name="yestkvm">
           <Component Id="CoreBinaries" Guid="5c1e0c42-1a48-4b7b-8891-1f85a6f0d101">
-            <File Id="DaemonExe" Source="$(var.BinDir)\yestkvm-daemon.exe" KeyPath="yes" />
-            <File Id="UiExe" Source="$(var.BinDir)\yestkvm-ui.exe" />
-            <File Id="CliExe" Source="$(var.BinDir)\yestkvm-cli.exe" />
+            <File Id="YestkvmExe" Source="$(var.BinDir)\yestkvm.exe" KeyPath="yes" />
           </Component>
           <Component Id="DocsAndLicense" Guid="6a3e8f10-7c21-4d8a-9f12-2d9e41c7b202">
             <File Id="LicenseFile" Source="$(var.RootDir)\LICENSE" KeyPath="yes" />
@@ -38,14 +36,15 @@
             Id="YestkvmSettingsShortcut"
             Name="yestkvm Settings"
             Description="Open yestkvm Unified Alt+Tab Control Center"
-            Target="[INSTALLFOLDER]yestkvm-ui.exe"
+            Target="[INSTALLFOLDER]yestkvm.exe"
             Arguments="--settings"
             WorkingDirectory="INSTALLFOLDER" />
           <Shortcut
             Id="YestkvmOverlayShortcut"
             Name="yestkvm Tray &amp; Overlay"
             Description="Start pre-warmed yestkvm tray &amp; Unified Alt+Tab overlay"
-            Target="[INSTALLFOLDER]yestkvm-ui.exe"
+            Target="[INSTALLFOLDER]yestkvm.exe"
+            Arguments="--tray"
             WorkingDirectory="INSTALLFOLDER" />
           <RemoveFolder Id="CleanAppMenuFolder" On="uninstall" />
           <RegistryValue Root="HKCU" Key="Software\yestkvm" Name="installed" Type="integer" Value="1" KeyPath="yes" />

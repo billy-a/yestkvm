@@ -17,10 +17,11 @@ use slint::{
     SharedString, VecModel,
 };
 use std::collections::HashMap;
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tray::{TrayAction, TrayStatus};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -149,45 +150,91 @@ fn edge_label(edge: ScreenEdge) -> &'static str {
     }
 }
 
-async fn ensure_daemon_running(child_slot: &Arc<Mutex<Option<Child>>>) -> Result<(), String> {
-    if IpcClient::connect(DEFAULT_IPC_ENDPOINT).await.is_ok() {
-        return Ok(());
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum LaunchMode {
+    Version,
+    Check,
+    Daemon(Vec<String>),
+    Cli(Vec<String>),
+    Gui { start_minimized: bool },
+}
+
+pub(crate) fn classify_launch_mode(args: &[String]) -> LaunchMode {
+    if args.is_empty() {
+        return LaunchMode::Gui {
+            start_minimized: false,
+        };
     }
-
-    #[cfg(windows)]
-    let bin_name = "yestkvm-daemon.exe";
-    #[cfg(not(windows))]
-    let bin_name = "yestkvm-daemon";
-
-    let daemon_path = std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(|dir| dir.join(bin_name)))
-        .filter(|path| path.exists())
-        .unwrap_or_else(|| std::path::PathBuf::from(bin_name));
-
-    let mut cmd = Command::new(&daemon_path);
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    #[cfg(windows)]
+    if args.iter().any(|a| a == "--daemon") {
+        let forwarded: Vec<String> = args
+            .iter()
+            .filter(|a| a.as_str() != "--daemon")
+            .cloned()
+            .collect();
+        return LaunchMode::Daemon(forwarded);
+    }
+    if args.iter().any(|a| a == "--version" || a == "-V") && !kvm_cli::is_cli_subcommand(&args[0]) {
+        return LaunchMode::Version;
+    }
+    if args.iter().any(|a| a == "--check") {
+        return LaunchMode::Check;
+    }
+    if args
+        .iter()
+        .all(|a| matches!(a.as_str(), "--tray" | "--minimized" | "--settings"))
     {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
+        let start_minimized = args.iter().any(|a| a == "--tray" || a == "--minimized")
+            && !args.iter().any(|a| a == "--settings");
+        return LaunchMode::Gui { start_minimized };
     }
+    LaunchMode::Cli(args.to_vec())
+}
 
-    let child = cmd
-        .spawn()
-        .map_err(|e| format!("failed to launch {}: {e}", daemon_path.display()))?;
-    *child_slot.lock().expect("daemon child mutex") = Some(child);
+/// Checks if a local `yestkvm` instance is already listening on the IPC endpoint.
+///
+/// When `wake_ui` is true, sends [`IpcRequest::ShowMainWindow`] so an already-running
+/// tray instance brings its Control Center to the front (`"shown"`), or detects a
+/// headless `--daemon` instance (`"headless"`) so the GUI can attach to it cleanly.
+fn try_activate_existing_instance(wake_ui: bool) -> Option<String> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .ok()?;
+    rt.block_on(async {
+        let mut client = tokio::time::timeout(
+            Duration::from_millis(150),
+            IpcClient::connect(DEFAULT_IPC_ENDPOINT),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        let req = if wake_ui {
+            IpcRequest::ShowMainWindow
+        } else {
+            IpcRequest::Ping
+        };
+        match tokio::time::timeout(Duration::from_millis(400), client.request(&req)).await {
+            Ok(Ok(IpcResponse::Ok { message })) => Some(message),
+            Ok(Ok(IpcResponse::Pong { .. })) => Some("attached".into()),
+            _ => None,
+        }
+    })
+}
 
-    for _ in 0..20 {
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        if IpcClient::connect(DEFAULT_IPC_ENDPOINT).await.is_ok() {
+async fn wait_for_ipc_ready() -> Result<(), String> {
+    for _ in 0..40 {
+        if tokio::time::timeout(
+            Duration::from_millis(120),
+            IpcClient::connect(DEFAULT_IPC_ENDPOINT),
+        )
+        .await
+        .is_ok_and(|res| res.is_ok())
+        {
             return Ok(());
         }
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    Err("Started background daemon, waiting for IPC readiness...".into())
+    Err("Starting background KVM engine...".into())
 }
 
 fn open_system_network_settings() {
@@ -331,7 +378,11 @@ fn verify_headless_self_check() {
         raw_window_handle::HandleError,
     > = HasWindowHandle::window_handle;
     assert_eq!(tray::generate_tray_icon_rgba(32).len(), 32 * 32 * 4);
-    println!("yestkvm-ui {VERSION} self-check ok (ipc={DEFAULT_IPC_ENDPOINT})");
+    let daemon_windows =
+        kvm_daemon::runtime::verify_self_check().expect("verify embedded daemon smoke check");
+    println!(
+        "yestkvm {VERSION} self-check ok (daemon_windows={daemon_windows}, ipc={DEFAULT_IPC_ENDPOINT})"
+    );
 }
 
 fn format_us_as_ms(us: u64) -> String {
@@ -970,26 +1021,81 @@ fn hide_overlay_window(ui: &UnifiedOverlay) {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.iter().any(|a| a == "--version" || a == "-V") {
-        #[cfg(target_os = "windows")]
-        win32_overlay::attach_parent_console_if_present();
-        println!("yestkvm-ui {VERSION}");
-        return;
-    }
-    if args.iter().any(|a| a == "--check") {
-        #[cfg(target_os = "windows")]
-        win32_overlay::attach_parent_console_if_present();
-        verify_headless_self_check();
-        return;
-    }
-    let start_minimized = args.iter().any(|a| a == "--tray" || a == "--minimized");
+    let start_minimized = match classify_launch_mode(&args) {
+        LaunchMode::Version => {
+            #[cfg(target_os = "windows")]
+            win32_overlay::attach_parent_console_if_present();
+            println!("yestkvm {VERSION}");
+            return;
+        }
+        LaunchMode::Check => {
+            #[cfg(target_os = "windows")]
+            win32_overlay::attach_parent_console_if_present();
+            verify_headless_self_check();
+            return;
+        }
+        LaunchMode::Daemon(daemon_args) => {
+            match kvm_daemon::runtime::DaemonArgs::parse_from(daemon_args) {
+                Ok(cfg) => {
+                    #[cfg(target_os = "windows")]
+                    win32_overlay::attach_parent_console_if_present();
+                    if cfg.version {
+                        println!("yestkvm-daemon {VERSION}");
+                        return;
+                    }
+                    if cfg.check {
+                        match kvm_daemon::runtime::verify_self_check() {
+                            Ok(count) => {
+                                println!("yestkvm-daemon {VERSION} self-check ok (windows={count})")
+                            }
+                            Err(err) => {
+                                eprintln!("yestkvm-daemon self-check failed: {err}");
+                                std::process::exit(1);
+                            }
+                        }
+                        return;
+                    }
+                    kvm_daemon::runtime::run_daemon_blocking(cfg);
+                }
+                Err(err) => {
+                    #[cfg(target_os = "windows")]
+                    win32_overlay::attach_parent_console_if_present();
+                    eprintln!("{err}");
+                    std::process::exit(2);
+                }
+            }
+            return;
+        }
+        LaunchMode::Cli(cli_args) => {
+            #[cfg(target_os = "windows")]
+            win32_overlay::attach_parent_console_if_present();
+            let code = kvm_cli::run_cli(cli_args);
+            if code != 0 {
+                std::process::exit(code);
+            }
+            return;
+        }
+        LaunchMode::Gui { start_minimized } => start_minimized,
+    };
 
-    tracing_subscriber::fmt()
+    let _ = tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
-        .init();
+        .try_init();
+
+    let existing_instance = try_activate_existing_instance(!start_minimized);
+    if matches!(existing_instance.as_deref(), Some("shown")) {
+        return;
+    }
+    let mut embedded_daemon = if existing_instance.is_none() {
+        Some(kvm_daemon::runtime::spawn_embedded_daemon(
+            kvm_daemon::runtime::DaemonArgs::default(),
+        ))
+    } else {
+        None
+    };
 
     #[cfg(target_os = "windows")]
     win32_overlay::enable_per_monitor_dpi_awareness();
@@ -1040,7 +1146,6 @@ fn main() {
         }
     };
 
-    let daemon_child: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
     let cache = Arc::new(Mutex::new(UiCache::default()));
     let weak_ui = overlay.as_weak();
     let weak_settings = settings.as_weak();
@@ -1051,7 +1156,6 @@ fn main() {
     let cmd_thread_overlay = weak_ui.clone();
     let cmd_thread_cache = Arc::clone(&cache);
     let cmd_thread_vis = Arc::clone(&settings_visible);
-    let daemon_child_bg = Arc::clone(&daemon_child);
     let initial_cmd_tx = cmd_tx.clone();
     std::thread::Builder::new()
         .name("yestkvm-ui-cmd".into())
@@ -1061,7 +1165,7 @@ fn main() {
                 .build()
                 .expect("build UI command runtime");
             rt.block_on(async move {
-                if let Err(msg) = ensure_daemon_running(&daemon_child_bg).await {
+                if let Err(msg) = wait_for_ipc_ready().await {
                     set_settings_banner(&cmd_thread_settings, &cmd_thread_cache, msg, false);
                 }
                 let _ = initial_cmd_tx.send(UiCommand::RefreshSetupState);
@@ -1080,6 +1184,8 @@ fn main() {
         .expect("spawn UI command thread");
 
     let ipc_cmd_tx = cmd_tx.clone();
+    let ipc_settings = weak_settings.clone();
+    let ipc_settings_vis = Arc::clone(&settings_visible);
     std::thread::Builder::new()
         .name("yestkvm-ui-ipc".into())
         .spawn(move || {
@@ -1104,6 +1210,8 @@ fn main() {
                             {
                                 let cache_ref = Arc::clone(&cache_bg);
                                 let weak = weak_ui.clone();
+                                let weak_s = ipc_settings.clone();
+                                let vis_s = Arc::clone(&ipc_settings_vis);
                                 let fetch_tx = ipc_cmd_tx.clone();
                                 let _ = slint::invoke_from_event_loop(move || {
                                     let Some(ui) = weak.upgrade() else {
@@ -1197,12 +1305,25 @@ fn main() {
                                                 let _ = ui.hide();
                                             }
                                         }
+                                        OverlayIpcEvent::ShowSettings => {
+                                            vis_s.store(true, Ordering::Release);
+                                            if let Some(s) = weak_s.upgrade() {
+                                                let _ = s.show();
+                                                #[cfg(target_os = "windows")]
+                                                if let Some(hwnd) =
+                                                    win32_overlay::extract_hwnd(s.window())
+                                                {
+                                                    win32_overlay::bring_window_to_front(hwnd);
+                                                }
+                                            }
+                                            let _ = fetch_tx.send(UiCommand::RefreshSetupState);
+                                        }
                                     }
                                 });
                             }
                         }
                         Err(err) => {
-                            tracing::debug!(%err, "waiting for yestkvm-daemon IPC endpoint");
+                            tracing::debug!(%err, "waiting for yestkvm IPC endpoint");
                             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
                         }
                     }
@@ -1520,11 +1641,8 @@ fn main() {
     slint::run_event_loop_until_quit().expect("run Slint event loop");
     drop(tray_timer);
     drop(poll_timer);
-    if let Ok(mut guard) = daemon_child.lock()
-        && let Some(mut child) = guard.take()
-    {
-        let _ = child.kill();
-        let _ = child.wait();
+    if let Some(mut daemon) = embedded_daemon.take() {
+        daemon.stop();
     }
 }
 
@@ -1627,5 +1745,50 @@ mod tests {
         assert_eq!(formatted, "DESKTOP-A • 192.168.1.42:24800");
         let fallback = format_local_address_badge("LAPTOP", &[], 24800);
         assert_eq!(fallback, "LAPTOP • 127.0.0.1:24800");
+    }
+
+    #[test]
+    fn classify_launch_mode_handles_all_modes() {
+        assert_eq!(
+            classify_launch_mode(&[]),
+            LaunchMode::Gui {
+                start_minimized: false
+            }
+        );
+        assert_eq!(
+            classify_launch_mode(&["--tray".into()]),
+            LaunchMode::Gui {
+                start_minimized: true
+            }
+        );
+        assert_eq!(
+            classify_launch_mode(&["--minimized".into()]),
+            LaunchMode::Gui {
+                start_minimized: true
+            }
+        );
+        assert_eq!(
+            classify_launch_mode(&["--settings".into()]),
+            LaunchMode::Gui {
+                start_minimized: false
+            }
+        );
+        assert_eq!(
+            classify_launch_mode(&["--daemon".into(), "--listen".into(), "25000".into()]),
+            LaunchMode::Daemon(vec!["--listen".into(), "25000".into()])
+        );
+        assert_eq!(
+            classify_launch_mode(&["status".into()]),
+            LaunchMode::Cli(vec!["status".into()])
+        );
+        assert_eq!(
+            classify_launch_mode(&["--help".into()]),
+            LaunchMode::Cli(vec!["--help".into()])
+        );
+        assert_eq!(
+            classify_launch_mode(&["--version".into()]),
+            LaunchMode::Version
+        );
+        assert_eq!(classify_launch_mode(&["--check".into()]), LaunchMode::Check);
     }
 }

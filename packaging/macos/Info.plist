@@ -10,7 +10,7 @@
   <key>CFBundleDevelopmentRegion</key>
   <string>en</string>
   <key>CFBundleExecutable</key>
-  <string>yestkvm-ui</string>
+  <string>yestkvm</string>
   <key>CFBundleIdentifier</key>
   <string>dev.yestkvm.app</string>
   <key>CFBundleInfoDictionaryVersion</key>

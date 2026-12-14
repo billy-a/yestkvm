@@ -45,9 +45,7 @@ jobs:
         run: |
           $ver = $env:RELEASE_VERSION
           New-Item -ItemType Directory -Force -Path dist/stage | Out-Null
-          Copy-Item target/release/yestkvm-daemon.exe dist/stage/
-          Copy-Item target/release/yestkvm-ui.exe dist/stage/
-          Copy-Item target/release/yestkvm-cli.exe dist/stage/
+          Copy-Item target/release/yestkvm.exe dist/stage/
           Copy-Item LICENSE, PRIVACY.md, CODE_SIGNING_POLICY.md, README.md dist/stage/
           $zipPath = "dist/yestkvm-$ver-windows-x86_64.zip"
           Compress-Archive -Path dist/stage/* -DestinationPath $zipPath -Force
@@ -115,9 +113,7 @@ jobs:
           VER="${RELEASE_VERSION}"
           APP="dist/yestkvm.app"
           mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-          cp target/release/yestkvm-ui "$APP/Contents/MacOS/yestkvm-ui"
-          cp target/release/yestkvm-daemon "$APP/Contents/MacOS/yestkvm-daemon"
-          cp target/release/yestkvm-cli "$APP/Contents/MacOS/yestkvm-cli"
+          cp target/release/yestkvm "$APP/Contents/MacOS/yestkvm"
           cp packaging/macos/Info.plist "$APP/Contents/Info.plist"
           /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VER" "$APP/Contents/Info.plist"
           /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $VER" "$APP/Contents/Info.plist"

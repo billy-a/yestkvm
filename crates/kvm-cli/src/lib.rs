@@ -1,0 +1,409 @@
+use kvm_ipc::{DEFAULT_IPC_ENDPOINT, IpcClient, IpcRequest, IpcResponse, PeerId};
+
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Returns `true` when `arg` is a recognized CLI subcommand for `yestkvm` / `yestkvm-cli`.
+pub fn is_cli_subcommand(arg: &str) -> bool {
+    matches!(
+        arg,
+        "status"
+            | "config"
+            | "windows"
+            | "peers"
+            | "monitors"
+            | "clipboard"
+            | "add-peer"
+            | "connect"
+            | "disconnect"
+            | "unpair"
+            | "help"
+            | "--help"
+            | "-h"
+    )
+}
+
+pub fn print_help() {
+    println!("yestkvm {VERSION}");
+    println!("100% Free, Open-Source, Local-First Rust Software KVM (GPL-3.0-or-later)\n");
+    println!("USAGE:");
+    println!("    yestkvm                  Launch GUI Control Center + background KVM engine");
+    println!("    yestkvm --tray           Start minimized directly to the taskbar tray");
+    println!("    yestkvm --daemon [...]   Run headless KVM daemon without opening GUI windows");
+    println!("    yestkvm <COMMAND>        Run an IPC query/control command\n");
+    println!("COMMANDS:");
+    println!("    status              Query local daemon status via IPC");
+    println!(
+        "    config              Display daemon settings (ports, clipboard, Alt+Tab, profile)"
+    );
+    println!("    monitors            List local/remote monitors and edge links");
+    println!("    clipboard <on|off>  Toggle bidirectional clipboard synchronization");
+    println!("    windows [FILTER]    List unified cross-PC windows");
+    println!("    peers               List paired local peers");
+    println!("    add-peer <ip:port>  Register manual LAN endpoint fallback (bypass mDNS)");
+    println!("    connect <ip[:port]> Initiate Noise pairing/connection via running daemon");
+    println!("    disconnect          Close the active remote peer session cleanly");
+    println!("    unpair <hex-id>     Remove a pinned peer from OS keystore");
+    println!("    --check             Verify self-check diagnostics");
+    println!("    --version           Print application version");
+}
+
+async fn query_daemon(req: IpcRequest) -> Result<IpcResponse, String> {
+    let mut client = IpcClient::connect(DEFAULT_IPC_ENDPOINT)
+        .await
+        .map_err(|e| format!("daemon not running at {DEFAULT_IPC_ENDPOINT} ({e})"))?;
+    client
+        .request(&req)
+        .await
+        .map_err(|e| format!("IPC request failed: {e}"))
+}
+
+/// Runs `yestkvm-cli` subcommands from an argument iterator and returns the OS exit code.
+pub fn run_cli<I, S>(iter: I) -> i32
+where
+    I: IntoIterator<Item = S>,
+    S: Into<String>,
+{
+    let collected: Vec<String> = iter.into_iter().map(Into::into).collect();
+    let mut args = collected.into_iter();
+    match args.next().as_deref() {
+        Some("version" | "--version" | "-V") => {
+            println!("yestkvm {VERSION}");
+            0
+        }
+        Some("status") => {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("build CLI runtime");
+            println!("yestkvm {VERSION}");
+            println!("ipc_endpoint: {DEFAULT_IPC_ENDPOINT}");
+            match rt.block_on(query_daemon(IpcRequest::GetStatus)) {
+                Ok(IpcResponse::Status {
+                    active_peer,
+                    peer_count,
+                    window_count,
+                }) => {
+                    println!("daemon: online");
+                    println!("active_peer: {active_peer:?}");
+                    println!("peer_count: {peer_count}");
+                    println!("window_count: {window_count}");
+                    0
+                }
+                Ok(other) => {
+                    println!("daemon_response: {other:?}");
+                    0
+                }
+                Err(msg) => {
+                    println!("daemon: offline ({msg})");
+                    0
+                }
+            }
+        }
+        Some("windows") => {
+            let filter = args.next().unwrap_or_default();
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("build CLI runtime");
+            match rt.block_on(query_daemon(IpcRequest::ListWindows { filter })) {
+                Ok(IpcResponse::Windows(wins)) => {
+                    if wins.is_empty() {
+                        println!("No matching windows.");
+                    } else {
+                        for w in wins {
+                            let badge = if w.is_elevated { " [UIPI/ADMIN]" } else { "" };
+                            println!("[{}] {} — {}{}", w.peer_name, w.app_name, w.title, badge);
+                        }
+                    }
+                    0
+                }
+                Ok(other) => {
+                    println!("daemon_response: {other:?}");
+                    0
+                }
+                Err(msg) => {
+                    println!("daemon: offline ({msg})");
+                    0
+                }
+            }
+        }
+        Some("peers") => {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("build CLI runtime");
+            match rt.block_on(query_daemon(IpcRequest::ListPeers)) {
+                Ok(IpcResponse::Peers(peers)) => {
+                    if peers.is_empty() {
+                        println!("No active peers reported.");
+                    } else {
+                        for p in peers {
+                            println!(
+                                "{} ({}) connected={}",
+                                p.display_name,
+                                p.peer_id.short_hex(),
+                                p.connected
+                            );
+                        }
+                    }
+                    0
+                }
+                Ok(other) => {
+                    println!("daemon_response: {other:?}");
+                    0
+                }
+                Err(msg) => {
+                    println!("daemon: offline ({msg})");
+                    0
+                }
+            }
+        }
+        Some("config") => {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("build CLI runtime");
+            match rt.block_on(query_daemon(IpcRequest::GetConfig)) {
+                Ok(IpcResponse::Config(cfg)) => {
+                    println!("display_name: {}", cfg.display_name);
+                    println!("listen_port: {}", cfg.listen_port);
+                    println!("udp_port: {}", cfg.udp_port);
+                    println!("clipboard_enabled: {}", cfg.clipboard_enabled);
+                    println!("unified_alt_tab: {}", cfg.unified_alt_tab);
+                    println!("network_profile: {}", cfg.network_profile);
+                    0
+                }
+                Ok(other) => {
+                    println!("daemon_response: {other:?}");
+                    0
+                }
+                Err(msg) => {
+                    println!("daemon: offline ({msg})");
+                    0
+                }
+            }
+        }
+        Some("monitors") => {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("build CLI runtime");
+            match rt.block_on(query_daemon(IpcRequest::ListMonitors)) {
+                Ok(IpcResponse::Monitors { monitors, links }) => {
+                    if monitors.is_empty() {
+                        println!("No monitors reported.");
+                    } else {
+                        for item in monitors {
+                            println!(
+                                "[{}] {} ({}x{} @ {},{} DPI={}%) ",
+                                item.peer_id.short_hex(),
+                                item.monitor.id,
+                                item.monitor.width,
+                                item.monitor.height,
+                                item.monitor.x,
+                                item.monitor.y,
+                                item.monitor.dpi_scale.0
+                            );
+                        }
+                    }
+                    for link in links {
+                        println!(
+                            "LINK: {}:{} {:?} -> {}:{}",
+                            link.source_peer.short_hex(),
+                            link.source_monitor_id,
+                            link.source_edge,
+                            link.target_peer.short_hex(),
+                            link.target_monitor_id
+                        );
+                    }
+                    0
+                }
+                Ok(other) => {
+                    println!("daemon_response: {other:?}");
+                    0
+                }
+                Err(msg) => {
+                    println!("daemon: offline ({msg})");
+                    0
+                }
+            }
+        }
+        Some("clipboard") => {
+            let enabled = match args.next().as_deref() {
+                Some("on" | "true" | "1" | "enable") => true,
+                Some("off" | "false" | "0" | "disable") => false,
+                _ => {
+                    eprintln!("Usage: yestkvm clipboard <on|off>");
+                    return 2;
+                }
+            };
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("build CLI runtime");
+            match rt.block_on(query_daemon(IpcRequest::SetClipboardEnabled { enabled })) {
+                Ok(IpcResponse::Config(cfg)) => {
+                    println!("clipboard_enabled: {}", cfg.clipboard_enabled);
+                    0
+                }
+                Ok(other) => {
+                    println!("daemon_response: {other:?}");
+                    0
+                }
+                Err(msg) => {
+                    println!("daemon: offline ({msg})");
+                    0
+                }
+            }
+        }
+        Some("add-peer") => {
+            let Some(endpoint) = args.next() else {
+                eprintln!("Usage: yestkvm add-peer <ip:port>");
+                return 2;
+            };
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("build CLI runtime");
+            match rt.block_on(query_daemon(IpcRequest::AddManualPeer { endpoint })) {
+                Ok(IpcResponse::Ok { message }) => {
+                    println!("{message}");
+                    0
+                }
+                Ok(other) => {
+                    println!("daemon_response: {other:?}");
+                    0
+                }
+                Err(msg) => {
+                    println!("daemon: offline ({msg})");
+                    0
+                }
+            }
+        }
+        Some("connect") => {
+            let Some(endpoint) = args.next() else {
+                eprintln!("Usage: yestkvm connect <ip[:port]>");
+                return 2;
+            };
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("build CLI runtime");
+            match rt.block_on(query_daemon(IpcRequest::ConnectPeer { endpoint })) {
+                Ok(IpcResponse::Ok { message }) => {
+                    println!("{message}");
+                    0
+                }
+                Ok(IpcResponse::Error(err)) => {
+                    eprintln!("Error: {err}");
+                    1
+                }
+                Ok(other) => {
+                    println!("daemon_response: {other:?}");
+                    0
+                }
+                Err(msg) => {
+                    println!("daemon: offline ({msg})");
+                    0
+                }
+            }
+        }
+        Some("disconnect") => {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("build CLI runtime");
+            match rt.block_on(query_daemon(IpcRequest::DisconnectPeer)) {
+                Ok(IpcResponse::Ok { message }) => {
+                    println!("{message}");
+                    0
+                }
+                Ok(other) => {
+                    println!("daemon_response: {other:?}");
+                    0
+                }
+                Err(msg) => {
+                    println!("daemon: offline ({msg})");
+                    0
+                }
+            }
+        }
+        Some("unpair") => {
+            let Some(hex_arg) = args.next() else {
+                eprintln!("Usage: yestkvm unpair <hex-id>");
+                return 2;
+            };
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("build CLI runtime");
+            let peer_id = match parse_full_peer_hex(&hex_arg) {
+                Some(id) => id,
+                None => match rt.block_on(query_daemon(IpcRequest::ListPeers)) {
+                    Ok(IpcResponse::Peers(peers)) => {
+                        let needle = hex_arg.to_ascii_lowercase();
+                        match peers
+                            .into_iter()
+                            .find(|p| p.peer_id.to_string().starts_with(&needle))
+                            .map(|p| p.peer_id)
+                        {
+                            Some(id) => id,
+                            None => {
+                                eprintln!("No paired peer matching '{hex_arg}'");
+                                return 2;
+                            }
+                        }
+                    }
+                    Ok(other) => {
+                        eprintln!("Unexpected response while resolving peer: {other:?}");
+                        return 1;
+                    }
+                    Err(msg) => {
+                        eprintln!("daemon: offline ({msg})");
+                        return 1;
+                    }
+                },
+            };
+            match rt.block_on(query_daemon(IpcRequest::UnpairPeer { peer_id })) {
+                Ok(IpcResponse::Ok { message }) => {
+                    println!("{message}");
+                    0
+                }
+                Ok(other) => {
+                    println!("daemon_response: {other:?}");
+                    0
+                }
+                Err(msg) => {
+                    println!("daemon: offline ({msg})");
+                    0
+                }
+            }
+        }
+        Some("help" | "--help" | "-h") | None => {
+            print_help();
+            0
+        }
+        Some(other) => {
+            eprintln!("Unknown command: {other}");
+            print_help();
+            2
+        }
+    }
+}
+
+fn parse_full_peer_hex(raw: &str) -> Option<PeerId> {
+    let trimmed = raw.trim();
+    if trimmed.len() != 64 {
+        return None;
+    }
+    let (chunks, rem) = trimmed.as_bytes().as_chunks::<2>();
+    if !rem.is_empty() {
+        return None;
+    }
+    let mut bytes = [0u8; 32];
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let s = std::str::from_utf8(chunk).ok()?;
+        bytes[idx] = u8::from_str_radix(s, 16).ok()?;
+    }
+    Some(PeerId::from_bytes(bytes))
+}
