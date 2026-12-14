@@ -10,7 +10,11 @@ use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
+    CreateBitmap, DeleteObject, GetMonitorInfoW, HGDIOBJ, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+    MonitorFromPoint,
+};
+use windows::Win32::System::Com::{
+    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
 };
 use windows::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
 use windows::Win32::System::DataExchange::{
@@ -24,13 +28,16 @@ use windows::Win32::System::JobObjects::{
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::UI::HiDpi::{
-    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, GetDpiForWindow,
+    MDT_EFFECTIVE_DPI, SetProcessDpiAwarenessContext,
 };
+use windows::Win32::UI::Shell::{ITaskbarList, TaskbarList};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GWL_EXSTYLE, GetCursorPos, GetWindowLongPtrW, HWND_TOPMOST, SW_HIDE, SW_RESTORE,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
-    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, WS_EX_APPWINDOW,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    CreateIconIndirect, GWL_EXSTYLE, GetCursorPos, GetWindowLongPtrW, HWND_TOPMOST, ICON_BIG,
+    ICON_SMALL, ICONINFO, SW_HIDE, SW_RESTORE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageW, SetForegroundWindow, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, WM_SETICON, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST,
 };
 use windows::core::BOOL;
 
@@ -77,12 +84,44 @@ pub fn apply_dark_titlebar(hwnd: HWND) {
     }
 }
 
-/// Applies `WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST` (while stripping
-/// `WS_EX_APPWINDOW`) and Windows 11 rounded corners so the overlay never steals focus
-/// or shows in the taskbar / native Windows Alt+Tab list.
-pub fn configure_non_activating_overlay(hwnd: HWND) {
-    // SAFETY: Updates extended window styles and DWM corner preference on our own overlay `HWND`.
+/// Converts logical Slint sizes (96-DPI base) into physical monitor pixels clamped to work area.
+pub fn scale_logical_to_physical(
+    width_logical: i32,
+    height_logical: i32,
+    dpi_x: u32,
+    dpi_y: u32,
+    work_width: i32,
+    work_height: i32,
+) -> (i32, i32) {
+    let sx = f64::from(dpi_x.max(96)) / 96.0;
+    let sy = f64::from(dpi_y.max(96)) / 96.0;
+    let phys_w = (f64::from(width_logical.max(1)) * sx).round() as i32;
+    let phys_h = (f64::from(height_logical.max(1)) * sy).round() as i32;
+    let max_w = (work_width - 32).max(320);
+    let max_h = (work_height - 32).max(200);
+    (phys_w.min(max_w), phys_h.min(max_h))
+}
+
+/// Explicitly removes `hwnd` from the Windows taskbar switcher via `ITaskbarList::DeleteTab`.
+pub fn remove_from_taskbar(hwnd: HWND) {
+    // SAFETY: Best-effort STA COM init (S_OK, S_FALSE, or RPC_E_CHANGED_MODE) + ITaskbarList::DeleteTab.
     unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        if let Ok(tb) =
+            CoCreateInstance::<_, ITaskbarList>(&TaskbarList, None, CLSCTX_INPROC_SERVER)
+            && tb.HrInit().is_ok()
+        {
+            let _ = tb.DeleteTab(hwnd);
+        }
+    }
+}
+
+/// Applies `WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST` (hiding first so Explorer drops
+/// any taskbar tab button immediately, then removing via `ITaskbarList`) and Win11 rounded corners.
+pub fn configure_non_activating_overlay(hwnd: HWND) {
+    // SAFETY: Hides window before updating `GWL_EXSTYLE` so Explorer removes its taskbar button cleanly.
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_HIDE);
         let current = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
         let updated = (current & !(WS_EX_APPWINDOW.0 as isize))
             | (WS_EX_NOACTIVATE.0 as isize)
@@ -106,10 +145,70 @@ pub fn configure_non_activating_overlay(hwnd: HWND) {
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
         );
     }
+    remove_from_taskbar(hwnd);
 }
 
-/// Displays the pre-warmed overlay centered on the cursor's active monitor and returns QPC ms.
-pub fn show_overlay_on_active_monitor(hwnd: HWND, width_px: i32, height_px: i32) -> f64 {
+/// Assigns an RGBA icon bitmap as the Win32 `WM_SETICON` (`ICON_BIG` & `ICON_SMALL`) for `hwnd`.
+pub fn set_window_icon_rgba(hwnd: HWND, rgba: &[u8], width: u32, height: u32) {
+    let expected = (width as usize)
+        .saturating_mul(height as usize)
+        .saturating_mul(4);
+    if width == 0 || height == 0 || rgba.len() != expected {
+        return;
+    }
+    let mut bgra = Vec::with_capacity(rgba.len());
+    for &[r, g, b, a] in rgba.as_chunks::<4>().0 {
+        bgra.extend_from_slice(&[b, g, r, a]);
+    }
+
+    // SAFETY: Creates temporary GDI color/mask bitmaps, builds an HICON copied to `WM_SETICON`,
+    // and frees the temporary bitmaps immediately. The HICON stays valid for the window lifetime.
+    unsafe {
+        let color_bmp = CreateBitmap(
+            width as i32,
+            height as i32,
+            1,
+            32,
+            Some(bgra.as_ptr().cast()),
+        );
+        if color_bmp.is_invalid() {
+            return;
+        }
+        let mask_bmp = CreateBitmap(width as i32, height as i32, 1, 1, None);
+        if mask_bmp.is_invalid() {
+            let _ = DeleteObject(HGDIOBJ(color_bmp.0));
+            return;
+        }
+        let icon_info = ICONINFO {
+            fIcon: BOOL(1),
+            xHotspot: 0,
+            yHotspot: 0,
+            hbmMask: mask_bmp,
+            hbmColor: color_bmp,
+        };
+        let icon_res = CreateIconIndirect(&raw const icon_info);
+        let _ = DeleteObject(HGDIOBJ(color_bmp.0));
+        let _ = DeleteObject(HGDIOBJ(mask_bmp.0));
+        if let Ok(hicon) = icon_res {
+            let lparam = windows::Win32::Foundation::LPARAM(hicon.0 as isize);
+            let _ = SendMessageW(
+                hwnd,
+                WM_SETICON,
+                Some(windows::Win32::Foundation::WPARAM(ICON_BIG as usize)),
+                Some(lparam),
+            );
+            let _ = SendMessageW(
+                hwnd,
+                WM_SETICON,
+                Some(windows::Win32::Foundation::WPARAM(ICON_SMALL as usize)),
+                Some(lparam),
+            );
+        }
+    }
+}
+
+/// Displays the pre-warmed overlay centered and DPI-scaled on the cursor's active monitor and returns QPC ms.
+pub fn show_overlay_on_active_monitor(hwnd: HWND, width_logical: i32, height_logical: i32) -> f64 {
     let mut freq = 0i64;
     let mut start = 0i64;
     // SAFETY: Queries monotonic high-resolution performance counter.
@@ -130,13 +229,34 @@ pub fn show_overlay_on_active_monitor(hwnd: HWND, width_px: i32, height_px: i32)
         ..Default::default()
     };
 
-    let (x, y) = if unsafe { GetMonitorInfoW(hmon, &mut mon_info) }.as_bool() {
+    let (dpi_x, dpi_y) = {
+        let mut dx = 0u32;
+        let mut dy = 0u32;
+        // SAFETY: Queries effective monitor DPI under Per-Monitor Aware V2.
+        if unsafe { GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &raw mut dx, &raw mut dy) }.is_ok()
+            && dx >= 96
+        {
+            (dx, dy)
+        } else {
+            // SAFETY: Fallback to window DPI.
+            let win_dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
+            (win_dpi, win_dpi)
+        }
+    };
+
+    let (x, y, phys_w, phys_h) = if unsafe { GetMonitorInfoW(hmon, &mut mon_info) }.as_bool() {
         let work = mon_info.rcWork;
-        let cx = work.left + ((work.right - work.left - width_px) / 2);
-        let cy = work.top + ((work.bottom - work.top - height_px) / 2);
-        (cx, cy)
+        let work_w = work.right - work.left;
+        let work_h = work.bottom - work.top;
+        let (pw, ph) =
+            scale_logical_to_physical(width_logical, height_logical, dpi_x, dpi_y, work_w, work_h);
+        let cx = work.left + ((work_w - pw) / 2);
+        let cy = work.top + ((work_h - ph) / 2);
+        (cx, cy, pw, ph)
     } else {
-        (200, 160)
+        let (pw, ph) =
+            scale_logical_to_physical(width_logical, height_logical, dpi_x, dpi_y, 1920, 1080);
+        (200, 160, pw, ph)
     };
 
     // SAFETY: Shows pre-warmed window topmost without stealing activation (`SWP_NOACTIVATE`)
@@ -147,16 +267,27 @@ pub fn show_overlay_on_active_monitor(hwnd: HWND, width_px: i32, height_px: i32)
             | (WS_EX_TOOLWINDOW.0 as isize)
             | (WS_EX_TOPMOST.0 as isize);
         if (current & required) != required || (current & (WS_EX_APPWINDOW.0 as isize)) != 0 {
+            let _ = ShowWindow(hwnd, SW_HIDE);
             let updated = (current & !(WS_EX_APPWINDOW.0 as isize)) | required;
             let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, updated);
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+            remove_from_taskbar(hwnd);
         }
         let _ = SetWindowPos(
             hwnd,
             Some(HWND_TOPMOST),
             x,
             y,
-            width_px,
-            height_px,
+            phys_w,
+            phys_h,
             SWP_NOACTIVATE | SWP_SHOWWINDOW,
         );
     }
@@ -304,4 +435,28 @@ pub fn create_kill_on_close_job(child: &std::process::Child) -> Option<ChildJobG
         return None;
     }
     Some(ChildJobGuard(job))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::scale_logical_to_physical;
+
+    #[test]
+    fn scale_logical_to_physical_matches_150pct_and_clamps_small_screens() {
+        // ASUS-TUF: 2560x1600 @ 150% DPI (144)
+        assert_eq!(
+            scale_logical_to_physical(920, 458, 144, 144, 2560, 1552),
+            (1380, 687)
+        );
+        // USER-PC: 1920x1080 @ 100% DPI (96)
+        assert_eq!(
+            scale_logical_to_physical(920, 458, 96, 96, 1920, 1040),
+            (920, 458)
+        );
+        // Small work area clamps cleanly inside 32 px margin
+        assert_eq!(
+            scale_logical_to_physical(920, 458, 192, 192, 1280, 720),
+            (1248, 688)
+        );
+    }
 }

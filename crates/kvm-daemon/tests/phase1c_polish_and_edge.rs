@@ -398,6 +398,8 @@ async fn local_ipc_serves_config_monitors_clipboard_and_manual_peer_roundtrip() 
                     network_profile: "Private".into(),
                     dpi_scaling_enabled: false,
                     mouse_sensitivity_pct: 100,
+                    p2p_enabled: false,
+                    p2p_active: false,
                 }),
                 IpcRequest::SetClipboardEnabled { enabled } => {
                     clipboard_enabled = enabled;
@@ -410,6 +412,8 @@ async fn local_ipc_serves_config_monitors_clipboard_and_manual_peer_roundtrip() 
                         network_profile: "Private".into(),
                         dpi_scaling_enabled: false,
                         mouse_sensitivity_pct: 100,
+                        p2p_enabled: false,
+                        p2p_active: false,
                     })
                 }
                 IpcRequest::ListMonitors => IpcResponse::Monitors {
@@ -634,6 +638,12 @@ async fn setup_center_ipc_roundtrips_state_connect_pairing_and_disconnect() {
                         links: vec![],
                         last_error: None,
                         diagnostics: DiagnosticsSnapshot::default(),
+                        p2p_local_supported: false,
+                        p2p_remote_supported: false,
+                        p2p_enabled: false,
+                        p2p_active: false,
+                        p2p_connecting: false,
+                        p2p_status_text: String::new(),
                     }))
                 }
                 IpcRequest::ConnectPeer { endpoint } => {

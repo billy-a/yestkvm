@@ -433,6 +433,13 @@ where
                         "mouse: auto_dpi={} sensitivity={}%",
                         snap.dpi_scaling_enabled, snap.mouse_sensitivity_pct
                     );
+                    println!(
+                        "p2p: local={} remote={} active={} ({})",
+                        snap.p2p_local_supported,
+                        snap.p2p_remote_supported,
+                        snap.p2p_active,
+                        snap.p2p_status_text
+                    );
                     0
                 }
                 Ok(other) => {

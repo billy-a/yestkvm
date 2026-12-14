@@ -2866,6 +2866,7 @@ name = "kvm-daemon"
 version = "0.1.0"
 dependencies = [
  "flume",
+ "getrandom 0.4.4",
  "kvm-core",
  "kvm-discovery",
  "kvm-input-capture",

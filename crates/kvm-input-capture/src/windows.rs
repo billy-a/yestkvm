@@ -14,10 +14,12 @@ use kvm_core::LockFreeDeltaCoalescer;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 use std::thread::JoinHandle;
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{
-    GetCurrentThread, GetCurrentThreadId, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+    AVRT_PRIORITY_CRITICAL, AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW,
+    AvSetMmThreadPriority, GetCurrentThread, GetCurrentThreadId, SetThreadPriority,
+    THREAD_PRIORITY_HIGHEST,
 };
 use windows::Win32::UI::Input::{
     GetRawInputData, HRAWINPUT, MOUSE_MOVE_ABSOLUTE, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER,
@@ -311,11 +313,30 @@ fn run_win32_loop(
     // SAFETY: Reads OS thread ID for `PostThreadMessageW(WM_QUIT)`.
     let tid = unsafe { GetCurrentThreadId() };
     thread_id_out.store(tid, Ordering::Release);
-    // Elevate hook thread so Windows never delays `WH_KEYBOARD_LL` or Raw Input on busy CPUs.
-    // SAFETY: `GetCurrentThread` returns a valid pseudo-handle for this dedicated OS thread.
-    unsafe {
-        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    // Elevate hook thread and register with Windows MMCSS (`Games` / Critical) so scheduler
+    // delivers raw input and keyboard hooks with minimum possible OS wakeup jitter.
+    struct MmcssGuard(Option<HANDLE>);
+    impl Drop for MmcssGuard {
+        fn drop(&mut self) {
+            if let Some(handle) = self.0.take() {
+                // SAFETY: `handle` was returned by `AvSetMmThreadCharacteristicsW`.
+                unsafe {
+                    let _ = AvRevertMmThreadCharacteristics(handle);
+                }
+            }
+        }
     }
+    // SAFETY: `GetCurrentThread` is valid for this dedicated hook thread; MMCSS registration is RAII-guarded.
+    let _mmcss_guard = unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+        let mut task_idx = 0u32;
+        if let Ok(avrt) = AvSetMmThreadCharacteristicsW(w!("Games"), &mut task_idx) {
+            let _ = AvSetMmThreadPriority(avrt, AVRT_PRIORITY_CRITICAL);
+            MmcssGuard(Some(avrt))
+        } else {
+            MmcssGuard(None)
+        }
+    };
     let _ = init_tx.send(Ok(()));
 
     let mut msg = MSG::default();

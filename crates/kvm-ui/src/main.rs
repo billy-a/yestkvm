@@ -36,6 +36,8 @@ enum UiCommand {
         dpi_scaling_enabled: bool,
         sensitivity_pct: u16,
     },
+    SetDirectP2p(bool),
+    ScanDirectLink,
     ConnectPeer(String),
     DisconnectPeer,
     RespondPairing {
@@ -69,6 +71,7 @@ struct UiCache {
     banner_expires_at: Option<std::time::Instant>,
     desired_tray: (TrayStatus, String),
     desired_checks: (bool, bool, bool),
+    desired_p2p: (bool, bool),
 }
 
 impl Default for UiCache {
@@ -93,6 +96,7 @@ impl Default for UiCache {
                 "yestkvm — Standby (Click to Show/Hide)".into(),
             ),
             desired_checks: (true, true, false),
+            desired_p2p: (false, false),
         }
     }
 }
@@ -514,6 +518,10 @@ fn apply_setup_snapshot(
         snap.clipboard_enabled,
         snap.dpi_scaling_enabled,
     );
+    let can_p2p =
+        has_peer && snap.p2p_local_supported && snap.p2p_remote_supported && !snap.p2p_connecting;
+    let p2p_checked = snap.p2p_active || snap.p2p_enabled;
+    cache.desired_p2p = (can_p2p, p2p_checked);
 
     s.set_version_text(format!("v{VERSION}").into());
     s.set_status_text(snap.connection_status.as_str().into());
@@ -528,6 +536,12 @@ fn apply_setup_snapshot(
     s.set_unified_alt_tab(snap.unified_alt_tab);
     s.set_dpi_scaling_enabled(snap.dpi_scaling_enabled);
     s.set_mouse_sensitivity_pct(i32::from(snap.mouse_sensitivity_pct));
+    s.set_p2p_local_supported(snap.p2p_local_supported);
+    s.set_p2p_remote_supported(snap.p2p_remote_supported);
+    s.set_p2p_enabled(snap.p2p_enabled);
+    s.set_p2p_active(snap.p2p_active);
+    s.set_p2p_connecting(snap.p2p_connecting);
+    s.set_p2p_status_text(snap.p2p_status_text.as_str().into());
     s.set_has_connected_peer(has_peer);
 
     s.set_diag_rtt_text(rtt_text.into());
@@ -878,6 +892,63 @@ async fn send_ipc_command(
                             .into(),
                         );
                     }
+                });
+            }
+        }
+        UiCommand::SetDirectP2p(enabled) => {
+            if let Ok(mut client) = IpcClient::connect(DEFAULT_IPC_ENDPOINT).await {
+                match client.request(&IpcRequest::SetDirectP2p { enabled }).await {
+                    Ok(IpcResponse::Config(cfg)) => {
+                        let weak_s = weak_settings.clone();
+                        let cache_ref = Arc::clone(cache);
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Ok(mut guard) = cache_ref.lock() {
+                                guard.desired_p2p.1 = cfg.p2p_enabled || cfg.p2p_active;
+                                guard.banner_expires_at = Some(
+                                    std::time::Instant::now() + std::time::Duration::from_secs(4),
+                                );
+                            }
+                            if let Some(s) = weak_s.upgrade() {
+                                s.set_p2p_enabled(cfg.p2p_enabled);
+                                s.set_p2p_active(cfg.p2p_active);
+                                s.set_banner_is_error(false);
+                                s.set_banner_message(
+                                    if enabled {
+                                        "Starting private Wi-Fi Direct P2P link..."
+                                    } else {
+                                        "Switching back to LAN connection..."
+                                    }
+                                    .into(),
+                                );
+                            }
+                        });
+                    }
+                    Ok(IpcResponse::Error(err)) => {
+                        set_settings_banner(weak_settings, cache, err, true);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        UiCommand::ScanDirectLink => {
+            if let Ok(mut client) = IpcClient::connect(DEFAULT_IPC_ENDPOINT).await
+                && let Ok(IpcResponse::SetupState(snap)) =
+                    client.request(&IpcRequest::ScanDirectLink).await
+            {
+                let weak_s = weak_settings.clone();
+                let cache_ref = Arc::clone(cache);
+                let vis_ref = Arc::clone(settings_visible);
+                let _ = slint::invoke_from_event_loop(move || {
+                    let Some(s) = weak_s.upgrade() else { return };
+                    let mut guard = cache_ref.lock().expect("ui cache mutex");
+                    apply_setup_snapshot(&s, &snap, &mut guard, &vis_ref);
+                    drop(guard);
+                    set_settings_banner(
+                        &weak_s,
+                        &cache_ref,
+                        format!("Wi-Fi Direct scan: {}", snap.p2p_status_text),
+                        !snap.p2p_local_supported,
+                    );
                 });
             }
         }
@@ -1252,6 +1323,8 @@ fn main() {
     #[cfg(target_os = "windows")]
     if let Some(hwnd) = win32_overlay::extract_hwnd(settings.window()) {
         win32_overlay::apply_dark_titlebar(hwnd);
+        let icon_rgba = tray::generate_tray_icon_rgba(32);
+        win32_overlay::set_window_icon_rgba(hwnd, &icon_rgba, 32, 32);
     }
 
     // Pre-warm hidden overlay window off-screen so Alt+Tab popups render in <16 ms with zero flash.
@@ -1534,6 +1607,21 @@ fn main() {
         }
     });
 
+    settings.on_toggle_direct_p2p({
+        let tx = cmd_tx.clone();
+        move |enabled| {
+            let _ = tx.send(UiCommand::SetDirectP2p(enabled));
+            let _ = tx.send(UiCommand::RefreshSetupState);
+        }
+    });
+
+    settings.on_scan_direct_link({
+        let tx = cmd_tx.clone();
+        move || {
+            let _ = tx.send(UiCommand::ScanDirectLink);
+        }
+    });
+
     settings.on_connect_peer({
         let tx = cmd_tx.clone();
         move |endpoint| {
@@ -1719,6 +1807,7 @@ fn main() {
                         guard.desired_checks.1,
                         guard.desired_checks.2,
                     );
+                    handle.sync_p2p(guard.desired_p2p.0, guard.desired_p2p.1);
                 }
                 while let Some(action) = handle.poll_action() {
                     match action {
@@ -1794,6 +1883,13 @@ fn main() {
                                 dpi_scaling_enabled: enabled,
                                 sensitivity_pct,
                             });
+                            let _ = tx.send(UiCommand::RefreshSetupState);
+                        }
+                        TrayAction::SetDirectP2p(enabled) => {
+                            if let Ok(mut guard) = cache_ref.lock() {
+                                guard.desired_p2p.1 = enabled;
+                            }
+                            let _ = tx.send(UiCommand::SetDirectP2p(enabled));
                             let _ = tx.send(UiCommand::RefreshSetupState);
                         }
                         TrayAction::Quit => {

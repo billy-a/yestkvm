@@ -31,6 +31,7 @@ pub enum TrayAction {
     SetUnifiedAltTab(bool),
     SetClipboard(bool),
     SetAutoDpi(bool),
+    SetDirectP2p(bool),
     Quit,
 }
 
@@ -43,9 +44,11 @@ pub struct TrayHandle {
     unified_item: CheckMenuItem,
     clipboard_item: CheckMenuItem,
     auto_dpi_item: CheckMenuItem,
+    p2p_item: CheckMenuItem,
     quit_id: MenuId,
     last_status: std::cell::Cell<TrayStatus>,
     last_checks: std::cell::Cell<(bool, bool, bool)>,
+    last_p2p: std::cell::Cell<(bool, bool)>,
 }
 
 /// Generates a crisp `size x size` RGBA tray badge tinted by [`TrayStatus`].
@@ -104,6 +107,7 @@ impl TrayHandle {
         let unified_item = CheckMenuItem::new("Unified Alt+Tab", true, true, None);
         let clipboard_item = CheckMenuItem::new("Shared Clipboard", true, true, None);
         let auto_dpi_item = CheckMenuItem::new("Auto DPI Mouse Scaling", true, false, None);
+        let p2p_item = CheckMenuItem::new("Direct P2P Link (Wi-Fi Direct)", false, false, None);
         let quit = MenuItem::new("Quit yestkvm", true, None);
 
         let open_settings_id = open_settings.id().clone();
@@ -120,6 +124,7 @@ impl TrayHandle {
             &unified_item,
             &clipboard_item,
             &auto_dpi_item,
+            &p2p_item,
             &PredefinedMenuItem::separator(),
             &quit,
         ])
@@ -141,9 +146,11 @@ impl TrayHandle {
             unified_item,
             clipboard_item,
             auto_dpi_item,
+            p2p_item,
             quit_id,
             last_status: std::cell::Cell::new(TrayStatus::Standby),
             last_checks: std::cell::Cell::new((true, true, false)),
+            last_p2p: std::cell::Cell::new((false, false)),
         })
     }
 
@@ -174,6 +181,17 @@ impl TrayHandle {
         self.unified_item.set_checked(unified_alt_tab);
         self.clipboard_item.set_checked(clipboard_enabled);
         self.auto_dpi_item.set_checked(dpi_scaling_enabled);
+    }
+
+    /// Enables/disables and checks the Direct P2P menu item based on dual-PC hardware support.
+    pub fn sync_p2p(&self, can_toggle: bool, checked: bool) {
+        let next = (can_toggle, checked);
+        if self.last_p2p.get() == next {
+            return;
+        }
+        self.last_p2p.set(next);
+        self.p2p_item.set_enabled(can_toggle);
+        self.p2p_item.set_checked(checked);
     }
 
     /// Polls pending tray clicks and menu selections without blocking the Slint UI loop.
@@ -223,6 +241,12 @@ impl TrayHandle {
                 cur.2 = checked;
                 self.last_checks.set(cur);
                 return Some(TrayAction::SetAutoDpi(checked));
+            }
+            if event.id == *self.p2p_item.id() {
+                let checked = self.p2p_item.is_checked();
+                let cur = self.last_p2p.get();
+                self.last_p2p.set((cur.0, checked));
+                return Some(TrayAction::SetDirectP2p(checked));
             }
             if event.id == self.quit_id {
                 return Some(TrayAction::Quit);

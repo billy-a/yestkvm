@@ -1,3 +1,7 @@
+use crate::p2p::{
+    DirectLinkCapability, DirectP2pEndpoints, DirectP2pManager, format_p2p_status_summary,
+    generate_p2p_pin, is_p2p_ip, probe_local_p2p_capability,
+};
 use crate::{
     ClipboardPayload, ClipboardSyncEngine, MockClipboardProvider, SessionCoordinator,
     UnifiedSwitcherEngine, encode_icon_blob, encode_thumbnail_blob,
@@ -22,8 +26,8 @@ use kvm_ipc::{
     SetupStateSnapshot,
 };
 use kvm_proto::{
-    FocusOutcome, HybridConfig, HybridListener, HybridSession, IconCache, PeerAuthPolicy,
-    TransportSession,
+    ControlMessage, FocusOutcome, HybridConfig, HybridListener, HybridSession, IconCache,
+    PeerAuthPolicy, TransportSession,
 };
 use kvm_window_mgr::mock::MockWindowManager;
 use kvm_window_mgr::{FocusResult, WindowManager};
@@ -184,9 +188,72 @@ impl Drop for HighPriorityGuard {
 }
 
 #[cfg(target_os = "windows")]
+struct PowerThrottlingGuard(bool);
+
+#[cfg(target_os = "windows")]
+impl PowerThrottlingGuard {
+    fn new() -> Self {
+        use std::ffi::c_void;
+        use windows::Win32::System::Threading::{
+            GetCurrentProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+            PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, PROCESS_POWER_THROTTLING_STATE,
+            ProcessPowerThrottling, SetProcessInformation,
+        };
+        let state = PROCESS_POWER_THROTTLING_STATE {
+            Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED
+                | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+            StateMask: 0,
+        };
+        // SAFETY: Opts windowless daemon out of Windows 11 EcoQoS Efficiency Mode and timer
+        // resolution throttling during active KVM sessions.
+        let ok = unsafe {
+            SetProcessInformation(
+                GetCurrentProcess(),
+                ProcessPowerThrottling,
+                (&raw const state).cast::<c_void>(),
+                std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+            )
+        }
+        .is_ok();
+        Self(ok)
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for PowerThrottlingGuard {
+    fn drop(&mut self) {
+        if !self.0 {
+            return;
+        }
+        use std::ffi::c_void;
+        use windows::Win32::System::Threading::{
+            GetCurrentProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            PROCESS_POWER_THROTTLING_STATE, ProcessPowerThrottling, SetProcessInformation,
+        };
+        let reset = PROCESS_POWER_THROTTLING_STATE {
+            Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: 0,
+            StateMask: 0,
+        };
+        // SAFETY: Restores default Windows process power management when session disconnects.
+        unsafe {
+            let _ = SetProcessInformation(
+                GetCurrentProcess(),
+                ProcessPowerThrottling,
+                (&raw const reset).cast::<c_void>(),
+                std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+            );
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
 struct WifiLowLatencyGuard {
     handle: windows::Win32::Foundation::HANDLE,
-    guids: Vec<windows::core::GUID>,
+    streaming_guids: Vec<windows::core::GUID>,
+    bg_scan_guids: Vec<windows::core::GUID>,
 }
 
 #[cfg(target_os = "windows")]
@@ -196,7 +263,8 @@ impl WifiLowLatencyGuard {
         use windows::Win32::Foundation::HANDLE;
         use windows::Win32::NetworkManagement::WiFi::{
             WLAN_INTERFACE_INFO_LIST, WlanCloseHandle, WlanEnumInterfaces, WlanFreeMemory,
-            WlanOpenHandle, WlanSetInterface, wlan_intf_opcode_media_streaming_mode,
+            WlanOpenHandle, WlanSetInterface, wlan_intf_opcode_background_scan_enabled,
+            wlan_intf_opcode_media_streaming_mode,
         };
 
         let mut handle = HANDLE::default();
@@ -206,14 +274,16 @@ impl WifiLowLatencyGuard {
         if open_res != 0 || handle.is_invalid() {
             return Self {
                 handle: HANDLE::default(),
-                guids: Vec::new(),
+                streaming_guids: Vec::new(),
+                bg_scan_guids: Vec::new(),
             };
         }
 
         let mut list_ptr: *mut WLAN_INTERFACE_INFO_LIST = std::ptr::null_mut();
         // SAFETY: `handle` is open; `list_ptr` is freed via `WlanFreeMemory` below.
         let enum_res = unsafe { WlanEnumInterfaces(handle, None, &raw mut list_ptr) };
-        let mut guids = Vec::new();
+        let mut streaming_guids = Vec::new();
+        let mut bg_scan_guids = Vec::new();
         if enum_res == 0 && !list_ptr.is_null() {
             // SAFETY: `list_ptr` points to a valid `WLAN_INTERFACE_INFO_LIST` with `dwNumberOfItems` entries.
             let infos = unsafe {
@@ -221,6 +291,7 @@ impl WifiLowLatencyGuard {
                 std::slice::from_raw_parts((*list_ptr).InterfaceInfo.as_ptr(), count)
             };
             let enable: u32 = 1;
+            let disable: u32 = 0;
             for info in infos {
                 let guid = info.InterfaceGuid;
                 // SAFETY: `handle` is open and `enable` is a 4-byte boolean (`BOOL`) as required by opcode.
@@ -235,7 +306,22 @@ impl WifiLowLatencyGuard {
                     )
                 };
                 if set_res == 0 {
-                    guids.push(guid);
+                    streaming_guids.push(guid);
+                }
+                // Best-effort disable background SSID scanning during active session to eliminate
+                // periodic 100 ms radio off-channel stalls while keeping current connection intact.
+                let bg_res = unsafe {
+                    WlanSetInterface(
+                        handle,
+                        &raw const guid,
+                        wlan_intf_opcode_background_scan_enabled,
+                        std::mem::size_of::<u32>() as u32,
+                        (&raw const disable).cast::<c_void>(),
+                        None,
+                    )
+                };
+                if bg_res == 0 {
+                    bg_scan_guids.push(guid);
                 }
             }
             // SAFETY: `list_ptr` was allocated by `WlanEnumInterfaces`.
@@ -244,22 +330,28 @@ impl WifiLowLatencyGuard {
             }
         }
 
-        if guids.is_empty() {
+        if streaming_guids.is_empty() && bg_scan_guids.is_empty() {
             // SAFETY: Nothing enabled; close the WLAN handle immediately.
             unsafe {
                 let _ = WlanCloseHandle(handle, None);
             }
             return Self {
                 handle: HANDLE::default(),
-                guids,
+                streaming_guids,
+                bg_scan_guids,
             };
         }
 
         tracing::info!(
-            interfaces = guids.len(),
-            "enabled Windows WLAN Media Streaming Mode (reduced Wi-Fi background scan jitter)"
+            streaming_interfaces = streaming_guids.len(),
+            bg_scan_suppressed = bg_scan_guids.len(),
+            "enabled Windows WLAN Media Streaming Mode & background scan suppression"
         );
-        Self { handle, guids }
+        Self {
+            handle,
+            streaming_guids,
+            bg_scan_guids,
+        }
     }
 }
 
@@ -271,10 +363,12 @@ impl Drop for WifiLowLatencyGuard {
         }
         use std::ffi::c_void;
         use windows::Win32::NetworkManagement::WiFi::{
-            WlanCloseHandle, WlanSetInterface, wlan_intf_opcode_media_streaming_mode,
+            WlanCloseHandle, WlanSetInterface, wlan_intf_opcode_background_scan_enabled,
+            wlan_intf_opcode_media_streaming_mode,
         };
         let disable: u32 = 0;
-        for guid in &self.guids {
+        let enable: u32 = 1;
+        for guid in &self.streaming_guids {
             // SAFETY: Restores normal power/scan behavior and closes our `WlanOpenHandle`.
             unsafe {
                 let _ = WlanSetInterface(
@@ -283,6 +377,19 @@ impl Drop for WifiLowLatencyGuard {
                     wlan_intf_opcode_media_streaming_mode,
                     std::mem::size_of::<u32>() as u32,
                     (&raw const disable).cast::<c_void>(),
+                    None,
+                );
+            }
+        }
+        for guid in &self.bg_scan_guids {
+            // SAFETY: Re-enables background scanning only on interfaces where we disabled it.
+            unsafe {
+                let _ = WlanSetInterface(
+                    self.handle,
+                    guid,
+                    wlan_intf_opcode_background_scan_enabled,
+                    std::mem::size_of::<u32>() as u32,
+                    (&raw const enable).cast::<c_void>(),
                     None,
                 );
             }
@@ -725,10 +832,27 @@ enum DaemonCommand {
     ProbeLatency,
     PanicReclaim,
     Disconnect,
+    ResyncP2pCapability,
+    SetDirectP2p {
+        enabled: bool,
+    },
 }
 
 enum StandbyCommand {
     Connect(SocketAddr),
+}
+
+enum SessionExitReason {
+    Disconnected,
+    SwitchToDirectP2p {
+        local_ip: Ipv4Addr,
+        remote_addr: SocketAddr,
+        is_client: bool,
+    },
+    SwitchToLan {
+        lan_addr: SocketAddr,
+        is_client: bool,
+    },
 }
 
 struct PendingPairingState {
@@ -759,7 +883,12 @@ struct IpcSnapshotState {
     ephemeral: bool,
     standby_image_cache: ImageCacheMap,
     last_connected_addr: Option<SocketAddr>,
+    saved_lan_addr: Option<SocketAddr>,
     user_disconnected: bool,
+    p2p_local_cap: DirectLinkCapability,
+    p2p_remote_cap: Option<DirectLinkCapability>,
+    p2p_connecting: bool,
+    p2p_status_text: String,
     cmd_tx: Option<mpsc::Sender<DaemonCommand>>,
     standby_tx: Option<mpsc::Sender<StandbyCommand>>,
 }
@@ -771,7 +900,10 @@ impl IpcSnapshotState {
         config: DaemonConfigSummary,
         preferred_edge: Option<ScreenEdge>,
         ephemeral: bool,
+        p2p_local_cap: DirectLinkCapability,
     ) -> Self {
+        let p2p_status_text =
+            format_p2p_status_summary(false, &p2p_local_cap, None, config.p2p_active, false, None);
         Self {
             local_peer_id,
             local_addresses,
@@ -792,10 +924,30 @@ impl IpcSnapshotState {
             ephemeral,
             standby_image_cache: Arc::new(Mutex::new(HashMap::new())),
             last_connected_addr: None,
+            saved_lan_addr: None,
             user_disconnected: false,
+            p2p_local_cap,
+            p2p_remote_cap: None,
+            p2p_connecting: false,
+            p2p_status_text,
             cmd_tx: None,
             standby_tx: None,
         }
+    }
+
+    fn refresh_p2p_status(&mut self) {
+        let active_ep = self
+            .config
+            .p2p_active
+            .then_some(self.diagnostics.remote_endpoint.as_str());
+        self.p2p_status_text = format_p2p_status_summary(
+            self.connected_peer.is_some(),
+            &self.p2p_local_cap,
+            self.p2p_remote_cap.as_ref(),
+            self.config.p2p_active,
+            self.p2p_connecting,
+            active_ep,
+        );
     }
 }
 
@@ -886,6 +1038,12 @@ fn build_setup_state(state: &IpcSnapshotState, store: &dyn SecretStore) -> Setup
         links: state.links.clone(),
         last_error: state.last_error.clone(),
         diagnostics: state.diagnostics.clone(),
+        p2p_local_supported: state.p2p_local_cap.supported,
+        p2p_remote_supported: state.p2p_remote_cap.as_ref().is_some_and(|c| c.supported),
+        p2p_enabled: state.config.p2p_enabled,
+        p2p_active: state.config.p2p_active,
+        p2p_connecting: state.p2p_connecting,
+        p2p_status_text: state.p2p_status_text.clone(),
     }
 }
 
@@ -1204,6 +1362,114 @@ fn spawn_local_ipc_server(
                                         }
                                     }
                                     let _ = conn.send(&IpcResponse::Config(cfg)).await;
+                                }
+                                Ok(IpcRequest::SetDirectP2p { enabled }) => {
+                                    enum P2pReqAction {
+                                        Reject(String),
+                                        Noop(DaemonConfigSummary),
+                                        Dispatch(mpsc::Sender<DaemonCommand>, DaemonConfigSummary),
+                                    }
+                                    let action = {
+                                        let mut guard =
+                                            state_ref.lock().expect("ipc snapshot mutex");
+                                        if enabled {
+                                            if guard.cmd_tx.is_none() {
+                                                P2pReqAction::Reject(
+                                                    "Connect to a peer PC first before enabling Direct P2P.".into(),
+                                                )
+                                            } else if !guard.p2p_local_cap.supported {
+                                                P2pReqAction::Reject(format!(
+                                                    "This PC does not support Wi-Fi Direct P2P ({}).",
+                                                    guard.p2p_local_cap.reason
+                                                ))
+                                            } else if !guard
+                                                .p2p_remote_cap
+                                                .as_ref()
+                                                .is_some_and(|c| c.supported)
+                                            {
+                                                let why = guard
+                                                    .p2p_remote_cap
+                                                    .as_ref()
+                                                    .map(|c| c.reason.as_str())
+                                                    .unwrap_or("peer scan pending");
+                                                P2pReqAction::Reject(format!(
+                                                    "Target PC does not support Wi-Fi Direct P2P ({why})."
+                                                ))
+                                            } else if guard.config.p2p_active
+                                                || guard.p2p_connecting
+                                            {
+                                                P2pReqAction::Noop(guard.config.clone())
+                                            } else {
+                                                guard.config.p2p_enabled = true;
+                                                guard.p2p_connecting = true;
+                                                guard.last_error = None;
+                                                guard.refresh_p2p_status();
+                                                P2pReqAction::Dispatch(
+                                                    guard.cmd_tx.clone().expect("checked"),
+                                                    guard.config.clone(),
+                                                )
+                                            }
+                                        } else if let Some(tx) = guard.cmd_tx.clone() {
+                                            guard.config.p2p_enabled = false;
+                                            guard.p2p_connecting = false;
+                                            guard.refresh_p2p_status();
+                                            P2pReqAction::Dispatch(tx, guard.config.clone())
+                                        } else {
+                                            guard.config.p2p_enabled = false;
+                                            guard.config.p2p_active = false;
+                                            guard.p2p_connecting = false;
+                                            guard.refresh_p2p_status();
+                                            P2pReqAction::Noop(guard.config.clone())
+                                        }
+                                    };
+                                    match action {
+                                        P2pReqAction::Reject(msg) => {
+                                            let _ = conn.send(&IpcResponse::Error(msg)).await;
+                                        }
+                                        P2pReqAction::Noop(cfg) => {
+                                            let _ = conn.send(&IpcResponse::Config(cfg)).await;
+                                        }
+                                        P2pReqAction::Dispatch(tx, cfg) => {
+                                            let _ = tx
+                                                .send(DaemonCommand::SetDirectP2p { enabled })
+                                                .await;
+                                            let _ = conn.send(&IpcResponse::Config(cfg)).await;
+                                        }
+                                    }
+                                }
+                                Ok(IpcRequest::ScanDirectLink) => {
+                                    let display_name = {
+                                        state_ref
+                                            .lock()
+                                            .expect("ipc snapshot mutex")
+                                            .config
+                                            .display_name
+                                            .clone()
+                                    };
+                                    let probed = tokio::task::spawn_blocking(move || {
+                                        probe_local_p2p_capability(&display_name)
+                                    })
+                                    .await
+                                    .unwrap_or_default();
+                                    let cmd_tx = {
+                                        let mut guard =
+                                            state_ref.lock().expect("ipc snapshot mutex");
+                                        guard.p2p_local_cap = probed;
+                                        guard.refresh_p2p_status();
+                                        guard.cmd_tx.clone()
+                                    };
+                                    if let Some(tx) = cmd_tx {
+                                        let _ = tx.send(DaemonCommand::ResyncP2pCapability).await;
+                                    }
+                                    let snapshot = {
+                                        let guard = state_ref.lock().expect("ipc snapshot mutex");
+                                        let store_guard =
+                                            store_ref.lock().expect("secret store mutex");
+                                        build_setup_state(&guard, store_guard.as_ref())
+                                    };
+                                    let _ = conn
+                                        .send(&IpcResponse::SetupState(Box::new(snapshot)))
+                                        .await;
                                 }
                                 Ok(IpcRequest::Shutdown) => {
                                     shutdown_flag_srv.store(true, Ordering::Release);
@@ -1557,6 +1823,7 @@ async fn async_main(args: DaemonArgs, shutdown_flag: Arc<AtomicBool>, shutdown: 
     );
 
     let local_addresses = detect_local_ipv4_addrs();
+    let local_p2p_cap = probe_local_p2p_capability(&args.display_name);
     let daemon_cfg = DaemonConfigSummary {
         display_name: args.display_name.clone(),
         listen_port: args.listen_port,
@@ -1566,6 +1833,8 @@ async fn async_main(args: DaemonArgs, shutdown_flag: Arc<AtomicBool>, shutdown: 
         network_profile: format!("{profile:?}"),
         dpi_scaling_enabled: prefs.dpi_scaling_enabled,
         mouse_sensitivity_pct: prefs.mouse_sensitivity_pct.clamp(25, 300),
+        p2p_enabled: false,
+        p2p_active: false,
     };
     let mut initial_state = IpcSnapshotState::new(
         local_peer_id,
@@ -1573,6 +1842,7 @@ async fn async_main(args: DaemonArgs, shutdown_flag: Arc<AtomicBool>, shutdown: 
         daemon_cfg.clone(),
         prefs.preferred_edge,
         args.ephemeral,
+        local_p2p_cap,
     );
     if let Ok(local_mons) =
         create_platform_window_mgr(local_peer_id, &args.display_name).list_monitors()
@@ -1647,6 +1917,8 @@ async fn async_main(args: DaemonArgs, shutdown_flag: Arc<AtomicBool>, shutdown: 
         ..HybridConfig::default()
     };
 
+    let p2p_mgr = Arc::new(DirectP2pManager::new());
+
     if let Some(target_addr) = args.connect {
         let udp_bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
         let store_clone = Arc::clone(&store);
@@ -1678,7 +1950,7 @@ async fn async_main(args: DaemonArgs, shutdown_flag: Arc<AtomicBool>, shutdown: 
         .await
         {
             Ok(session) => {
-                run_active_session(
+                let _ = run_active_session(
                     session,
                     local_peer_id,
                     &args,
@@ -1686,10 +1958,12 @@ async fn async_main(args: DaemonArgs, shutdown_flag: Arc<AtomicBool>, shutdown: 
                     &overlay_tx,
                     &ipc_state,
                     &store,
+                    &p2p_mgr,
                     &shutdown_flag,
                     &shutdown,
                 )
                 .await;
+                p2p_mgr.stop().await;
             }
             Err(err) => {
                 tracing::error!(%err, %target_addr, "failed connecting to peer");
@@ -1969,8 +2243,10 @@ async fn async_main(args: DaemonArgs, shutdown_flag: Arc<AtomicBool>, shutdown: 
                 break;
             }
 
-            if let Some(session) = session_opt {
-                run_active_session(
+            let mut current_session = session_opt;
+            while let Some(session) = current_session.take() {
+                let remote_static_pub = *session.peer_id().as_bytes();
+                let exit = run_active_session(
                     session,
                     local_peer_id,
                     &args,
@@ -1978,23 +2254,182 @@ async fn async_main(args: DaemonArgs, shutdown_flag: Arc<AtomicBool>, shutdown: 
                     &overlay_tx,
                     &ipc_state,
                     &store,
+                    &p2p_mgr,
                     &shutdown_flag,
                     &shutdown,
                 )
                 .await;
 
                 if shutdown_flag.load(Ordering::Acquire) {
+                    p2p_mgr.stop().await;
                     break;
                 }
 
-                let mut guard = ipc_state.lock().expect("ipc snapshot mutex");
-                guard.pending_pairing = None;
-                guard.connection_status =
-                    "Ready — Select a discovered PC or accept an incoming request".into();
+                match exit {
+                    SessionExitReason::SwitchToDirectP2p {
+                        local_ip,
+                        remote_addr,
+                        is_client,
+                    } => {
+                        {
+                            let mut guard = ipc_state.lock().expect("ipc snapshot mutex");
+                            guard.connection_status =
+                                format!("Switching transport to Wi-Fi Direct ({remote_addr})...");
+                            guard.p2p_connecting = true;
+                            guard.refresh_p2p_status();
+                        }
+                        let next_res = if is_client {
+                            let udp_bind = SocketAddr::new(IpAddr::V4(local_ip), 0);
+                            tokio::time::timeout(
+                                Duration::from_secs(7),
+                                HybridSession::connect_pinned_bound(
+                                    Some(IpAddr::V4(local_ip)),
+                                    remote_addr,
+                                    udp_bind,
+                                    &identity.keypair,
+                                    &remote_static_pub,
+                                    &args.display_name,
+                                    config,
+                                ),
+                            )
+                            .await
+                        } else {
+                            let store_chk = Arc::clone(&store);
+                            let pinned_policy = PeerAuthPolicy::PinnedOnly(Arc::new(move |id| {
+                                PinnedPeerStore::is_pinned(
+                                    store_chk.lock().expect("secret store mutex").as_ref(),
+                                    id,
+                                )
+                                .unwrap_or(false)
+                            }));
+                            tokio::time::timeout(
+                                Duration::from_secs(8),
+                                listener.accept(pinned_policy),
+                            )
+                            .await
+                        };
+                        match next_res {
+                            Ok(Ok(next_sess)) => {
+                                current_session = Some(next_sess);
+                                continue;
+                            }
+                            Ok(Err(err)) => {
+                                tracing::warn!(%err, "Direct P2P socket handoff failed; restoring LAN");
+                            }
+                            Err(_) => {
+                                tracing::warn!(
+                                    "Direct P2P socket handoff timed out; restoring LAN"
+                                );
+                            }
+                        }
+
+                        p2p_mgr.stop().await;
+                        let lan_fallback = {
+                            let mut guard = ipc_state.lock().expect("ipc snapshot mutex");
+                            guard.config.p2p_active = false;
+                            guard.config.p2p_enabled = false;
+                            guard.p2p_connecting = false;
+                            guard.last_error = Some(
+                                "Direct Wi-Fi P2P handshake failed or blocked — restored LAN session."
+                                    .into(),
+                            );
+                            if let Some(lan) = guard.saved_lan_addr {
+                                guard.last_connected_addr = Some(lan);
+                            }
+                            guard.refresh_p2p_status();
+                            guard.saved_lan_addr
+                        };
+                        if is_client
+                            && let Some(lan) = lan_fallback
+                            && let Ok(Ok(lan_sess)) = tokio::time::timeout(
+                                Duration::from_secs(5),
+                                HybridSession::connect_pinned(
+                                    lan,
+                                    SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+                                    &identity.keypair,
+                                    &remote_static_pub,
+                                    &args.display_name,
+                                    config,
+                                ),
+                            )
+                            .await
+                        {
+                            current_session = Some(lan_sess);
+                            continue;
+                        }
+                    }
+                    SessionExitReason::SwitchToLan {
+                        lan_addr,
+                        is_client,
+                    } => {
+                        p2p_mgr.stop().await;
+                        {
+                            let mut guard = ipc_state.lock().expect("ipc snapshot mutex");
+                            guard.config.p2p_active = false;
+                            guard.config.p2p_enabled = false;
+                            guard.p2p_connecting = false;
+                            guard.last_connected_addr = Some(lan_addr);
+                            guard.connection_status =
+                                format!("Restoring LAN session ({lan_addr})...");
+                            guard.refresh_p2p_status();
+                        }
+                        let next_res = if is_client {
+                            let udp_bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
+                            tokio::time::timeout(
+                                Duration::from_secs(6),
+                                HybridSession::connect_pinned(
+                                    lan_addr,
+                                    udp_bind,
+                                    &identity.keypair,
+                                    &remote_static_pub,
+                                    &args.display_name,
+                                    config,
+                                ),
+                            )
+                            .await
+                        } else {
+                            let store_chk = Arc::clone(&store);
+                            let pinned_policy = PeerAuthPolicy::PinnedOnly(Arc::new(move |id| {
+                                PinnedPeerStore::is_pinned(
+                                    store_chk.lock().expect("secret store mutex").as_ref(),
+                                    id,
+                                )
+                                .unwrap_or(false)
+                            }));
+                            tokio::time::timeout(
+                                Duration::from_secs(6),
+                                listener.accept(pinned_policy),
+                            )
+                            .await
+                        };
+                        if let Ok(Ok(next_sess)) = next_res {
+                            current_session = Some(next_sess);
+                            continue;
+                        }
+                    }
+                    SessionExitReason::Disconnected => {
+                        p2p_mgr.stop().await;
+                        let mut guard = ipc_state.lock().expect("ipc snapshot mutex");
+                        if guard.config.p2p_active
+                            && let Some(lan) = guard.saved_lan_addr
+                        {
+                            guard.last_connected_addr = Some(lan);
+                        }
+                        guard.config.p2p_active = false;
+                        guard.config.p2p_enabled = false;
+                        guard.p2p_connecting = false;
+                        guard.p2p_remote_cap = None;
+                        guard.pending_pairing = None;
+                        guard.connection_status =
+                            "Ready — Select a discovered PC or accept an incoming request".into();
+                        guard.refresh_p2p_status();
+                    }
+                }
             }
         }
     }
 
+    p2p_mgr.stop().await;
     let _ = discovery.stop();
 }
 
@@ -2029,6 +2464,7 @@ fn sync_ipc_snapshot(
             .collect();
         guard.links = coordinator.topology().links().to_vec();
         guard.diagnostics = coordinator.diagnostics_snapshot(remote_name);
+        guard.refresh_p2p_status();
     }
 }
 
@@ -2080,6 +2516,14 @@ fn maybe_apply_preferred_edge(
     }
 }
 
+enum P2pAsyncEvent {
+    HostConnected(Result<DirectP2pEndpoints, String>),
+    ClientConnected {
+        tcp_port: u16,
+        result: Result<DirectP2pEndpoints, String>,
+    },
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_active_session(
     session: HybridSession,
@@ -2089,11 +2533,14 @@ async fn run_active_session(
     overlay_tx: &flume::Sender<OverlayIpcEvent>,
     ipc_state: &Arc<Mutex<IpcSnapshotState>>,
     store: &Arc<Mutex<Box<dyn SecretStore>>>,
+    p2p_mgr: &Arc<DirectP2pManager>,
     shutdown_flag: &Arc<AtomicBool>,
     shutdown: &Arc<Notify>,
-) {
+) -> SessionExitReason {
     #[cfg(target_os = "windows")]
     let _timer_guard = HighResTimerGuard::new(1);
+    #[cfg(target_os = "windows")]
+    let _power_guard = PowerThrottlingGuard::new();
     #[cfg(target_os = "windows")]
     let _prio_guard = HighPriorityGuard::new();
     #[cfg(target_os = "windows")]
@@ -2112,6 +2559,9 @@ async fn run_active_session(
         );
     }
 
+    let remote_ip = session.remote_udp_addr().ip();
+    let is_p2p = is_p2p_ip(remote_ip);
+
     let (cmd_tx, mut cmd_rx) = mpsc::channel::<DaemonCommand>(64);
     let (
         initial_clipboard,
@@ -2120,6 +2570,7 @@ async fn run_active_session(
         initial_sensitivity,
         preferred_edge,
         saved_links,
+        local_p2p_cap,
     ) = {
         let mut guard = ipc_state.lock().expect("ipc snapshot mutex");
         guard.cmd_tx = Some(cmd_tx);
@@ -2127,15 +2578,30 @@ async fn run_active_session(
         guard.connected_peer_name = Some(remote_name.clone());
         guard.pending_pairing = None;
         guard.last_error = None;
-        guard.connection_status = format!("Connected to {remote_name}");
-        let remote_ip = session.remote_udp_addr().ip();
+        guard.connection_status = if is_p2p {
+            format!("Connected to {remote_name} (Direct P2P)")
+        } else {
+            format!("Connected to {remote_name}")
+        };
         let port = guard
             .last_connected_addr
             .filter(|a| a.ip() == remote_ip)
             .map(|a| a.port())
             .unwrap_or(args.listen_port);
-        guard.last_connected_addr = Some(SocketAddr::new(remote_ip, port));
+        let endpoint = SocketAddr::new(remote_ip, port);
+        guard.last_connected_addr = Some(endpoint);
+        if is_p2p {
+            guard.config.p2p_active = true;
+            guard.config.p2p_enabled = true;
+        } else {
+            guard.saved_lan_addr = Some(endpoint);
+            guard.p2p_remote_cap = None;
+            guard.config.p2p_active = false;
+            guard.config.p2p_enabled = false;
+        }
+        guard.p2p_connecting = false;
         guard.user_disconnected = false;
+        guard.refresh_p2p_status();
         (
             guard.config.clipboard_enabled,
             guard.config.unified_alt_tab,
@@ -2143,6 +2609,7 @@ async fn run_active_session(
             guard.config.mouse_sensitivity_pct,
             guard.preferred_edge,
             guard.links.clone(),
+            guard.p2p_local_cap.clone(),
         )
     };
 
@@ -2160,8 +2627,17 @@ async fn run_active_session(
         initial_clipboard,
     )
     .expect("start SessionCoordinator");
+    let (p2p_ev_tx, p2p_ev_rx) = flume::unbounded::<ControlMessage>();
+    coordinator.set_p2p_event_sender(p2p_ev_tx);
     coordinator.set_unified_alt_tab(current_unified);
     coordinator.set_mouse_scale(initial_dpi_scaling, initial_sensitivity);
+
+    let _ = coordinator.send_control_message(ControlMessage::DirectLinkCapabilitySync {
+        supported: local_p2p_cap.supported,
+        adapter_name: local_p2p_cap.adapter_name,
+        device_name: local_p2p_cap.device_name,
+        reason: local_p2p_cap.reason,
+    });
 
     for link in saved_links {
         coordinator.add_monitor_link(link);
@@ -2222,7 +2698,7 @@ async fn run_active_session(
 
     let mut clipboard_tick = tokio::time::interval(Duration::from_millis(250));
     clipboard_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut edge_tick = tokio::time::interval(Duration::from_millis(16));
+    let mut edge_tick = tokio::time::interval(Duration::from_millis(4));
     edge_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut ipc_sync_tick = tokio::time::interval(Duration::from_millis(250));
     ipc_sync_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -2230,6 +2706,11 @@ async fn run_active_session(
     debounce_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut thumb_tick = tokio::time::interval(Duration::from_millis(15_000));
     thumb_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    let (p2p_async_tx, mut p2p_async_rx) = mpsc::channel::<P2pAsyncEvent>(4);
+    let mut p2p_host_ep: Option<DirectP2pEndpoints> = None;
+    let mut p2p_peer_ready = false;
+    let mut exit_reason = SessionExitReason::Disconnected;
 
     loop {
         if shutdown_flag.load(Ordering::Acquire) {
@@ -2266,8 +2747,284 @@ async fn run_active_session(
                     }
                 }
             }
+            Ok(p2p_msg) = p2p_ev_rx.recv_async() => {
+                match p2p_msg {
+                    ControlMessage::DirectLinkCapabilitySync {
+                        supported,
+                        adapter_name,
+                        device_name,
+                        reason,
+                    } => {
+                        let mut guard = ipc_state.lock().expect("ipc snapshot mutex");
+                        guard.p2p_remote_cap = Some(DirectLinkCapability {
+                            supported,
+                            adapter_name,
+                            device_name,
+                            reason,
+                        });
+                        guard.refresh_p2p_status();
+                    }
+                    ControlMessage::DirectLinkOffer {
+                        host_device_name,
+                        pin,
+                        tcp_port,
+                        udp_port: _,
+                    } => {
+                        let local_cap = {
+                            let mut guard = ipc_state.lock().expect("ipc snapshot mutex");
+                            if guard.p2p_local_cap.supported {
+                                guard.p2p_connecting = true;
+                                guard.config.p2p_enabled = true;
+                                guard.last_error = None;
+                                guard.refresh_p2p_status();
+                            }
+                            guard.p2p_local_cap.clone()
+                        };
+                        if !local_cap.supported {
+                            let _ = coordinator.send_control_message(ControlMessage::DirectLinkAnswer {
+                                accepted: false,
+                                local_p2p_ip: None,
+                                remote_p2p_ip: None,
+                                error: Some(local_cap.reason),
+                            });
+                        } else {
+                            let mgr = Arc::clone(p2p_mgr);
+                            let tx = p2p_async_tx.clone();
+                            tokio::spawn(async move {
+                                let res = tokio::time::timeout(
+                                    Duration::from_secs(15),
+                                    mgr.connect_client(host_device_name, pin),
+                                )
+                                .await
+                                .unwrap_or_else(|_| {
+                                    Err("Wi-Fi Direct discovery/pairing timed out".into())
+                                });
+                                let _ = tx
+                                    .send(P2pAsyncEvent::ClientConnected {
+                                        tcp_port,
+                                        result: res,
+                                    })
+                                    .await;
+                            });
+                        }
+                    }
+                    ControlMessage::DirectLinkAnswer {
+                        accepted,
+                        local_p2p_ip,
+                        remote_p2p_ip,
+                        error,
+                    } => {
+                        if !accepted {
+                            p2p_mgr.stop().await;
+                            p2p_host_ep = None;
+                            p2p_peer_ready = false;
+                            let mut guard = ipc_state.lock().expect("ipc snapshot mutex");
+                            guard.config.p2p_enabled = false;
+                            guard.config.p2p_active = false;
+                            guard.p2p_connecting = false;
+                            guard.last_error = Some(
+                                error.unwrap_or_else(|| "Peer declined Direct Wi-Fi P2P.".into()),
+                            );
+                            guard.refresh_p2p_status();
+                        } else {
+                            p2p_peer_ready = true;
+                            if p2p_host_ep.is_none()
+                                && let (Some(rem_s), Some(loc_s)) = (local_p2p_ip, remote_p2p_ip)
+                                && let (Ok(loc_ip), Ok(rem_ip)) =
+                                    (loc_s.parse::<Ipv4Addr>(), rem_s.parse::<Ipv4Addr>())
+                            {
+                                p2p_host_ep = Some(DirectP2pEndpoints {
+                                    local_ip: loc_ip,
+                                    remote_ip: rem_ip,
+                                });
+                            }
+                            if let Some(ep) = p2p_host_ep {
+                                coordinator.close_session();
+                                exit_reason = SessionExitReason::SwitchToDirectP2p {
+                                    local_ip: ep.local_ip,
+                                    remote_addr: SocketAddr::new(
+                                        IpAddr::V4(ep.remote_ip),
+                                        args.listen_port,
+                                    ),
+                                    is_client: false,
+                                };
+                                break;
+                            }
+                        }
+                    }
+                    ControlMessage::DirectLinkTeardown => {
+                        let lan_addr = { ipc_state.lock().expect("ipc snapshot mutex").saved_lan_addr };
+                        coordinator.close_session();
+                        if let Some(lan) = lan_addr {
+                            exit_reason = SessionExitReason::SwitchToLan {
+                                lan_addr: lan,
+                                is_client: false,
+                            };
+                        }
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            Some(p2p_ev) = p2p_async_rx.recv() => {
+                match p2p_ev {
+                    P2pAsyncEvent::HostConnected(Ok(ep)) => {
+                        p2p_host_ep = Some(ep);
+                        if p2p_peer_ready {
+                            coordinator.close_session();
+                            exit_reason = SessionExitReason::SwitchToDirectP2p {
+                                local_ip: ep.local_ip,
+                                remote_addr: SocketAddr::new(
+                                    IpAddr::V4(ep.remote_ip),
+                                    args.listen_port,
+                                ),
+                                is_client: false,
+                            };
+                            break;
+                        }
+                    }
+                    P2pAsyncEvent::HostConnected(Err(err)) => {
+                        p2p_mgr.stop().await;
+                        p2p_host_ep = None;
+                        p2p_peer_ready = false;
+                        let mut guard = ipc_state.lock().expect("ipc snapshot mutex");
+                        guard.config.p2p_enabled = false;
+                        guard.config.p2p_active = false;
+                        guard.p2p_connecting = false;
+                        guard.last_error = Some(err);
+                        guard.refresh_p2p_status();
+                    }
+                    P2pAsyncEvent::ClientConnected { tcp_port, result: Ok(ep) } => {
+                        let _ = coordinator.send_control_message(ControlMessage::DirectLinkAnswer {
+                            accepted: true,
+                            local_p2p_ip: Some(ep.local_ip.to_string()),
+                            remote_p2p_ip: Some(ep.remote_ip.to_string()),
+                            error: None,
+                        });
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        coordinator.close_session();
+                        exit_reason = SessionExitReason::SwitchToDirectP2p {
+                            local_ip: ep.local_ip,
+                            remote_addr: SocketAddr::new(IpAddr::V4(ep.remote_ip), tcp_port),
+                            is_client: true,
+                        };
+                        break;
+                    }
+                    P2pAsyncEvent::ClientConnected { tcp_port: _, result: Err(err) } => {
+                        p2p_mgr.stop().await;
+                        let _ = coordinator.send_control_message(ControlMessage::DirectLinkAnswer {
+                            accepted: false,
+                            local_p2p_ip: None,
+                            remote_p2p_ip: None,
+                            error: Some(err.clone()),
+                        });
+                        let mut guard = ipc_state.lock().expect("ipc snapshot mutex");
+                        guard.config.p2p_enabled = false;
+                        guard.config.p2p_active = false;
+                        guard.p2p_connecting = false;
+                        guard.last_error = Some(err);
+                        guard.refresh_p2p_status();
+                    }
+                }
+            }
             Some(cmd) = cmd_rx.recv() => {
-                handle_daemon_command(cmd, &mut coordinator, ipc_state);
+                match cmd {
+                    DaemonCommand::ResyncP2pCapability => {
+                        let cap = {
+                            ipc_state
+                                .lock()
+                                .expect("ipc snapshot mutex")
+                                .p2p_local_cap
+                                .clone()
+                        };
+                        let _ = coordinator.send_control_message(
+                            ControlMessage::DirectLinkCapabilitySync {
+                                supported: cap.supported,
+                                adapter_name: cap.adapter_name,
+                                device_name: cap.device_name,
+                                reason: cap.reason,
+                            },
+                        );
+                    }
+                    DaemonCommand::SetDirectP2p { enabled: true } => {
+                        p2p_host_ep = None;
+                        p2p_peer_ready = false;
+                        let local_cap = {
+                            let mut guard = ipc_state.lock().expect("ipc snapshot mutex");
+                            guard.p2p_connecting = true;
+                            guard.config.p2p_enabled = true;
+                            guard.refresh_p2p_status();
+                            guard.p2p_local_cap.clone()
+                        };
+                        let pin = generate_p2p_pin();
+                        match p2p_mgr.start_host(pin.clone()).await {
+                            Ok(host_rx) => {
+                                let tx = p2p_async_tx.clone();
+                                tokio::spawn(async move {
+                                    let res = match tokio::time::timeout(
+                                        Duration::from_secs(16),
+                                        host_rx,
+                                    )
+                                    .await
+                                    {
+                                        Ok(Ok(inner)) => inner,
+                                        Ok(Err(_)) => {
+                                            Err("Wi-Fi Direct host channel closed".into())
+                                        }
+                                        Err(_) => {
+                                            Err("Timed out waiting for peer to join Wi-Fi Direct".into())
+                                        }
+                                    };
+                                    let _ = tx.send(P2pAsyncEvent::HostConnected(res)).await;
+                                });
+                                let _ = coordinator.send_control_message(
+                                    ControlMessage::DirectLinkOffer {
+                                        host_device_name: local_cap.device_name,
+                                        pin,
+                                        tcp_port: args.listen_port,
+                                        udp_port: args.udp_port,
+                                    },
+                                );
+                            }
+                            Err(err) => {
+                                p2p_mgr.stop().await;
+                                let mut guard = ipc_state.lock().expect("ipc snapshot mutex");
+                                guard.config.p2p_enabled = false;
+                                guard.config.p2p_active = false;
+                                guard.p2p_connecting = false;
+                                guard.last_error = Some(err);
+                                guard.refresh_p2p_status();
+                            }
+                        }
+                    }
+                    DaemonCommand::SetDirectP2p { enabled: false } => {
+                        if is_p2p {
+                            let lan_addr = {
+                                ipc_state.lock().expect("ipc snapshot mutex").saved_lan_addr
+                            };
+                            let _ = coordinator
+                                .send_control_message(ControlMessage::DirectLinkTeardown);
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                            coordinator.close_session();
+                            if let Some(lan) = lan_addr {
+                                exit_reason = SessionExitReason::SwitchToLan {
+                                    lan_addr: lan,
+                                    is_client: true,
+                                };
+                            }
+                            break;
+                        }
+                        p2p_mgr.stop().await;
+                        p2p_host_ep = None;
+                        p2p_peer_ready = false;
+                        let mut guard = ipc_state.lock().expect("ipc snapshot mutex");
+                        guard.config.p2p_enabled = false;
+                        guard.config.p2p_active = false;
+                        guard.p2p_connecting = false;
+                        guard.refresh_p2p_status();
+                    }
+                    other => handle_daemon_command(other, &mut coordinator, ipc_state),
+                }
                 sync_ipc_snapshot(
                     ipc_state,
                     &coordinator,
@@ -2285,7 +3042,7 @@ async fn run_active_session(
                     tracing::debug!(%err, "clipboard poll skipped");
                 }
             }
-            _ = edge_tick.tick(), if !coordinator.topology().links().is_empty() => {
+            _ = edge_tick.tick(), if !coordinator.topology().links().is_empty() && !coordinator.is_forwarding_active() && !coordinator.is_remote_controlling_us() => {
                 #[cfg(target_os = "windows")]
                 if let Some((cx, cy)) = kvm_window_mgr::windows::cursor_pos() {
                     let _ = coordinator.process_local_cursor_pos(cx, cy);
@@ -2343,7 +3100,15 @@ async fn run_active_session(
         guard.windows.clear();
         guard.monitors.retain(|m| m.peer_id == local_peer_id);
         guard.diagnostics = DiagnosticsSnapshot::default();
+        if matches!(exit_reason, SessionExitReason::Disconnected) {
+            guard.config.p2p_active = false;
+            guard.config.p2p_enabled = false;
+            guard.p2p_connecting = false;
+            guard.p2p_remote_cap = None;
+            guard.refresh_p2p_status();
+        }
     }
+    exit_reason
 }
 
 fn handle_daemon_command(
@@ -2408,6 +3173,7 @@ fn handle_daemon_command(
         DaemonCommand::Disconnect => {
             coordinator.close_session();
         }
+        DaemonCommand::ResyncP2pCapability | DaemonCommand::SetDirectP2p { .. } => {}
     }
 }
 

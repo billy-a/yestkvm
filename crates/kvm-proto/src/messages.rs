@@ -194,6 +194,25 @@ pub enum ControlMessage {
         offset: u32,
         data: Vec<u8>,
     },
+    DirectLinkCapabilitySync {
+        supported: bool,
+        adapter_name: String,
+        device_name: String,
+        reason: String,
+    },
+    DirectLinkOffer {
+        host_device_name: String,
+        pin: String,
+        tcp_port: u16,
+        udp_port: u16,
+    },
+    DirectLinkAnswer {
+        accepted: bool,
+        local_p2p_ip: Option<String>,
+        remote_p2p_ip: Option<String>,
+        error: Option<String>,
+    },
+    DirectLinkTeardown,
     Heartbeat {
         timestamp_ms: u64,
     },
@@ -219,6 +238,9 @@ impl ControlMessage {
             | Self::ScreenEdgeEnter { .. }
             | Self::ScreenEdgeLeave
             | Self::ScreenEdgeReturn { .. }
+            | Self::DirectLinkOffer { .. }
+            | Self::DirectLinkAnswer { .. }
+            | Self::DirectLinkTeardown
             | Self::Heartbeat { .. }
             | Self::Ping { .. }
             | Self::Pong { .. } => ControlPriority::Critical,
@@ -226,7 +248,8 @@ impl ControlMessage {
             | Self::WindowDelta { .. }
             | Self::IconRequest { .. }
             | Self::MonitorTopologySync { .. }
-            | Self::MonitorLinkSync { .. } => ControlPriority::Normal,
+            | Self::MonitorLinkSync { .. }
+            | Self::DirectLinkCapabilitySync { .. } => ControlPriority::Normal,
             Self::IconChunk { .. } | Self::ClipboardOffer { .. } | Self::ClipboardChunk { .. } => {
                 ControlPriority::Bulk
             }

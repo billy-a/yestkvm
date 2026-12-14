@@ -16,6 +16,7 @@ path = "src/main.rs"
 
 [dependencies]
 flume = { workspace = true }
+getrandom = { workspace = true }
 kvm-core = { workspace = true }
 kvm-discovery = { workspace = true }
 kvm-input-capture = { workspace = true }
@@ -33,10 +34,15 @@ tracing-subscriber = { workspace = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { workspace = true, features = [
+    "Devices_Enumeration",
+    "Devices_WiFiDirect",
+    "Foundation_Collections",
+    "Networking",
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_Media",
     "Win32_NetworkManagement_WiFi",
+    "Win32_System_Com",
     "Win32_System_DataExchange",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",

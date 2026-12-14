@@ -98,6 +98,10 @@ pub struct DaemonConfigSummary {
     pub dpi_scaling_enabled: bool,
     #[serde(default = "default_sensitivity_pct")]
     pub mouse_sensitivity_pct: u16,
+    #[serde(default)]
+    pub p2p_enabled: bool,
+    #[serde(default)]
+    pub p2p_active: bool,
 }
 
 /// Monitor rectangle owned by a specific peer.
@@ -173,6 +177,18 @@ pub struct SetupStateSnapshot {
     pub last_error: Option<String>,
     #[serde(default)]
     pub diagnostics: DiagnosticsSnapshot,
+    #[serde(default)]
+    pub p2p_local_supported: bool,
+    #[serde(default)]
+    pub p2p_remote_supported: bool,
+    #[serde(default)]
+    pub p2p_enabled: bool,
+    #[serde(default)]
+    pub p2p_active: bool,
+    #[serde(default)]
+    pub p2p_connecting: bool,
+    #[serde(default)]
+    pub p2p_status_text: String,
 }
 
 /// Commands issued by `yestkvm-ui` or `yestkvm-cli` to `yestkvm-daemon`.
@@ -195,6 +211,10 @@ pub enum IpcRequest {
         dpi_scaling_enabled: bool,
         sensitivity_pct: u16,
     },
+    SetDirectP2p {
+        enabled: bool,
+    },
+    ScanDirectLink,
     Shutdown,
     ListWindows {
         filter: String,
@@ -345,6 +365,8 @@ mod tests {
                 dpi_scaling_enabled: false,
                 sensitivity_pct: 75,
             },
+            IpcRequest::SetDirectP2p { enabled: true },
+            IpcRequest::ScanDirectLink,
             IpcRequest::Shutdown,
             IpcRequest::ConnectPeer {
                 endpoint: "192.168.1.50:24800".into(),
@@ -389,6 +411,12 @@ mod tests {
             links: vec![],
             last_error: None,
             diagnostics: DiagnosticsSnapshot::default(),
+            p2p_local_supported: false,
+            p2p_remote_supported: false,
+            p2p_enabled: false,
+            p2p_active: false,
+            p2p_connecting: false,
+            p2p_status_text: String::new(),
         }));
         assert_eq!(
             serde_json::from_str::<IpcResponse>(&serde_json::to_string(&setup_resp).unwrap())

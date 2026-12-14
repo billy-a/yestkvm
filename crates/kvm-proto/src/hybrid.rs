@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::net::{TcpListener, TcpSocket, TcpStream, UdpSocket};
 use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinHandle;
 
@@ -206,6 +206,7 @@ impl HybridListener {
             .map_err(|e| TransportError::Encryption(format!("Noise transport mode: {e}")))?;
         let transport_mutex = Arc::new(Mutex::new(transport));
 
+        let tcp_local_ip = stream.local_addr().ok().map(|a| a.ip());
         let tcp_raw = capture_raw_tcp_socket(&stream);
         let (mut tcp_read, mut tcp_write) = stream.into_split();
         let remote_setup_bytes = read_encrypted_payload(&mut tcp_read, &transport_mutex).await?;
@@ -215,7 +216,15 @@ impl HybridListener {
             TransportError::Encryption("initiator omitted UDP session secret".into())
         })?;
 
-        let udp_socket = bind_udp_socket(self.udp_bind_addr, remote_addr.ip()).await?;
+        let udp_req = match (self.udp_bind_addr.ip().is_unspecified(), tcp_local_ip) {
+            (true, Some(IpAddr::V4(v4)))
+                if v4.octets()[0] == 192 && v4.octets()[1] == 168 && v4.octets()[2] == 137 =>
+            {
+                SocketAddr::new(IpAddr::V4(v4), 0)
+            }
+            _ => self.udp_bind_addr,
+        };
+        let udp_socket = bind_udp_socket(udp_req, remote_addr.ip()).await?;
         let local_udp_port = udp_socket.local_addr()?.port();
         let ack_setup = SessionSetup {
             udp_port: local_udp_port,
@@ -269,6 +278,8 @@ struct SessionMetrics {
     rtt_avg_us: AtomicU64,
     jitter_us: AtomicU64,
     last_rtt_us: AtomicU64,
+    adaptive_avg_us: AtomicU64,
+    adaptive_jitter_us: AtomicU64,
     adaptive_flush_us: AtomicU64,
     udp_tx_packets: AtomicU64,
     udp_rx_packets: AtomicU64,
@@ -288,6 +299,8 @@ impl SessionMetrics {
             rtt_avg_us: AtomicU64::new(0),
             jitter_us: AtomicU64::new(0),
             last_rtt_us: AtomicU64::new(0),
+            adaptive_avg_us: AtomicU64::new(0),
+            adaptive_jitter_us: AtomicU64::new(0),
             adaptive_flush_us: AtomicU64::new(0),
             udp_tx_packets: AtomicU64::new(0),
             udp_rx_packets: AtomicU64::new(0),
@@ -320,19 +333,50 @@ impl SessionMetrics {
         self.rtt_avg_us.store(new_avg, Ordering::Release);
 
         let prev_last = self.last_rtt_us.swap(sample, Ordering::AcqRel);
-        let new_jitter = if prev_last != 0 {
+        if prev_last != 0 {
             let delta = sample.abs_diff(prev_last);
             let prev_jitter = self.jitter_us.load(Ordering::Acquire);
             let updated = (prev_jitter * 7 + delta) / 8;
             self.jitter_us.store(updated, Ordering::Release);
+        }
+
+        // Spike-resistant EWMA exclusively for adaptive mouse flush cadence so an isolated
+        // beacon/IRQ hiccup does not unnecessarily throttle 1000 Hz cursor smoothness.
+        let prev_ad_avg = self.adaptive_avg_us.load(Ordering::Acquire);
+        let damped_sample =
+            if prev_ad_avg > 0 && sample > prev_ad_avg.saturating_mul(4) && sample > 20_000 {
+                prev_ad_avg.saturating_mul(2)
+            } else {
+                sample
+            };
+        let ad_avg = if prev_ad_avg == 0 {
+            damped_sample
+        } else {
+            (prev_ad_avg * 7 + damped_sample) / 8
+        };
+        self.adaptive_avg_us.store(ad_avg, Ordering::Release);
+
+        let ad_jitter = if prev_last != 0 {
+            let damped_delta = damped_sample.abs_diff(prev_last);
+            let prev_ad_j = self.adaptive_jitter_us.load(Ordering::Acquire);
+            let cap_delta = if prev_ad_j > 0
+                && damped_delta > prev_ad_j.saturating_mul(4)
+                && damped_delta > 20_000
+            {
+                prev_ad_j.saturating_mul(2)
+            } else {
+                damped_delta
+            };
+            let updated = (prev_ad_j * 7 + cap_delta) / 8;
+            self.adaptive_jitter_us.store(updated, Ordering::Release);
             updated
         } else {
-            self.jitter_us.load(Ordering::Acquire)
+            self.adaptive_jitter_us.load(Ordering::Acquire)
         };
 
-        let flush_us = if new_avg < 2_000 && new_jitter < 1_000 {
+        let flush_us = if ad_avg < 6_000 && ad_jitter < 3_000 {
             1_000
-        } else if new_jitter > 5_000 || new_avg > 15_000 {
+        } else if ad_jitter > 8_000 || ad_avg > 18_000 {
             4_000
         } else {
             2_000
@@ -432,7 +476,39 @@ impl HybridSession {
         display_name: impl Into<String>,
         config: HybridConfig,
     ) -> Result<Self, TransportError> {
-        let mut stream = TcpStream::connect(tcp_addr).await?;
+        Self::connect_pinned_bound(
+            None,
+            tcp_addr,
+            udp_bind_addr,
+            local_keypair,
+            remote_static_pub,
+            display_name,
+            config,
+        )
+        .await
+    }
+
+    /// Connects directly to an already-pinned peer via 1-RTT `Noise_IK`, optionally pinning
+    /// the outbound TCP socket to `local_bind_ip` (e.g. a dedicated Wi-Fi Direct P2P adapter).
+    pub async fn connect_pinned_bound(
+        local_bind_ip: Option<IpAddr>,
+        tcp_addr: SocketAddr,
+        udp_bind_addr: SocketAddr,
+        local_keypair: &StaticKeypair,
+        remote_static_pub: &[u8; 32],
+        display_name: impl Into<String>,
+        config: HybridConfig,
+    ) -> Result<Self, TransportError> {
+        let mut stream = if let Some(ip) = local_bind_ip {
+            let sock = match ip {
+                IpAddr::V4(_) => TcpSocket::new_v4()?,
+                IpAddr::V6(_) => TcpSocket::new_v6()?,
+            };
+            sock.bind(SocketAddr::new(ip, 0))?;
+            sock.connect(tcp_addr).await?
+        } else {
+            TcpStream::connect(tcp_addr).await?
+        };
         stream.set_nodelay(true)?;
         configure_low_latency_tcp_stream(&stream);
         stream
@@ -1227,17 +1303,31 @@ fn configure_low_latency_udp_socket(sock: &UdpSocket) {
     {
         use std::os::windows::io::AsRawSocket;
         use windows::Win32::Networking::WinSock::{
-            IP_TOS, IPPROTO_IP, SO_RCVBUF, SO_SNDBUF, SOCKET, SOL_SOCKET, setsockopt,
+            IP_TOS, IPPROTO_IP, SIO_UDP_CONNRESET, SO_RCVBUF, SO_SNDBUF, SOCKET, SOL_SOCKET,
+            WSAIoctl, setsockopt,
         };
         let raw = SOCKET(sock.as_raw_socket() as usize);
         let buf_bytes = 262_144i32.to_ne_bytes();
         // DSCP EF (46 << 2 = 0xB8) signals WMM AC_VO low-latency voice/realtime queuing.
         let dscp_ef = 0xB8i32.to_ne_bytes();
-        // SAFETY: `raw` is an open UDP socket for the lifetime of `sock`, and option slices are 4-byte `i32`s.
+        let disable_connreset: i32 = 0;
+        let mut bytes_returned: u32 = 0;
+        // SAFETY: `raw` is an open UDP socket for the lifetime of `sock`, and option buffers match C ABI.
         unsafe {
             let _ = setsockopt(raw, SOL_SOCKET, SO_SNDBUF, Some(&buf_bytes));
             let _ = setsockopt(raw, SOL_SOCKET, SO_RCVBUF, Some(&buf_bytes));
             let _ = setsockopt(raw, IPPROTO_IP.0, IP_TOS, Some(&dscp_ef));
+            let _ = WSAIoctl(
+                raw,
+                SIO_UDP_CONNRESET,
+                Some((&raw const disable_connreset).cast()),
+                std::mem::size_of::<i32>() as u32,
+                None,
+                0,
+                &raw mut bytes_returned,
+                None,
+                None,
+            );
         }
     }
     #[cfg(not(target_os = "windows"))]

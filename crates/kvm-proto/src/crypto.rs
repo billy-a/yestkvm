@@ -1,7 +1,7 @@
 use crate::messages::{FastDatagram, NOISE_PATTERN_PAIRING, ReplayGuard};
 use crate::transport::TransportError;
 use chacha20poly1305::ChaCha20Poly1305;
-use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+use chacha20poly1305::aead::{AeadInOut, KeyInit};
 use kvm_core::PeerId;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -86,7 +86,7 @@ impl UdpCipher {
         }
     }
 
-    /// Encrypts `datagram` into a 40-byte authenticated packet bound to `datagram.seq`.
+    /// Encrypts `datagram` into a 40-byte authenticated packet on the stack (zero heap allocation).
     pub fn encrypt(
         &self,
         datagram: FastDatagram,
@@ -95,31 +95,20 @@ impl UdpCipher {
         let mut nonce_bytes = [0u8; 12];
         nonce_bytes[4..12].copy_from_slice(&seq_bytes);
 
-        let plaintext = datagram.encode();
-        let ciphertext = self
+        let mut payload = datagram.encode();
+        let tag = self
             .cipher
-            .encrypt(
-                (&nonce_bytes).into(),
-                Payload {
-                    msg: &plaintext,
-                    aad: &seq_bytes,
-                },
-            )
+            .encrypt_inout_detached((&nonce_bytes).into(), &seq_bytes, (&mut payload[..]).into())
             .map_err(|_| TransportError::Encryption("UDP AEAD encryption failed".into()))?;
-
-        if ciphertext.len() != FastDatagram::WIRE_LEN + 16 {
-            return Err(TransportError::Encryption(
-                "unexpected AEAD ciphertext length".into(),
-            ));
-        }
 
         let mut out = [0u8; ENCRYPTED_DATAGRAM_LEN];
         out[0..8].copy_from_slice(&seq_bytes);
-        out[8..].copy_from_slice(&ciphertext);
+        out[8..8 + FastDatagram::WIRE_LEN].copy_from_slice(&payload);
+        out[8 + FastDatagram::WIRE_LEN..].copy_from_slice(&tag);
         Ok(out)
     }
 
-    /// Authenticates and decodes a UDP packet, returning `Ok(None)` if stale/out-of-order.
+    /// Authenticates and decodes a UDP packet on the stack, returning `Ok(None)` if stale/out-of-order.
     ///
     /// Security invariant: `replay` is checked prior to decryption to skip stale packets cheaply
     /// and is committed ONLY AFTER Poly1305 tag verification succeeds.
@@ -144,18 +133,22 @@ impl UdpCipher {
         let mut nonce_bytes = [0u8; 12];
         nonce_bytes[4..12].copy_from_slice(&seq_bytes);
 
-        let plaintext = self
-            .cipher
-            .decrypt(
+        let mut payload: [u8; FastDatagram::WIRE_LEN] = packet[8..8 + FastDatagram::WIRE_LEN]
+            .try_into()
+            .expect("length checked");
+        let tag_bytes: [u8; 16] = packet[8 + FastDatagram::WIRE_LEN..]
+            .try_into()
+            .expect("length checked");
+        self.cipher
+            .decrypt_inout_detached(
                 (&nonce_bytes).into(),
-                Payload {
-                    msg: &packet[8..],
-                    aad: &seq_bytes,
-                },
+                &seq_bytes,
+                (&mut payload[..]).into(),
+                (&tag_bytes).into(),
             )
             .map_err(|_| TransportError::Encryption("UDP AEAD authentication failed".into()))?;
 
-        let dgram = FastDatagram::decode(&plaintext)?;
+        let dgram = FastDatagram::decode(&payload)?;
         if dgram.seq != header_seq {
             return Err(TransportError::Encryption(
                 "UDP sequence header mismatch".into(),

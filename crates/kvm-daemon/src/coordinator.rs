@@ -46,6 +46,7 @@ pub struct SessionCoordinator {
     last_input_activity: Instant,
     return_grace: Duration,
     unified_alt_tab: bool,
+    p2p_ev_tx: Option<flume::Sender<ControlMessage>>,
 }
 
 impl SessionCoordinator {
@@ -141,7 +142,16 @@ impl SessionCoordinator {
             last_input_activity: Instant::now(),
             return_grace: Duration::from_millis(120),
             unified_alt_tab: true,
+            p2p_ev_tx: None,
         })
+    }
+
+    pub fn set_p2p_event_sender(&mut self, tx: flume::Sender<ControlMessage>) {
+        self.p2p_ev_tx = Some(tx);
+    }
+
+    pub fn send_control_message(&self, msg: ControlMessage) -> Result<(), String> {
+        self.session.send_control(msg).map_err(|e| e.to_string())
     }
 
     pub fn coalescer(&self) -> &Arc<LockFreeDeltaCoalescer> {
@@ -487,7 +497,25 @@ impl SessionCoordinator {
                 match net_ev {
                     Ok(SessionEvent::FastDelta(dgram)) => {
                         self.last_input_activity = Instant::now();
-                        let (dx, dy) = self.dpi_scaler.scale_delta(dgram.dx, dgram.dy);
+                        let mut acc_dx = i64::from(dgram.dx);
+                        let mut acc_dy = i64::from(dgram.dy);
+                        let mut deferred: Option<SessionEvent> = None;
+                        while let Ok(next_ev) = self.session.events().try_recv() {
+                            match next_ev {
+                                SessionEvent::FastDelta(more) => {
+                                    acc_dx += i64::from(more.dx);
+                                    acc_dy += i64::from(more.dy);
+                                }
+                                other => {
+                                    deferred = Some(other);
+                                    break;
+                                }
+                            }
+                        }
+                        let (dx, dy) = self.dpi_scaler.scale_delta(
+                            acc_dx.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+                            acc_dy.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+                        );
                         if (dx != 0 || dy != 0)
                             && let Err(err) = self
                                 .emulation
@@ -520,7 +548,19 @@ impl SessionCoordinator {
                                 y: transition.y,
                             });
                         }
-                        Ok(None)
+                        match deferred {
+                            Some(SessionEvent::Control(msg)) => {
+                                self.handle_remote_control(msg)?;
+                                Ok(None)
+                            }
+                            Some(SessionEvent::Disconnected(reason)) => {
+                                self.release_local_inbound_modifiers();
+                                self.switcher.remove_peer(self.session.peer_id());
+                                self.topology.remove_peer(self.session.peer_id());
+                                Ok(Some(reason))
+                            }
+                            _ => Ok(None),
+                        }
                     }
                     Ok(SessionEvent::Control(msg)) => {
                         self.handle_remote_control(msg)?;
@@ -875,6 +915,14 @@ impl SessionCoordinator {
                     );
                 } else {
                     tracing::debug!(?window_id, ?outcome, "remote focus handoff complete");
+                }
+            }
+            msg @ (ControlMessage::DirectLinkCapabilitySync { .. }
+            | ControlMessage::DirectLinkOffer { .. }
+            | ControlMessage::DirectLinkAnswer { .. }
+            | ControlMessage::DirectLinkTeardown) => {
+                if let Some(tx) = &self.p2p_ev_tx {
+                    let _ = tx.try_send(msg);
                 }
             }
             ControlMessage::WindowDelta { .. }

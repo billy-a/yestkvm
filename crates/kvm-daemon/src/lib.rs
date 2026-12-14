@@ -1,5 +1,6 @@
 pub mod clipboard;
 pub mod coordinator;
+pub mod p2p;
 pub mod runtime;
 pub mod window_sync;
 
