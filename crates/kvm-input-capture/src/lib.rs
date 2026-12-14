@@ -1,3 +1,4 @@
+pub mod logic;
 pub mod mock;
 
 #[cfg(target_os = "windows")]

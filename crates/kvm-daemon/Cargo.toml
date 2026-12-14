@@ -6,11 +6,16 @@ license.workspace = true
 authors.workspace = true
 build = "build.rs"
 
+[lib]
+name = "kvm_daemon"
+path = "src/lib.rs"
+
 [[bin]]
 name = "yestkvm-daemon"
 path = "src/main.rs"
 
 [dependencies]
+flume = { workspace = true }
 kvm-core = { workspace = true }
 kvm-discovery = { workspace = true }
 kvm-input-capture = { workspace = true }
@@ -18,6 +23,7 @@ kvm-input-emulation = { workspace = true }
 kvm-ipc = { workspace = true }
 kvm-proto = { workspace = true }
 kvm-window-mgr = { workspace = true }
+tokio = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 

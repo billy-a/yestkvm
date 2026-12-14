@@ -1,3 +1,9 @@
+pub mod identity;
+pub mod mdns;
+
+#[cfg(target_os = "windows")]
+pub mod windows_cred;
+
 use kvm_core::PeerId;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -5,6 +11,11 @@ use std::collections::HashMap;
 use std::fmt;
 use std::net::SocketAddr;
 use thiserror::Error;
+
+pub use identity::{
+    DeviceIdentity, IDENTITY_SECRET_KEY, PINNED_PEERS_SECRET_KEY, PinnedPeer, PinnedPeerStore,
+};
+pub use mdns::{MdnsPeerDiscovery, parse_peer_id_hex};
 
 /// DNS-SD service type advertised over mDNS (IPv4 224.0.0.251 & IPv6 ff02::fb, UDP 5353).
 pub const MDNS_SERVICE_TYPE: &str = "_yestkvm._tcp.local.";
@@ -16,6 +27,18 @@ pub enum NetworkProfileStatus {
     Public,
     Domain,
     Unknown,
+}
+
+/// Detects the active OS network profile (`Public` vs `Private` on Windows).
+pub fn current_network_profile() -> NetworkProfileStatus {
+    #[cfg(target_os = "windows")]
+    {
+        windows_cred::detect_network_profile()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        NetworkProfileStatus::Unknown
+    }
 }
 
 /// Discovered or manually configured peer endpoint on the local network.
@@ -156,5 +179,47 @@ mod tests {
         );
         store.delete_secret("identity").unwrap();
         assert_eq!(store.load_secret("identity").unwrap(), None);
+    }
+
+    #[test]
+    fn device_identity_persists_and_reloads_across_calls() {
+        let mut store = InMemorySecretStore::new();
+        let first = DeviceIdentity::load_or_create(&mut store).unwrap();
+        let second = DeviceIdentity::load_or_create(&mut store).unwrap();
+        assert_eq!(first.peer_id(), second.peer_id());
+        assert_eq!(first.keypair.private, second.keypair.private);
+    }
+
+    #[test]
+    fn pinned_peer_store_pins_lists_and_removes() {
+        let mut store = InMemorySecretStore::new();
+        let peer_id = PeerId::from_bytes([0xABu8; 32]);
+        assert!(!PinnedPeerStore::is_pinned(&store, &peer_id).unwrap());
+
+        PinnedPeerStore::pin_peer(
+            &mut store,
+            PinnedPeer {
+                peer_id,
+                display_name: "Laptop".into(),
+            },
+        )
+        .unwrap();
+        assert!(PinnedPeerStore::is_pinned(&store, &peer_id).unwrap());
+
+        let parsed = parse_peer_id_hex(&peer_id.to_string()).unwrap();
+        assert_eq!(parsed, peer_id);
+
+        assert!(PinnedPeerStore::remove_peer(&mut store, &peer_id).unwrap());
+        assert!(!PinnedPeerStore::is_pinned(&store, &peer_id).unwrap());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_credential_store_formats_target_prefix() {
+        let store = windows_cred::WindowsCredentialStore::new();
+        assert_eq!(
+            store.format_target_name("identity-x25519"),
+            "yestkvm:identity-x25519"
+        );
     }
 }

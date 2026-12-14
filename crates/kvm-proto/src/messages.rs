@@ -2,6 +2,15 @@ use kvm_core::{PeerId, WindowId, WindowInfo};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+/// Wire protocol version exchanged in the 2-byte TCP handshake preamble.
+pub const PROTOCOL_VERSION: u8 = 1;
+
+/// Handshake preamble mode byte for initial TOFU pairing (`Noise_XX`).
+pub const HANDSHAKE_MODE_XX_PAIRING: u8 = 1;
+
+/// Handshake preamble mode byte for fast pinned reconnects (`Noise_IK`).
+pub const HANDSHAKE_MODE_IK_PINNED: u8 = 2;
+
 /// Noise handshake pattern for initial 6-digit TOFU pairing (`X25519 + ChaChaPoly + BLAKE2s`).
 pub const NOISE_PATTERN_PAIRING: &str = "Noise_XX_25519_ChaChaPoly_BLAKE2s";
 
@@ -65,19 +74,33 @@ impl ReplayGuard {
         Self { last_seq: None }
     }
 
+    /// Checks whether `seq` is strictly newer without advancing the watermark.
+    ///
+    /// Use this before AEAD verification so spoofed packets cannot advance `last_seq`.
+    #[inline]
+    pub fn would_accept(&self, seq: u64) -> bool {
+        match self.last_seq {
+            None => true,
+            Some(prev) => seq > prev,
+        }
+    }
+
+    /// Advances the monotonic watermark after AEAD authentication succeeds.
+    #[inline]
+    pub fn commit(&mut self, seq: u64) {
+        if self.would_accept(seq) {
+            self.last_seq = Some(seq);
+        }
+    }
+
     /// Returns `true` if `seq` is strictly newer than any previously accepted sequence number.
     #[inline]
     pub fn accept(&mut self, seq: u64) -> bool {
-        match self.last_seq {
-            None => {
-                self.last_seq = Some(seq);
-                true
-            }
-            Some(prev) if seq > prev => {
-                self.last_seq = Some(seq);
-                true
-            }
-            Some(_) => false,
+        if self.would_accept(seq) {
+            self.commit(seq);
+            true
+        } else {
+            false
         }
     }
 }
