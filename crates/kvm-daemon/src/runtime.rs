@@ -2278,21 +2278,48 @@ async fn async_main(args: DaemonArgs, shutdown_flag: Arc<AtomicBool>, shutdown: 
                             guard.p2p_connecting = true;
                             guard.refresh_p2p_status();
                         }
-                        let next_res = if is_client {
+                        let next_res: Result<HybridSession, String> = if is_client {
                             let udp_bind = SocketAddr::new(IpAddr::V4(local_ip), 0);
-                            tokio::time::timeout(
-                                Duration::from_secs(7),
-                                HybridSession::connect_pinned_bound(
-                                    Some(IpAddr::V4(local_ip)),
-                                    remote_addr,
-                                    udp_bind,
-                                    &identity.keypair,
-                                    &remote_static_pub,
-                                    &args.display_name,
-                                    config,
-                                ),
-                            )
-                            .await
+                            let deadline = Instant::now() + Duration::from_secs(9);
+                            loop {
+                                let last_err = match tokio::time::timeout(
+                                    Duration::from_secs(3),
+                                    HybridSession::connect_pinned_bound(
+                                        Some(IpAddr::V4(local_ip)),
+                                        remote_addr,
+                                        udp_bind,
+                                        &identity.keypair,
+                                        &remote_static_pub,
+                                        &args.display_name,
+                                        config,
+                                    ),
+                                )
+                                .await
+                                {
+                                    Ok(Ok(sess)) => break Ok(sess),
+                                    Ok(Err(err)) => {
+                                        tracing::debug!(
+                                            %err,
+                                            %remote_addr,
+                                            "Direct P2P socket connect retry pending"
+                                        );
+                                        err.to_string()
+                                    }
+                                    Err(_) => {
+                                        tracing::debug!(
+                                            %remote_addr,
+                                            "Direct P2P socket attempt timed out; retrying"
+                                        );
+                                        "Direct P2P socket attempt timed out".to_string()
+                                    }
+                                };
+                                if Instant::now() >= deadline
+                                    || shutdown_flag.load(Ordering::Acquire)
+                                {
+                                    break Err(last_err);
+                                }
+                                tokio::time::sleep(Duration::from_millis(300)).await;
+                            }
                         } else {
                             let store_chk = Arc::clone(&store);
                             let pinned_policy = PeerAuthPolicy::PinnedOnly(Arc::new(move |id| {
@@ -2302,24 +2329,32 @@ async fn async_main(args: DaemonArgs, shutdown_flag: Arc<AtomicBool>, shutdown: 
                                 )
                                 .unwrap_or(false)
                             }));
-                            tokio::time::timeout(
-                                Duration::from_secs(8),
+                            match tokio::time::timeout(
+                                Duration::from_secs(11),
                                 listener.accept(pinned_policy),
                             )
                             .await
+                            {
+                                Ok(Ok(sess)) => Ok(sess),
+                                Ok(Err(err)) => Err(err.to_string()),
+                                Err(_) => {
+                                    Err("Timed out waiting for peer on Wi-Fi Direct listener"
+                                        .into())
+                                }
+                            }
                         };
                         match next_res {
-                            Ok(Ok(next_sess)) => {
+                            Ok(next_sess) => {
+                                tracing::info!(
+                                    %remote_addr,
+                                    is_client,
+                                    "Direct P2P socket handoff succeeded"
+                                );
                                 current_session = Some(next_sess);
                                 continue;
                             }
-                            Ok(Err(err)) => {
+                            Err(err) => {
                                 tracing::warn!(%err, "Direct P2P socket handoff failed; restoring LAN");
-                            }
-                            Err(_) => {
-                                tracing::warn!(
-                                    "Direct P2P socket handoff timed out; restoring LAN"
-                                );
                             }
                         }
 
@@ -2755,6 +2790,13 @@ async fn run_active_session(
                         device_name,
                         reason,
                     } => {
+                        tracing::info!(
+                            supported,
+                            %adapter_name,
+                            %device_name,
+                            %reason,
+                            "Received remote Wi-Fi Direct capability sync"
+                        );
                         let mut guard = ipc_state.lock().expect("ipc snapshot mutex");
                         guard.p2p_remote_cap = Some(DirectLinkCapability {
                             supported,
@@ -2770,6 +2812,7 @@ async fn run_active_session(
                         tcp_port,
                         udp_port: _,
                     } => {
+                        tracing::info!(%host_device_name, tcp_port, "Received Wi-Fi Direct P2P offer");
                         let local_cap = {
                             let mut guard = ipc_state.lock().expect("ipc snapshot mutex");
                             if guard.p2p_local_cap.supported {
@@ -2792,7 +2835,7 @@ async fn run_active_session(
                             let tx = p2p_async_tx.clone();
                             tokio::spawn(async move {
                                 let res = tokio::time::timeout(
-                                    Duration::from_secs(15),
+                                    Duration::from_secs(28),
                                     mgr.connect_client(host_device_name, pin),
                                 )
                                 .await
@@ -2814,6 +2857,13 @@ async fn run_active_session(
                         remote_p2p_ip,
                         error,
                     } => {
+                        tracing::info!(
+                            accepted,
+                            ?local_p2p_ip,
+                            ?remote_p2p_ip,
+                            ?error,
+                            "Received Wi-Fi Direct P2P answer"
+                        );
                         if !accepted {
                             p2p_mgr.stop().await;
                             p2p_host_ep = None;
@@ -2869,6 +2919,12 @@ async fn run_active_session(
             Some(p2p_ev) = p2p_async_rx.recv() => {
                 match p2p_ev {
                     P2pAsyncEvent::HostConnected(Ok(ep)) => {
+                        tracing::info!(
+                            local_ip = %ep.local_ip,
+                            remote_ip = %ep.remote_ip,
+                            p2p_peer_ready,
+                            "Wi-Fi Direct host connected"
+                        );
                         p2p_host_ep = Some(ep);
                         if p2p_peer_ready {
                             coordinator.close_session();
@@ -2884,6 +2940,7 @@ async fn run_active_session(
                         }
                     }
                     P2pAsyncEvent::HostConnected(Err(err)) => {
+                        tracing::warn!(%err, "Wi-Fi Direct host connect failed");
                         p2p_mgr.stop().await;
                         p2p_host_ep = None;
                         p2p_peer_ready = false;
@@ -2895,6 +2952,12 @@ async fn run_active_session(
                         guard.refresh_p2p_status();
                     }
                     P2pAsyncEvent::ClientConnected { tcp_port, result: Ok(ep) } => {
+                        tracing::info!(
+                            local_ip = %ep.local_ip,
+                            remote_ip = %ep.remote_ip,
+                            tcp_port,
+                            "Wi-Fi Direct client connected; switching transport"
+                        );
                         let _ = coordinator.send_control_message(ControlMessage::DirectLinkAnswer {
                             accepted: true,
                             local_p2p_ip: Some(ep.local_ip.to_string()),
@@ -2911,6 +2974,7 @@ async fn run_active_session(
                         break;
                     }
                     P2pAsyncEvent::ClientConnected { tcp_port: _, result: Err(err) } => {
+                        tracing::warn!(%err, "Wi-Fi Direct client connect failed");
                         p2p_mgr.stop().await;
                         let _ = coordinator.send_control_message(ControlMessage::DirectLinkAnswer {
                             accepted: false,
@@ -2962,7 +3026,7 @@ async fn run_active_session(
                                 let tx = p2p_async_tx.clone();
                                 tokio::spawn(async move {
                                     let res = match tokio::time::timeout(
-                                        Duration::from_secs(16),
+                                        Duration::from_secs(30),
                                         host_rx,
                                     )
                                     .await

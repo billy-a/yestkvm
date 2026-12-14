@@ -16,6 +16,7 @@ pub fn is_cli_subcommand(arg: &str) -> bool {
             | "connect"
             | "disconnect"
             | "unpair"
+            | "p2p"
             | "diag"
             | "help"
             | "--help"
@@ -44,6 +45,7 @@ pub fn print_help() {
     println!("    connect <ip[:port]> Initiate Noise pairing/connection via running daemon");
     println!("    disconnect          Close the active remote peer session cleanly");
     println!("    unpair <hex-id>     Remove a pinned peer from OS keystore");
+    println!("    p2p <scan|on|off>   Scan or toggle Direct Wi-Fi P2P (\"net-merge\") transport");
     println!("    diag                Probe live RTT/jitter, UDP/TCP stats & mouse scaling");
     println!("    --check             Verify self-check diagnostics");
     println!("    --version           Print application version");
@@ -381,6 +383,60 @@ where
                 }
             }
         }
+        Some("p2p") => {
+            let sub = args.next();
+            let req = match sub.as_deref() {
+                Some("scan") => IpcRequest::ScanDirectLink,
+                Some("on" | "true" | "1" | "enable") => IpcRequest::SetDirectP2p { enabled: true },
+                Some("off" | "false" | "0" | "disable") => {
+                    IpcRequest::SetDirectP2p { enabled: false }
+                }
+                _ => {
+                    eprintln!("Usage: yestkvm p2p <scan|on|off>");
+                    return 2;
+                }
+            };
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("build CLI runtime");
+            match rt.block_on(query_daemon(req)) {
+                Ok(IpcResponse::SetupState(snap)) => {
+                    println!(
+                        "p2p: local={} remote={} active={} ({})",
+                        snap.p2p_local_supported,
+                        snap.p2p_remote_supported,
+                        snap.p2p_active,
+                        snap.p2p_status_text
+                    );
+                    0
+                }
+                Ok(IpcResponse::Config(cfg)) => {
+                    println!(
+                        "p2p_enabled: {} p2p_active: {}",
+                        cfg.p2p_enabled, cfg.p2p_active
+                    );
+                    if let Ok(IpcResponse::SetupState(snap)) =
+                        rt.block_on(query_daemon(IpcRequest::GetSetupState))
+                    {
+                        println!("p2p_status: {}", snap.p2p_status_text);
+                    }
+                    0
+                }
+                Ok(IpcResponse::Error(err)) => {
+                    eprintln!("Error: {err}");
+                    1
+                }
+                Ok(other) => {
+                    println!("daemon_response: {other:?}");
+                    0
+                }
+                Err(msg) => {
+                    println!("daemon: offline ({msg})");
+                    1
+                }
+            }
+        }
         Some("diag") => {
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -479,4 +535,16 @@ fn parse_full_peer_hex(raw: &str) -> Option<PeerId> {
         bytes[idx] = u8::from_str_radix(s, 16).ok()?;
     }
     Some(PeerId::from_bytes(bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recognizes_p2p_cli_subcommand() {
+        assert!(is_cli_subcommand("p2p"));
+        assert!(is_cli_subcommand("diag"));
+        assert!(!is_cli_subcommand("unknown-cmd"));
+    }
 }

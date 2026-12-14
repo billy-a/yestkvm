@@ -126,6 +126,34 @@ fn probe_windows_p2p_capability(fallback_name: &str) -> DirectLinkCapability {
 }
 
 #[cfg(target_os = "windows")]
+struct ComMtaThreadGuard(bool);
+
+#[cfg(target_os = "windows")]
+impl Drop for ComMtaThreadGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            // SAFETY: Paired with a successful `CoInitializeEx` call on this exact thread.
+            unsafe { windows::Win32::System::Com::CoUninitialize() };
+        }
+    }
+}
+
+/// Ensures the current worker thread is in COM MTA while pinning the process MTA via
+/// `CoIncrementMTAUsage` so static WinRT `FactoryCache` pointers never dangle across threads.
+#[cfg(target_os = "windows")]
+fn enter_thread_mta() -> ComMtaThreadGuard {
+    use std::sync::Once;
+    use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
+    static PIN_MTA: Once = Once::new();
+    PIN_MTA.call_once(|| {
+        let _ = windows::core::init_mta();
+    });
+    // SAFETY: Enters MTA COM on this dedicated worker thread; balanced by `ComMtaThreadGuard`.
+    let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    ComMtaThreadGuard(hr.is_ok())
+}
+
+#[cfg(target_os = "windows")]
 fn probe_windows_p2p_mta(fallback_name: &str) -> DirectLinkCapability {
     use windows::Devices::WiFiDirect::{
         WiFiDirectAdvertisementPublisher, WiFiDirectDevice, WiFiDirectDeviceSelectorType,
@@ -135,15 +163,13 @@ fn probe_windows_p2p_mta(fallback_name: &str) -> DirectLinkCapability {
         WFD_API_VERSION, WFDCloseHandle, WFDOpenHandle, WLAN_INTERFACE_INFO_LIST, WlanCloseHandle,
         WlanEnumInterfaces, WlanFreeMemory, WlanOpenHandle,
     };
-    use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 
     let device_name = std::env::var("COMPUTERNAME")
         .ok()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| fallback_name.to_string());
 
-    // SAFETY: Fresh thread joins MTA COM for WinRT WiFiDirect probes.
-    let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    let _mta = enter_thread_mta();
 
     // 1. Verify WLAN AutoConfig service & at least one Wi-Fi NIC exist.
     let mut wlan_handle = HANDLE::default();
@@ -404,9 +430,7 @@ impl WorkerState {
 
 #[cfg(target_os = "windows")]
 fn run_p2p_worker(rx: flume::Receiver<WorkerCmd>) {
-    use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
-    // SAFETY: Dedicated worker thread uses MTA COM for WinRT Wi-Fi Direct async waits.
-    let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    let _mta = enter_thread_mta();
 
     let mut state = WorkerState::new();
     while let Ok(cmd) = rx.recv() {
@@ -427,7 +451,7 @@ fn run_p2p_worker(rx: flume::Receiver<WorkerCmd>) {
                 std::thread::Builder::new()
                     .name("yestkvm-p2p-client".into())
                     .spawn(move || {
-                        let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+                        let _client_mta = enter_thread_mta();
                         let res = connect_p2p_client_blocking(
                             &host_device_name,
                             &pin,
@@ -448,23 +472,168 @@ fn run_p2p_worker(rx: flume::Receiver<WorkerCmd>) {
 }
 
 #[cfg(target_os = "windows")]
+fn build_wfd_connection_params(
+    group_owner_intent: i16,
+    include_display_pin: bool,
+) -> Result<windows::Devices::WiFiDirect::WiFiDirectConnectionParameters, String> {
+    use windows::Devices::WiFiDirect::{
+        WiFiDirectConfigurationMethod, WiFiDirectConnectionParameters,
+    };
+
+    let params =
+        WiFiDirectConnectionParameters::new().map_err(|e| format!("ConnectionParameters: {e}"))?;
+    let _ = params.SetGroupOwnerIntent(group_owner_intent);
+    if let Ok(methods) = params.PreferenceOrderedConfigurationMethods() {
+        let _ = methods.Clear();
+        // Prefer PushButton (silent ConfirmOnly over WPA2) first so Windows WPS never generates a
+        // mismatched OS PIN via DisplayPin, keeping ProvidePin/DisplayPin only as fallbacks.
+        let _ = methods.Append(WiFiDirectConfigurationMethod::PushButton);
+        let _ = methods.Append(WiFiDirectConfigurationMethod::ProvidePin);
+        if include_display_pin {
+            let _ = methods.Append(WiFiDirectConfigurationMethod::DisplayPin);
+        }
+    }
+    Ok(params)
+}
+
+#[cfg(target_os = "windows")]
+fn run_custom_wfd_pairing(
+    pairing: &windows::Devices::Enumeration::DeviceInformationPairing,
+    params: &windows::Devices::WiFiDirect::WiFiDirectConnectionParameters,
+    pin: &str,
+) -> Result<(), String> {
+    use windows::Devices::Enumeration::{
+        DeviceInformationCustomPairing, DevicePairingKinds, DevicePairingProtectionLevel,
+        DevicePairingRequestedEventArgs, DevicePairingResultStatus, IDevicePairingSettings,
+    };
+    use windows::Foundation::TypedEventHandler;
+    use windows::core::{HSTRING, Interface, Ref};
+
+    let custom = pairing
+        .Custom()
+        .map_err(|e| format!("Custom pairing: {e}"))?;
+    let pin_h = HSTRING::from(pin);
+    let pair_handler = TypedEventHandler::<
+        DeviceInformationCustomPairing,
+        DevicePairingRequestedEventArgs,
+    >::new(move |_, pargs: Ref<DevicePairingRequestedEventArgs>| {
+        if let Some(ev) = pargs.as_ref() {
+            match ev.PairingKind() {
+                Ok(DevicePairingKinds::ProvidePin) => {
+                    let _ = ev.AcceptWithPin(&pin_h);
+                }
+                Ok(_) => {
+                    let _ = ev.Accept();
+                }
+                Err(_) => {}
+            }
+        }
+        Ok(())
+    });
+    let ptoken = custom
+        .PairingRequested(&pair_handler)
+        .map_err(|e| format!("PairingRequested: {e}"))?;
+    let kinds = DevicePairingKinds(
+        DevicePairingKinds::ConfirmOnly.0
+            | DevicePairingKinds::ProvidePin.0
+            | DevicePairingKinds::ConfirmPinMatch.0
+            | DevicePairingKinds::DisplayPin.0,
+    );
+    let settings: IDevicePairingSettings =
+        params.cast().map_err(|e| format!("cast settings: {e}"))?;
+    let pair_res = custom
+        .PairWithProtectionLevelAndSettingsAsync(
+            kinds,
+            DevicePairingProtectionLevel::Encryption,
+            &settings,
+        )
+        .map_err(|e| format!("PairAsync start: {e}"))?
+        .join()
+        .map_err(|e| format!("PairAsync join: {e}"))?;
+    let _ = custom.RemovePairingRequested(ptoken);
+    let status = pair_res.Status().map_err(|e| format!("Pair status: {e}"))?;
+    if status != DevicePairingResultStatus::Paired
+        && status != DevicePairingResultStatus::AlreadyPaired
+    {
+        return Err(format!("Wi-Fi Direct pairing failed: {status:?}"));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn pair_and_connect_wfd(
+    dev_info: &windows::Devices::Enumeration::DeviceInformation,
+    params: &windows::Devices::WiFiDirect::WiFiDirectConnectionParameters,
+    pin: &str,
+    devices: &Arc<Mutex<Vec<windows::Devices::WiFiDirect::WiFiDirectDevice>>>,
+    cancelled: &AtomicBool,
+) -> Result<DirectP2pEndpoints, String> {
+    use windows::Devices::WiFiDirect::WiFiDirectDevice;
+
+    if cancelled.load(Ordering::Acquire) {
+        return Err("Wi-Fi Direct connect cancelled".into());
+    }
+    let pairing = dev_info.Pairing().map_err(|e| format!("Pairing: {e}"))?;
+    let was_already_paired = pairing.IsPaired().unwrap_or(false);
+    if !was_already_paired {
+        run_custom_wfd_pairing(&pairing, params, pin)?;
+    }
+
+    if cancelled.load(Ordering::Acquire) {
+        return Err("Wi-Fi Direct connect cancelled".into());
+    }
+    let dev_id = dev_info
+        .Id()
+        .map_err(|e| format!("DeviceInformation::Id: {e}"))?;
+    let wfd_dev = match WiFiDirectDevice::FromIdAsync2(&dev_id, params)
+        .map_err(|e| format!("FromIdAsync2 start: {e}"))?
+        .join()
+    {
+        Ok(dev) => dev,
+        Err(first_err) if was_already_paired && !cancelled.load(Ordering::Acquire) => {
+            tracing::warn!(
+                %first_err,
+                "WiFiDirectDevice::FromIdAsync2 failed on previously paired peer; unpairing and retrying"
+            );
+            if let Ok(op) = pairing.UnpairAsync() {
+                let _ = op.join();
+            }
+            run_custom_wfd_pairing(&pairing, params, pin)?;
+            if cancelled.load(Ordering::Acquire) {
+                return Err("Wi-Fi Direct connect cancelled".into());
+            }
+            WiFiDirectDevice::FromIdAsync2(&dev_id, params)
+                .map_err(|e| format!("FromIdAsync2 retry start: {e}"))?
+                .join()
+                .map_err(|e| format!("FromIdAsync2 retry join: {e}"))?
+        }
+        Err(err) => return Err(format!("FromIdAsync2 join: {err}")),
+    };
+
+    let endpoints = wait_for_ipv4_endpoints(&wfd_dev, cancelled)?;
+    tracing::info!(
+        local_ip = %endpoints.local_ip,
+        remote_ip = %endpoints.remote_ip,
+        "Wi-Fi Direct IPv4 endpoints ready"
+    );
+    if let Ok(mut guard) = devices.lock() {
+        guard.push(wfd_dev);
+    }
+    Ok(endpoints)
+}
+
+#[cfg(target_os = "windows")]
 fn start_p2p_host_on_worker(
     state: &mut WorkerState,
     pin: String,
 ) -> Result<oneshot::Receiver<Result<DirectP2pEndpoints, String>>, String> {
-    use windows::Devices::Enumeration::{
-        DeviceInformationCustomPairing, DevicePairingKinds, DevicePairingProtectionLevel,
-        DevicePairingRequestedEventArgs,
-    };
     use windows::Devices::WiFiDirect::{
         WiFiDirectAdvertisementListenStateDiscoverability, WiFiDirectAdvertisementPublisher,
         WiFiDirectAdvertisementPublisherStatus, WiFiDirectConfigurationMethod,
-        WiFiDirectConnectionListener, WiFiDirectConnectionParameters,
-        WiFiDirectConnectionRequestedEventArgs, WiFiDirectDevice,
+        WiFiDirectConnectionListener, WiFiDirectConnectionRequestedEventArgs,
     };
     use windows::Foundation::TypedEventHandler;
-    use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
-    use windows::core::{HSTRING, Interface, Ref};
+    use windows::core::Ref;
 
     let publisher = WiFiDirectAdvertisementPublisher::new()
         .map_err(|e| format!("WiFiDirectAdvertisementPublisher::new: {e}"))?;
@@ -481,9 +650,9 @@ fn start_p2p_host_on_worker(
     }
     if let Ok(methods) = adv.SupportedConfigurationMethods() {
         let _ = methods.Clear();
+        let _ = methods.Append(WiFiDirectConfigurationMethod::PushButton);
         let _ = methods.Append(WiFiDirectConfigurationMethod::ProvidePin);
         let _ = methods.Append(WiFiDirectConfigurationMethod::DisplayPin);
-        let _ = methods.Append(WiFiDirectConfigurationMethod::PushButton);
     }
 
     let (conn_tx, conn_rx) = oneshot::channel::<Result<DirectP2pEndpoints, String>>();
@@ -511,96 +680,34 @@ fn start_p2p_host_on_worker(
             let devs = Arc::clone(&devices_ref);
             let cancelled = Arc::clone(&cancel_ref);
             std::thread::Builder::new()
-            .name("yestkvm-p2p-accept".into())
-            .spawn(move || {
-                let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-                let result = (|| -> Result<DirectP2pEndpoints, String> {
-                    if cancelled.load(Ordering::Acquire) {
-                        return Err("P2P host cancelled".into());
-                    }
-                    let dev_info = req
-                        .DeviceInformation()
-                        .map_err(|e| format!("DeviceInformation: {e}"))?;
-                    let pairing = dev_info.Pairing().map_err(|e| format!("Pairing: {e}"))?;
-                    let params = WiFiDirectConnectionParameters::new()
-                        .map_err(|e| format!("ConnectionParameters: {e}"))?;
-                    let _ = params.SetGroupOwnerIntent(15);
-                    if let Ok(methods) = params.PreferenceOrderedConfigurationMethods() {
-                        let _ = methods.Clear();
-                        let _ = methods.Append(WiFiDirectConfigurationMethod::ProvidePin);
-                        let _ = methods.Append(WiFiDirectConfigurationMethod::PushButton);
-                    }
-
-                    if !pairing.IsPaired().unwrap_or(false) {
-                        let custom = pairing.Custom().map_err(|e| format!("Custom pairing: {e}"))?;
-                        let pin_h = HSTRING::from(pin_clone.as_str());
-                        let pair_handler = TypedEventHandler::<
-                            DeviceInformationCustomPairing,
-                            DevicePairingRequestedEventArgs,
-                        >::new(move |_, pargs: Ref<DevicePairingRequestedEventArgs>| {
-                            if let Some(ev) = pargs.as_ref() {
-                                match ev.PairingKind() {
-                                    Ok(DevicePairingKinds::ProvidePin) => {
-                                        let _ = ev.AcceptWithPin(&pin_h);
-                                    }
-                                    Ok(_) => {
-                                        let _ = ev.Accept();
-                                    }
-                                    Err(_) => {}
-                                }
-                            }
-                            Ok(())
-                        });
-                        let ptoken = custom
-                            .PairingRequested(&pair_handler)
-                            .map_err(|e| format!("PairingRequested: {e}"))?;
-                        let kinds = DevicePairingKinds(
-                            DevicePairingKinds::ProvidePin.0
-                                | DevicePairingKinds::ConfirmPinMatch.0
-                                | DevicePairingKinds::DisplayPin.0
-                                | DevicePairingKinds::ConfirmOnly.0,
-                        );
-                        let settings: windows::Devices::Enumeration::IDevicePairingSettings =
-                            params.cast().map_err(|e| format!("cast settings: {e}"))?;
-                        let pair_res = custom
-                            .PairWithProtectionLevelAndSettingsAsync(
-                                kinds,
-                                DevicePairingProtectionLevel::Encryption,
-                                &settings,
-                            )
-                            .map_err(|e| format!("PairAsync start: {e}"))?
-                            .join()
-                            .map_err(|e| format!("PairAsync join: {e}"))?;
-                        let _ = custom.RemovePairingRequested(ptoken);
-                        let status = pair_res
-                            .Status()
-                            .map_err(|e| format!("Pair status: {e}"))?;
-                        if status
-                            != windows::Devices::Enumeration::DevicePairingResultStatus::Paired
-                            && status
-                                != windows::Devices::Enumeration::DevicePairingResultStatus::AlreadyPaired
-                        {
-                            return Err(format!("Wi-Fi Direct pairing failed: {status:?}"));
+                .name("yestkvm-p2p-accept".into())
+                .spawn(move || {
+                    let _accept_mta = enter_thread_mta();
+                    let result = (|| -> Result<DirectP2pEndpoints, String> {
+                        if cancelled.load(Ordering::Acquire) {
+                            return Err("P2P host cancelled".into());
                         }
+                        let dev_info = req
+                            .DeviceInformation()
+                            .map_err(|e| format!("DeviceInformation: {e}"))?;
+                        if let Ok(peer_name) = dev_info.Name() {
+                            tracing::info!(
+                                peer = %peer_name.to_string_lossy(),
+                                "Incoming Wi-Fi Direct connection request"
+                            );
+                        }
+                        let params = build_wfd_connection_params(15, false)?;
+                        let endpoints = pair_and_connect_wfd(
+                            &dev_info, &params, &pin_clone, &devs, &cancelled,
+                        )?;
+                        drop(req);
+                        Ok(endpoints)
+                    })();
+                    if let Some(tx) = tx_ref.lock().expect("p2p tx").take() {
+                        let _ = tx.send(result);
                     }
-
-                    let dev_id = dev_info.Id().map_err(|e| format!("DeviceInformation::Id: {e}"))?;
-                    let wfd_dev = WiFiDirectDevice::FromIdAsync2(&dev_id, &params)
-                        .map_err(|e| format!("FromIdAsync2 start: {e}"))?
-                        .join()
-                        .map_err(|e| format!("FromIdAsync2 join: {e}"))?;
-                    let endpoints = wait_for_ipv4_endpoints(&wfd_dev, &cancelled)?;
-                    if let Ok(mut guard) = devs.lock() {
-                        guard.push(wfd_dev);
-                    }
-                    drop(req);
-                    Ok(endpoints)
-                })();
-                if let Some(tx) = tx_ref.lock().expect("p2p tx").take() {
-                    let _ = tx.send(result);
-                }
-            })
-            .ok();
+                })
+                .ok();
             Ok(())
         },
     );
@@ -647,49 +754,58 @@ fn connect_p2p_client_blocking(
     devices: &Arc<Mutex<Vec<windows::Devices::WiFiDirect::WiFiDirectDevice>>>,
     cancelled: &AtomicBool,
 ) -> Result<DirectP2pEndpoints, String> {
-    use windows::Devices::Enumeration::{
-        DeviceInformation, DeviceInformationCustomPairing, DevicePairingKinds,
-        DevicePairingProtectionLevel, DevicePairingRequestedEventArgs,
-    };
-    use windows::Devices::WiFiDirect::{
-        WiFiDirectConfigurationMethod, WiFiDirectConnectionParameters, WiFiDirectDevice,
-        WiFiDirectDeviceSelectorType,
-    };
+    use windows::Devices::Enumeration::{DeviceInformation, DeviceWatcher};
+    use windows::Devices::WiFiDirect::{WiFiDirectDevice, WiFiDirectDeviceSelectorType};
     use windows::Foundation::TypedEventHandler;
-    use windows::core::{HSTRING, Interface, Ref};
+    use windows::core::Ref;
 
     let selector =
         WiFiDirectDevice::GetDeviceSelector2(WiFiDirectDeviceSelectorType::AssociationEndpoint)
             .map_err(|e| format!("GetDeviceSelector2: {e}"))?;
 
     let target_lower = host_device_name.trim().to_ascii_lowercase();
-    let deadline = Instant::now() + Duration::from_secs(12);
-    let mut found_dev: Option<DeviceInformation> = None;
+    let (found_tx, found_rx) = flume::bounded::<DeviceInformation>(1);
+    let watcher = DeviceInformation::CreateWatcherAqsFilter(&selector)
+        .map_err(|e| format!("CreateWatcherAqsFilter: {e}"))?;
 
-    while Instant::now() < deadline && !cancelled.load(Ordering::Acquire) {
-        if let Ok(op) = DeviceInformation::FindAllAsyncAqsFilter(&selector)
-            && let Ok(coll) = op.join()
-        {
-            let count = coll.Size().unwrap_or(0);
-            for i in 0..count {
-                if let Ok(info) = coll.GetAt(i)
-                    && let Ok(name) = info.Name()
+    let target_for_handler = target_lower.clone();
+    let tx_for_handler = found_tx.clone();
+    let added_handler = TypedEventHandler::<DeviceWatcher, DeviceInformation>::new(
+        move |_sender: Ref<DeviceWatcher>, info: Ref<DeviceInformation>| {
+            if let Some(dev) = info.as_ref()
+                && let Ok(name) = dev.Name()
+            {
+                let name_str = name.to_string_lossy().trim().to_string();
+                let n_lower = name_str.to_ascii_lowercase();
+                tracing::info!(peer = %name_str, "Wi-Fi Direct DeviceWatcher discovered peer");
+                if !target_for_handler.is_empty()
+                    && (n_lower == target_for_handler || n_lower.contains(&target_for_handler))
                 {
-                    let n_lower = name.to_string_lossy().trim().to_ascii_lowercase();
-                    if !target_lower.is_empty()
-                        && (n_lower == target_lower || n_lower.contains(&target_lower))
-                    {
-                        found_dev = Some(info);
-                        break;
-                    }
+                    let _ = tx_for_handler.try_send(dev.clone());
                 }
             }
-        }
-        if found_dev.is_some() {
+            Ok(())
+        },
+    );
+    let added_token = watcher
+        .Added(&added_handler)
+        .map_err(|e| format!("DeviceWatcher::Added: {e}"))?;
+    if let Err(e) = watcher.Start() {
+        let _ = watcher.RemoveAdded(added_token);
+        return Err(format!("DeviceWatcher::Start: {e}"));
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(18);
+    let mut found_dev: Option<DeviceInformation> = None;
+    while Instant::now() < deadline && !cancelled.load(Ordering::Acquire) {
+        if let Ok(info) = found_rx.recv_timeout(Duration::from_millis(100)) {
+            found_dev = Some(info);
             break;
         }
-        std::thread::sleep(Duration::from_millis(450));
     }
+
+    let _ = watcher.Stop();
+    let _ = watcher.RemoveAdded(added_token);
 
     if cancelled.load(Ordering::Acquire) {
         return Err("Wi-Fi Direct client connect cancelled".into());
@@ -698,79 +814,8 @@ fn connect_p2p_client_blocking(
         format!("Peer '{host_device_name}' was not found via Wi-Fi Direct discovery")
     })?;
 
-    let params =
-        WiFiDirectConnectionParameters::new().map_err(|e| format!("ConnectionParameters: {e}"))?;
-    let _ = params.SetGroupOwnerIntent(0);
-    if let Ok(methods) = params.PreferenceOrderedConfigurationMethods() {
-        let _ = methods.Clear();
-        let _ = methods.Append(WiFiDirectConfigurationMethod::ProvidePin);
-        let _ = methods.Append(WiFiDirectConfigurationMethod::PushButton);
-        let _ = methods.Append(WiFiDirectConfigurationMethod::DisplayPin);
-    }
-
-    let pairing = dev_info.Pairing().map_err(|e| format!("Pairing: {e}"))?;
-    if !pairing.IsPaired().unwrap_or(false) {
-        let custom = pairing
-            .Custom()
-            .map_err(|e| format!("Custom pairing: {e}"))?;
-        let pin_h = HSTRING::from(pin);
-        let handler = TypedEventHandler::<
-            DeviceInformationCustomPairing,
-            DevicePairingRequestedEventArgs,
-        >::new(move |_, pargs: Ref<DevicePairingRequestedEventArgs>| {
-            if let Some(ev) = pargs.as_ref() {
-                match ev.PairingKind() {
-                    Ok(DevicePairingKinds::ProvidePin) => {
-                        let _ = ev.AcceptWithPin(&pin_h);
-                    }
-                    Ok(_) => {
-                        let _ = ev.Accept();
-                    }
-                    Err(_) => {}
-                }
-            }
-            Ok(())
-        });
-        let token = custom
-            .PairingRequested(&handler)
-            .map_err(|e| format!("PairingRequested: {e}"))?;
-        let kinds = DevicePairingKinds(
-            DevicePairingKinds::ProvidePin.0
-                | DevicePairingKinds::ConfirmPinMatch.0
-                | DevicePairingKinds::DisplayPin.0
-                | DevicePairingKinds::ConfirmOnly.0,
-        );
-        let settings: windows::Devices::Enumeration::IDevicePairingSettings =
-            params.cast().map_err(|e| format!("cast settings: {e}"))?;
-        let pair_res = custom
-            .PairWithProtectionLevelAndSettingsAsync(
-                kinds,
-                DevicePairingProtectionLevel::Encryption,
-                &settings,
-            )
-            .map_err(|e| format!("PairAsync: {e}"))?
-            .join()
-            .map_err(|e| format!("PairAsync join: {e}"))?;
-        let _ = custom.RemovePairingRequested(token);
-        let status = pair_res.Status().map_err(|e| format!("Pair status: {e}"))?;
-        if status != windows::Devices::Enumeration::DevicePairingResultStatus::Paired
-            && status != windows::Devices::Enumeration::DevicePairingResultStatus::AlreadyPaired
-        {
-            return Err(format!("Wi-Fi Direct pairing failed: {status:?}"));
-        }
-    }
-
-    let dev_id = dev_info
-        .Id()
-        .map_err(|e| format!("DeviceInformation::Id: {e}"))?;
-    let wfd_dev = WiFiDirectDevice::FromIdAsync2(&dev_id, &params)
-        .map_err(|e| format!("FromIdAsync2 start: {e}"))?
-        .join()
-        .map_err(|e| format!("FromIdAsync2 join: {e}"))?;
-    let endpoints = wait_for_ipv4_endpoints(&wfd_dev, cancelled)?;
-    if let Ok(mut guard) = devices.lock() {
-        guard.push(wfd_dev);
-    }
+    let params = build_wfd_connection_params(0, true)?;
+    let endpoints = pair_and_connect_wfd(&dev_info, &params, pin, devices, cancelled)?;
     // Brief settle for NDIS virtual miniport IPv4 route binding.
     std::thread::sleep(Duration::from_millis(250));
     Ok(endpoints)
@@ -787,7 +832,7 @@ fn wait_for_ipv4_endpoints(
     wfd_dev: &windows::Devices::WiFiDirect::WiFiDirectDevice,
     cancelled: &AtomicBool,
 ) -> Result<DirectP2pEndpoints, String> {
-    let deadline = Instant::now() + Duration::from_secs(4);
+    let deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < deadline && !cancelled.load(Ordering::Acquire) {
         if let Ok(pairs) = wfd_dev.GetConnectionEndpointPairs() {
             let count = pairs.Size().unwrap_or(0);
