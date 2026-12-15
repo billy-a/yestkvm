@@ -32,8 +32,8 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::Media::MediaFoundation::IMFDXGIDeviceManager;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_CONTROL, VK_ESCAPE, VK_F11, VK_MENU,
-    VK_RETURN,
+    GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_CONTROL, VK_ESCAPE, VK_F4, VK_F11,
+    VK_LWIN, VK_MENU, VK_RETURN, VK_RWIN, VK_SPACE, VK_TAB,
 };
 use windows::Win32::UI::Input::{
     GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RID_INPUT, RIDEV_REMOVE,
@@ -47,14 +47,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SW_HIDE, SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
     SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
     SetWindowPlacement, SetWindowPos, SetWindowTextW, ShowCursor, ShowWindow, TranslateMessage,
-    WINDOW_EX_STYLE, WINDOWPLACEMENT, WM_ACTIVATE, WM_APP, WM_CLOSE, WM_DESTROY, WM_INPUT,
-    WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
-    WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETFOCUS,
-    WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW,
-    WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE, XBUTTON1,
+    WINDOW_EX_STYLE, WINDOWPLACEMENT, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY,
+    WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
+    WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    WM_SETFOCUS, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_XBUTTONDOWN, WM_XBUTTONUP,
+    WNDCLASSW, WS_MAXIMIZE, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE, XBUTTON1,
 };
 use windows::core::{Interface, PCWSTR, w};
 
+const WM_APP_EXIT_FULLSCREEN: u32 = WM_APP + 3;
 const WM_APP_UPDATE_TITLE: u32 = WM_APP + 41;
 const WM_APP_FINISH_DRAG_FOLLOW: u32 = WM_APP + 42;
 const DRAG_FOLLOW_TIMER_ID: usize = 7;
@@ -98,6 +99,7 @@ struct ViewerShared {
     closed: Arc<AtomicBool>,
     game_locked: Arc<AtomicBool>,
     follow_drag: Arc<AtomicBool>,
+    is_display: bool,
     fullscreen: AtomicBool,
     cursor_hidden_count: std::sync::atomic::AtomicI32,
     opened_at: Instant,
@@ -369,6 +371,18 @@ fn ctrl_and_alt_down() -> bool {
     unsafe { GetKeyState(i32::from(VK_CONTROL.0)) < 0 && GetKeyState(i32::from(VK_MENU.0)) < 0 }
 }
 
+/// Returns `true` when a key combination should stay on the local Windows desktop instead of
+/// forwarding into the streamed remote window/display viewer.
+fn should_pass_key_to_local_os(vk: u16, alt_down: bool, game_locked: bool) -> bool {
+    if game_locked {
+        return false;
+    }
+    if vk == VK_LWIN.0 || vk == VK_RWIN.0 {
+        return true;
+    }
+    alt_down && (vk == VK_F4.0 || vk == VK_SPACE.0 || vk == VK_TAB.0 || vk == VK_ESCAPE.0)
+}
+
 fn signed_lo_word(lparam: LPARAM) -> i32 {
     (lparam.0 & 0xFFFF) as i16 as i32
 }
@@ -414,6 +428,12 @@ unsafe extern "system" fn viewer_wnd_proc(
         }
         WM_APP_FINISH_DRAG_FOLLOW => {
             shared.finish_drag_follow(hwnd);
+            LRESULT(0)
+        }
+        WM_APP_EXIT_FULLSCREEN => {
+            if shared.fullscreen.load(Ordering::Acquire) {
+                shared.toggle_fullscreen(hwnd);
+            }
             LRESULT(0)
         }
         WM_TIMER => {
@@ -613,14 +633,16 @@ unsafe extern "system" fn viewer_wnd_proc(
             }
 
             // Local viewer hotkeys (`Ctrl+Alt+G` = Game Mouse Lock, `F11` / `Alt+Enter` = Fullscreen,
-            // `Ctrl+Alt+D` = Close Fullscreen Extended Display viewer).
+            // `Ctrl+Alt+D` = Close Extended Display viewer).
             if pressed && !is_repeat && ctrl_and_alt_down() {
                 if vk == VK_G_KEY {
                     let next = !shared.game_locked.load(Ordering::Acquire);
                     shared.set_game_lock(hwnd, next);
                     return LRESULT(0);
                 }
-                if vk == VK_D_KEY && shared.fullscreen.load(Ordering::Acquire) {
+                if vk == VK_D_KEY
+                    && (shared.is_display || shared.fullscreen.load(Ordering::Acquire))
+                {
                     // SAFETY: Closes Extended Display viewer cleanly via hotkey.
                     unsafe {
                         let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
@@ -636,6 +658,14 @@ unsafe extern "system" fn viewer_wnd_proc(
                 return LRESULT(0);
             }
 
+            let alt_down =
+                (lparam.0 & (1 << 29)) != 0 || matches!(msg, WM_SYSKEYDOWN | WM_SYSKEYUP);
+            if should_pass_key_to_local_os(vk, alt_down, shared.game_locked.load(Ordering::Acquire))
+            {
+                // SAFETY: Keep local Windows shortcuts (`Alt+F4`, `Alt+Space`, `Alt+Tab`, `Win`) local.
+                return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+            }
+
             let _ = shared.input_tx.send(StreamInputEvent::KeyEvent {
                 scan_code,
                 virtual_key: u32::from(vk),
@@ -645,8 +675,13 @@ unsafe extern "system" fn viewer_wnd_proc(
         }
         WM_KILLFOCUS => {
             shared.set_game_lock(hwnd, false);
+            // SAFETY: Releases mouse capture cleanly when another local window takes focus.
+            unsafe {
+                let _ = ReleaseCapture();
+            }
             LRESULT(0)
         }
+        WM_CAPTURECHANGED => LRESULT(0),
         WM_ACTIVATE => {
             if (wparam.0 & 0xFFFF) == 0 {
                 shared.set_game_lock(hwnd, false);
@@ -696,6 +731,21 @@ impl ViewerControlHandle {
             }
         }
     }
+
+    pub fn exit_fullscreen(&self) {
+        let raw = self.hwnd_raw.load(Ordering::Acquire);
+        if raw != 0 {
+            // SAFETY: Asks the viewer window thread to leave F11 borderless fullscreen cleanly.
+            unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(raw as *mut c_void)),
+                    WM_APP_EXIT_FULLSCREEN,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        }
+    }
 }
 
 /// Hardware-accelerated native DXGI window rendering decoded remote frames and capturing viewer input.
@@ -721,6 +771,7 @@ impl DxgiStreamViewer {
         video_w: u32,
         video_h: u32,
         spawn_mode: StreamSpawnMode,
+        is_display: bool,
     ) -> Result<Self, String> {
         let (input_tx, input_rx) = flume::unbounded();
         let closed = Arc::new(AtomicBool::new(false));
@@ -753,6 +804,7 @@ impl DxgiStreamViewer {
                     video_w,
                     video_h,
                     spawn_mode,
+                    is_display,
                     input_tx,
                     closed_ref.clone(),
                     lock_ref,
@@ -809,6 +861,7 @@ impl DxgiStreamViewer {
         video_w: u32,
         video_h: u32,
         spawn_mode: StreamSpawnMode,
+        is_display: bool,
         input_tx: flume::Sender<StreamInputEvent>,
         closed: Arc<AtomicBool>,
         game_locked: Arc<AtomicBool>,
@@ -846,7 +899,7 @@ impl DxgiStreamViewer {
             match spawn_mode {
                 StreamSpawnMode::BorderlessFullscreen => {
                     let mut pt = POINT::default();
-                    // SAFETY: Resolves current cursor monitor bounds for borderless extended display.
+                    // SAFETY: Resolves cursor monitor work area (above taskbar) for maximized extended display.
                     unsafe {
                         let _ = GetCursorPos(&raw mut pt);
                     }
@@ -858,10 +911,10 @@ impl DxgiStreamViewer {
                     let (mx, my, mw, mh) = if unsafe { GetMonitorInfoW(mon, &raw mut mi) }.as_bool()
                     {
                         (
-                            mi.rcMonitor.left,
-                            mi.rcMonitor.top,
-                            (mi.rcMonitor.right - mi.rcMonitor.left).max(640),
-                            (mi.rcMonitor.bottom - mi.rcMonitor.top).max(480),
+                            mi.rcWork.left,
+                            mi.rcWork.top,
+                            (mi.rcWork.right - mi.rcWork.left).max(640),
+                            (mi.rcWork.bottom - mi.rcWork.top).max(480),
                         )
                     } else {
                         // SAFETY: Primary display size fallback.
@@ -881,8 +934,8 @@ impl DxgiStreamViewer {
                         my,
                         mw,
                         mh,
-                        WS_POPUP | WS_VISIBLE,
-                        true,
+                        WS_OVERLAPPEDWINDOW | WS_VISIBLE | WS_MAXIMIZE,
+                        false,
                     )
                 }
                 StreamSpawnMode::DragAtCursor { cursor_x, cursor_y } => {
@@ -1025,6 +1078,7 @@ impl DxgiStreamViewer {
             closed,
             game_locked,
             follow_drag,
+            is_display,
             fullscreen: AtomicBool::new(init_fullscreen),
             cursor_hidden_count: std::sync::atomic::AtomicI32::new(0),
             opened_at: Instant::now(),
@@ -1099,6 +1153,10 @@ impl DxgiStreamViewer {
 
     pub fn is_game_locked(&self) -> bool {
         self.shared.game_locked.load(Ordering::Acquire)
+    }
+
+    pub fn is_fullscreen(&self) -> bool {
+        self.shared.fullscreen.load(Ordering::Acquire)
     }
 
     pub fn take_input_receiver(&self) -> Option<flume::Receiver<StreamInputEvent>> {
@@ -1335,5 +1393,34 @@ pub fn close_hwnd(hwnd_id: u64) {
                 LPARAM(0),
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_pass_key_to_local_os;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        VK_ESCAPE, VK_F4, VK_LWIN, VK_RETURN, VK_RWIN, VK_SPACE, VK_TAB,
+    };
+
+    #[test]
+    fn local_os_shortcuts_bypass_viewer_unless_game_locked() {
+        assert!(should_pass_key_to_local_os(VK_LWIN.0, false, false));
+        assert!(should_pass_key_to_local_os(VK_RWIN.0, false, false));
+        assert!(should_pass_key_to_local_os(VK_F4.0, true, false));
+        assert!(should_pass_key_to_local_os(VK_SPACE.0, true, false));
+        assert!(should_pass_key_to_local_os(VK_TAB.0, true, false));
+        assert!(should_pass_key_to_local_os(VK_ESCAPE.0, true, false));
+
+        assert!(!should_pass_key_to_local_os(VK_F4.0, false, false));
+        assert!(!should_pass_key_to_local_os(VK_TAB.0, false, false));
+        assert!(!should_pass_key_to_local_os(b'A' as u16, false, false));
+        assert!(!should_pass_key_to_local_os(VK_RETURN.0, false, false));
+        assert!(!should_pass_key_to_local_os(VK_RETURN.0, true, false));
+
+        // Game Lock keeps all shortcuts inside the game.
+        assert!(!should_pass_key_to_local_os(VK_LWIN.0, false, true));
+        assert!(!should_pass_key_to_local_os(VK_TAB.0, true, true));
+        assert!(!should_pass_key_to_local_os(VK_F4.0, true, true));
     }
 }

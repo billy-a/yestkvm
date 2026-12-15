@@ -51,6 +51,7 @@ pub struct SessionCoordinator {
     stream_ev_tx: Option<flume::Sender<ControlMessage>>,
     drag_stream_tx: Option<flume::Sender<(WindowId, i32, i32)>>,
     drag_release_tx: Option<flume::Sender<()>>,
+    exit_fullscreen_tx: Option<flume::Sender<()>>,
     window_streaming_enabled: bool,
     drag_to_stream_enabled: bool,
     extended_display_active: bool,
@@ -155,6 +156,7 @@ impl SessionCoordinator {
             stream_ev_tx: None,
             drag_stream_tx: None,
             drag_release_tx: None,
+            exit_fullscreen_tx: None,
             window_streaming_enabled: false,
             drag_to_stream_enabled: true,
             extended_display_active: false,
@@ -177,6 +179,21 @@ impl SessionCoordinator {
 
     pub fn set_drag_release_tx(&mut self, tx: flume::Sender<()>) {
         self.drag_release_tx = Some(tx);
+    }
+
+    pub fn set_exit_fullscreen_tx(&mut self, tx: flume::Sender<()>) {
+        self.exit_fullscreen_tx = Some(tx);
+    }
+
+    fn maybe_exit_viewer_fullscreen_for_local_window(&self, window_id: WindowId) {
+        if let Some(tx) = &self.exit_fullscreen_tx {
+            let is_viewer = self.switcher.find_local_window(window_id).is_some_and(|w| {
+                w.title.contains("Yest KVM Extended Display") || w.title.contains("Yest KVM Stream")
+            });
+            if !is_viewer {
+                let _ = tx.try_send(());
+            }
+        }
     }
 
     pub fn set_extended_display_active(&mut self, active: bool) {
@@ -561,6 +578,7 @@ impl SessionCoordinator {
         self.switcher.bump_window_mru(target_peer, window_id);
 
         if target_peer == self.switcher.local_peer_id() {
+            self.maybe_exit_viewer_fullscreen_for_local_window(window_id);
             let was_remote = self.forwarding_active;
             self.edge_detector.mark_returned();
             self.set_forwarding_active(false);
@@ -819,6 +837,7 @@ impl SessionCoordinator {
                 self.emit_overlay_event(OverlayIpcEvent::Hide);
                 if let Some(target) = self.switcher.commit_overlay() {
                     if target.peer_id == self.switcher.local_peer_id() {
+                        self.maybe_exit_viewer_fullscreen_for_local_window(target.window_id);
                         let was_remote = self.forwarding_active;
                         self.edge_detector.mark_returned();
                         self.set_forwarding_active(false);
@@ -1016,6 +1035,7 @@ impl SessionCoordinator {
                 self.remote_controlling_us = true;
                 self.entered_at = Some(Instant::now());
                 self.edge_detector.mark_returned();
+                self.maybe_exit_viewer_fullscreen_for_local_window(window_id);
                 let (outcome, center) = self.switcher.focus_local(window_id, warp_cursor);
                 if warp_cursor {
                     let target_pos = center

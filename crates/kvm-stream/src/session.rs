@@ -445,11 +445,12 @@ impl WindowStreamReceiverHandle {
         {
             tune_video_tcp_stream(&tcp_stream);
             let viewer_title = if is_display {
-                format!("{title} | Yest KVM Extended Display (F11 windowed, Ctrl+Alt+D close)")
+                format!("{title} | Yest KVM Extended Display (F11 fullscreen, Ctrl+Alt+D close)")
             } else {
                 format!("{title} ({app_name}) | Yest KVM Stream (Ctrl+Alt+G lock)")
             };
-            let viewer = DxgiStreamViewer::open(viewer_title, width, height, spawn_mode)?;
+            let viewer =
+                DxgiStreamViewer::open(viewer_title, width, height, spawn_mode, is_display)?;
             let viewer_control = viewer.control_handle();
             let viewer_closed = viewer.closed_flag();
             let input_rx = viewer.take_input_receiver();
@@ -527,7 +528,11 @@ impl WindowStreamReceiverHandle {
                         if fps_start.elapsed() >= Duration::from_secs(1) {
                             stats_dec.fps.store(fps_count, Ordering::Release);
                             let lock_hint = if is_display {
-                                "F11: Windowed · Ctrl+Alt+D: Exit"
+                                if viewer.is_fullscreen() {
+                                    "F11: Windowed · Ctrl+Alt+D: Close"
+                                } else {
+                                    "F11: Fullscreen · Ctrl+Alt+D: Close"
+                                }
                             } else if viewer.is_game_locked() {
                                 "MOUSE LOCKED [Ctrl+Alt+G]"
                             } else {
@@ -599,6 +604,11 @@ impl WindowStreamReceiverHandle {
     pub fn finish_drag_follow(&self) {
         #[cfg(target_os = "windows")]
         self.viewer_control.finish_drag_follow();
+    }
+
+    pub fn exit_fullscreen(&self) {
+        #[cfg(target_os = "windows")]
+        self.viewer_control.exit_fullscreen();
     }
 
     pub fn take_input_receiver(&self) -> Option<flume::Receiver<StreamInputEvent>> {

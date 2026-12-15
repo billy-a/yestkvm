@@ -1154,8 +1154,8 @@ export component SettingsWindow inherits Window {
                                 spacing: 8px;
                                 Text {
                                     text: root.active-streams.length > 0
-                                        ? root.active-streams.length + " active · F11 fullscreen · Ctrl+Alt+D close display · Ctrl+Alt+G mouse lock"
-                                        : (root.has-connected-peer ? "Extend a display or drag a window to the linked edge" : "Connect to another PC first to start streaming");
+                                        ? root.active-streams.length + " active · F11 fullscreen · Ctrl+Alt+D close · Ctrl+Alt+G mouse lock"
+                                        : (root.has-connected-peer ? "Stream single apps below, or extend a virtual display above" : "Connect to another PC first to start streaming");
                                     color: root.active-streams.length > 0 ? Theme.accent : Theme.ink-muted;
                                     font-size: 11px;
                                     vertical-alignment: center;
@@ -1216,7 +1216,7 @@ export component SettingsWindow inherits Window {
 
                                             WinButton {
                                                 y: (parent.height - self.height) / 2;
-                                                label: "Extend";
+                                                label: disp.is-primary && !disp.is-virtual ? "Mirror" : "Extend";
                                                 variant: disp.is-virtual ? "primary" : "secondary";
                                                 disabled: !root.has-connected-peer;
                                                 clicked => { root.start-display-stream(disp.monitor-id); }

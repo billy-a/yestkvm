@@ -478,3 +478,83 @@ async fn extended_display_pauses_edge_stealing_and_routes_display_input() {
     let events = emitted.lock().unwrap().clone();
     assert!(events.contains(&EmulatedInputEvent::MouseMoveAbs { x: 3839, y: 1079 }));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn focus_window_req_exits_fullscreen_for_non_viewer_local_windows() {
+    let (_id_a, sess_a, id_b, sess_b, _listener) = make_paired_sessions().await;
+    let emitted = Arc::new(Mutex::new(Vec::<EmulatedInputEvent>::new()));
+
+    let win_mgr = MockWindowManager::new(vec![
+        WindowInfo {
+            peer_id: id_b,
+            peer_name: "Target".into(),
+            window_id: WindowId(101),
+            app_name: "notepad.exe".into(),
+            title: "Notes - Notepad".into(),
+            icon_hash: None,
+            thumbnail_hash: None,
+            is_elevated: false,
+            last_active_ms: 200,
+        },
+        WindowInfo {
+            peer_id: id_b,
+            peer_name: "Target".into(),
+            window_id: WindowId(102),
+            app_name: "yestkvm.exe".into(),
+            title: "Display 2 | Yest KVM Extended Display (F11 fullscreen, Ctrl+Alt+D close)"
+                .into(),
+            icon_hash: None,
+            thumbnail_hash: None,
+            is_elevated: false,
+            last_active_ms: 300,
+        },
+    ]);
+
+    let mut coord_b = SessionCoordinator::start_full(
+        Arc::clone(&sess_b),
+        id_b,
+        Box::new(MockInputCapture::new()),
+        Box::new(SharedEmu(Arc::clone(&emitted))),
+        Box::new(win_mgr),
+        Box::new(MockClipboardProvider::default()),
+        None,
+        NetworkQuality::Ethernet,
+        false,
+        true,
+    )
+    .unwrap();
+    coord_b.sync_local_windows().unwrap();
+
+    let (fs_tx, fs_rx) = flume::unbounded();
+    coord_b.set_exit_fullscreen_tx(fs_tx);
+
+    // Focusing the Yest KVM display viewer itself must NOT exit its fullscreen mode.
+    sess_a
+        .send_control(ControlMessage::FocusWindowReq {
+            window_id: WindowId(102),
+            warp_cursor: false,
+        })
+        .unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(2), coord_b.step())
+        .await
+        .expect("step viewer focus");
+    assert!(
+        fs_rx.try_recv().is_err(),
+        "focusing Yest KVM viewer must keep fullscreen"
+    );
+
+    // Focusing any other local window (e.g. Notepad) via FocusWindowReq MUST exit viewer fullscreen.
+    sess_a
+        .send_control(ControlMessage::FocusWindowReq {
+            window_id: WindowId(101),
+            warp_cursor: false,
+        })
+        .unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(2), coord_b.step())
+        .await
+        .expect("step non-viewer focus");
+    assert!(
+        fs_rx.try_recv().is_ok(),
+        "focusing non-viewer local window must request viewer fullscreen exit"
+    );
+}

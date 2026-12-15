@@ -199,6 +199,26 @@ pub fn probe_display_outputs() -> Vec<DisplayOutputInfo> {
         .collect()
 }
 
+fn has_vdd_control_package() -> bool {
+    let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") else {
+        return false;
+    };
+    let base = std::path::PathBuf::from(local_app_data);
+    if base.join(r"YestKVM\VDD-Control").exists() {
+        return true;
+    }
+    let winget_pkgs = base.join(r"Microsoft\WinGet\Packages");
+    let Ok(entries) = std::fs::read_dir(winget_pkgs) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.starts_with("VirtualDrivers.Virtual-Display-Driver"))
+    })
+}
+
 /// Reports whether a Virtual Display Driver (`IddCx` / `VirtualDrivers/Virtual-Display-Driver`) is active or installed.
 pub fn detect_vdd_status(outputs: &[DisplayOutputInfo]) -> (bool, String) {
     if let Some(v) = outputs.iter().find(|o| o.is_virtual) {
@@ -217,6 +237,12 @@ pub fn detect_vdd_status(outputs: &[DisplayOutputInfo]) -> (bool, String) {
         return (
             true,
             "Installed. Turn on Extend in Windows Display Settings.".into(),
+        );
+    }
+    if has_vdd_control_package() {
+        return (
+            false,
+            "VDD Control downloaded. Open it to install the driver, then click Refresh.".into(),
         );
     }
     if outputs.len() > 1 {

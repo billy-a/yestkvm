@@ -37,7 +37,7 @@ use kvm_stream::{
 use kvm_window_mgr::mock::MockWindowManager;
 use kvm_window_mgr::{FocusResult, WindowManager};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs, UdpSocket};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1645,7 +1645,7 @@ fn spawn_local_ipc_server(
                                             match reply_rx.await {
                                                 Ok(Ok(stream_id)) => IpcResponse::Ok {
                                                     message: format!(
-                                                        "Extended display stream #{stream_id} started."
+                                                        "Display stream #{stream_id} started."
                                                     ),
                                                 },
                                                 Ok(Err(err)) => IpcResponse::Error(err),
@@ -2834,6 +2834,7 @@ enum P2pAsyncEvent {
 struct PendingOutboundOffer {
     stream_id: u64,
     target: StreamTarget,
+    is_extended_virtual: bool,
     title: String,
     app_name: String,
     enc_w: u32,
@@ -2908,6 +2909,7 @@ struct ActiveVideoStreams {
     listener_port: Option<u16>,
     pending_outbound: HashMap<u64, PendingOutboundOffer>,
     senders: HashMap<u64, WindowStreamSenderHandle>,
+    outbound_extended_ids: HashSet<u64>,
     receivers: HashMap<u64, WindowStreamReceiverHandle>,
     drag_released_seq: u64,
     async_tx: mpsc::Sender<StreamAsyncEvent>,
@@ -2943,6 +2945,7 @@ impl ActiveVideoStreams {
             listener_port: video_listener.and_then(|l| l.local_tcp_addr().ok().map(|a| a.port())),
             pending_outbound: HashMap::new(),
             senders: HashMap::new(),
+            outbound_extended_ids: HashSet::new(),
             receivers: HashMap::new(),
             drag_released_seq: 0,
             async_tx,
@@ -2963,12 +2966,18 @@ impl ActiveVideoStreams {
                     .senders
                     .values()
                     .any(|s| !s.stats().is_display && s.stats().window_id == *wid),
-                StreamTarget::Display { .. } => self.has_outbound_display(),
+                StreamTarget::Display { .. } => self.senders.values().any(|s| s.stats().is_display),
             }
     }
 
-    fn has_outbound_display(&self) -> bool {
-        self.senders.values().any(|s| s.stats().is_display)
+    fn has_outbound_extended_display(&self) -> bool {
+        !self.outbound_extended_ids.is_empty()
+    }
+
+    fn exit_all_viewer_fullscreen(&self) {
+        for r in self.receivers.values() {
+            r.exit_fullscreen();
+        }
     }
 
     fn finish_all_drag_follows(&mut self) {
@@ -3043,6 +3052,7 @@ impl ActiveVideoStreams {
             StreamTarget::Window(window_id),
             window_id,
             spawn_mode,
+            false,
             info.title,
             info.app_name,
             src_w,
@@ -3071,7 +3081,17 @@ impl ActiveVideoStreams {
         .cloned()
         .ok_or_else(|| format!("Display output '{monitor_id}' not found."))?;
 
-        let label = format!("Display {}", chosen.monitor_id);
+        let is_extended_display = outputs.len() > 1 && (chosen.is_virtual || !chosen.is_primary);
+        let spawn_mode = if is_extended_display {
+            StreamSpawnMode::BorderlessFullscreen
+        } else {
+            StreamSpawnMode::NormalWindow
+        };
+        let label = if is_extended_display {
+            format!("Display {}", chosen.monitor_id)
+        } else {
+            format!("Mirror {}", chosen.monitor_id)
+        };
         let target = StreamTarget::Display {
             monitor_id: chosen.monitor_id,
             rect_x: chosen.x,
@@ -3082,7 +3102,8 @@ impl ActiveVideoStreams {
         self.start_outbound_target(
             target,
             WindowId(0),
-            StreamSpawnMode::BorderlessFullscreen,
+            spawn_mode,
+            is_extended_display,
             label,
             chosen.adapter_name,
             chosen.width.max(64) as u32,
@@ -3097,6 +3118,7 @@ impl ActiveVideoStreams {
         target: StreamTarget,
         window_id: WindowId,
         spawn_mode: StreamSpawnMode,
+        is_extended_virtual: bool,
         title: String,
         app_name: String,
         src_w: u32,
@@ -3140,6 +3162,7 @@ impl ActiveVideoStreams {
             PendingOutboundOffer {
                 stream_id,
                 target: target.clone(),
+                is_extended_virtual,
                 title: title.clone(),
                 app_name: app_name.clone(),
                 enc_w,
@@ -3197,8 +3220,11 @@ impl ActiveVideoStreams {
             Some(self.ended_tx.clone()),
         )?;
         coordinator.register_outbound_stream(pending.stream_id, pending.target);
+        if pending.is_extended_virtual {
+            self.outbound_extended_ids.insert(pending.stream_id);
+        }
         self.senders.insert(pending.stream_id, handle);
-        coordinator.set_extended_display_active(self.has_outbound_display());
+        coordinator.set_extended_display_active(self.has_outbound_extended_display());
         Ok(())
     }
 
@@ -3368,12 +3394,13 @@ impl ActiveVideoStreams {
                 }
                 if let Some(mut s) = self.senders.remove(&stream_id) {
                     s.stop();
+                    self.outbound_extended_ids.remove(&stream_id);
                     coordinator.unregister_outbound_stream(stream_id);
                 }
                 if let Some(mut r) = self.receivers.remove(&stream_id) {
                     r.stop();
                 }
-                coordinator.set_extended_display_active(self.has_outbound_display());
+                coordinator.set_extended_display_active(self.has_outbound_extended_display());
             }
             ControlMessage::WindowStreamKeyframeReq { stream_id } => {
                 if let Some(sender) = self.senders.get(&stream_id) {
@@ -3503,6 +3530,7 @@ impl ActiveVideoStreams {
         let mut stopped_any = false;
         if let Some(mut s) = self.senders.remove(&stream_id) {
             s.stop();
+            self.outbound_extended_ids.remove(&stream_id);
             coordinator.unregister_outbound_stream(stream_id);
             stopped_any = true;
         }
@@ -3511,7 +3539,7 @@ impl ActiveVideoStreams {
             stopped_any = true;
         }
         if stopped_any {
-            coordinator.set_extended_display_active(self.has_outbound_display());
+            coordinator.set_extended_display_active(self.has_outbound_extended_display());
             tracing::info!(stream_id, %reason, "window stream ended; notifying peer");
             let _ = coordinator.send_control_message(ControlMessage::WindowStreamStop {
                 stream_id,
@@ -3558,6 +3586,7 @@ impl ActiveVideoStreams {
         for id in sender_ids {
             if let Some(mut s) = self.senders.remove(&id) {
                 s.stop();
+                self.outbound_extended_ids.remove(&id);
                 coordinator.unregister_outbound_stream(id);
                 if notify_peer {
                     let _ = coordinator.send_control_message(ControlMessage::WindowStreamStop {
@@ -3586,7 +3615,7 @@ impl ActiveVideoStreams {
                 count += 1;
             }
         }
-        coordinator.set_extended_display_active(self.has_outbound_display());
+        coordinator.set_extended_display_active(self.has_outbound_extended_display());
         count
     }
 }
@@ -3711,6 +3740,8 @@ async fn run_active_session(
     coordinator.set_drag_stream_sender(drag_stream_tx);
     let (drag_release_tx, drag_release_rx) = flume::unbounded::<()>();
     coordinator.set_drag_release_tx(drag_release_tx);
+    let (exit_fs_tx, exit_fs_rx) = flume::unbounded::<()>();
+    coordinator.set_exit_fullscreen_tx(exit_fs_tx);
     coordinator.set_unified_alt_tab(current_unified);
     coordinator.set_mouse_scale(initial_dpi_scaling, initial_sensitivity);
     coordinator.set_window_streaming_flags(initial_stream_enabled, initial_drag_to_stream);
@@ -4263,6 +4294,9 @@ async fn run_active_session(
             }
             Ok(()) = drag_release_rx.recv_async() => {
                 video_streams.finish_all_drag_follows();
+            }
+            Ok(()) = exit_fs_rx.recv_async() => {
+                video_streams.exit_all_viewer_fullscreen();
             }
             Some(stream_ev) = video_streams.async_rx.recv() => {
                 video_streams.handle_async(stream_ev, &mut coordinator, ipc_state);
