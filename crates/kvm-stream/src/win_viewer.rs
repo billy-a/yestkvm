@@ -1,0 +1,1004 @@
+//! Native Win32 + DXGI SwapChain1 hardware stream viewer window with aspect-ratio
+//! letterboxing, borderless fullscreen (`F11` / `Alt+Enter`), and FPS Game Mouse Lock
+//! (`Ctrl+Alt+G` using `ClipCursor` + mouse-only Raw Input).
+
+use crate::win_capture::{create_d3d11_device, ensure_winrt_mta};
+use crate::win_codec::{D3D11VideoColorConverter, DecodedVideoFrame, create_dxgi_device_manager};
+use crate::{StreamInputEvent, compute_letterbox_viewport, map_client_point_to_norm};
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread::JoinHandle;
+use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Direct3D11::{
+    ID3D11Device, ID3D11DeviceContext, ID3D11RenderTargetView, ID3D11Texture2D,
+};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
+};
+use windows::Win32::Graphics::Dxgi::{
+    DXGI_MWA_NO_ALT_ENTER, DXGI_PRESENT, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
+    DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT,
+    IDXGIDevice, IDXGIFactory2, IDXGISwapChain1,
+};
+use windows::Win32::Graphics::Gdi::{
+    ClientToScreen, CreateSolidBrush, HBRUSH, InvalidateRect, MONITOR_DEFAULTTONEAREST,
+    MONITORINFO, MonitorFromWindow,
+};
+use windows::Win32::Media::MediaFoundation::IMFDXGIDeviceManager;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, VK_CONTROL, VK_F11, VK_MENU, VK_RETURN,
+};
+use windows::Win32::UI::Input::{
+    GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RID_INPUT, RIDEV_REMOVE,
+    RIM_TYPEMOUSE, RegisterRawInputDevices,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    AdjustWindowRectEx, ClipCursor, CreateWindowExW, DefWindowProcW, DestroyWindow,
+    DispatchMessageW, GWL_STYLE, GetClientRect, GetMessageW, GetWindowLongPtrW,
+    GetWindowLongPtrW as GetWinLong, GetWindowPlacement, HWND_TOP, KillTimer, PostMessageW,
+    PostQuitMessage, RegisterClassW, SW_HIDE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOOWNERZORDER,
+    SWP_NOZORDER, SetTimer, SetWindowLongPtrW, SetWindowPlacement, SetWindowPos, SetWindowTextW,
+    ShowCursor, ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WINDOWPLACEMENT, WM_ACTIVATE,
+    WM_APP, WM_CLOSE, WM_DESTROY, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_XBUTTONDOWN,
+    WM_XBUTTONUP, WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE, XBUTTON1,
+};
+use windows::core::{Interface, PCWSTR, w};
+
+const WM_APP_UPDATE_TITLE: u32 = WM_APP + 41;
+const VK_G_KEY: u16 = b'G' as u16;
+const COLOR_LETTERBOX_DARK: [f32; 4] = [0.063, 0.078, 0.086, 1.0];
+
+fn to_wide_null(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+struct SwapChainState {
+    client_w: u32,
+    client_h: u32,
+    video_w: u32,
+    video_h: u32,
+    swap_chain: IDXGISwapChain1,
+    rtv: Option<ID3D11RenderTargetView>,
+}
+
+/// Thread-safe wrapper around `IMFDXGIDeviceManager`, which Windows Media Foundation documents
+/// as free-threaded when backed by a multithread-protected D3D11 device.
+#[derive(Clone)]
+pub struct SendD3dManager(pub IMFDXGIDeviceManager);
+
+// SAFETY: `IMFDXGIDeviceManager` uses internal locking (`LockDevice`/`UnlockDevice`) across threads,
+// and our backing `ID3D11Device` has `ID3D11Multithread::SetMultithreadProtected(true)` enabled.
+unsafe impl Send for SendD3dManager {}
+// SAFETY: Same thread-safety guarantee for shared references.
+unsafe impl Sync for SendD3dManager {}
+
+impl SendD3dManager {
+    pub fn as_ref(&self) -> &IMFDXGIDeviceManager {
+        &self.0
+    }
+}
+
+struct ViewerShared {
+    input_tx: flume::Sender<StreamInputEvent>,
+    closed: Arc<AtomicBool>,
+    game_locked: Arc<AtomicBool>,
+    fullscreen: AtomicBool,
+    cursor_hidden_count: std::sync::atomic::AtomicI32,
+    saved_placement: Mutex<Option<WINDOWPLACEMENT>>,
+    pending_title: Mutex<String>,
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    swap: Mutex<SwapChainState>,
+}
+
+// SAFETY: `device` & `context` have `SetMultithreadProtected(true)` enabled on creation, and `swap`
+// + `saved_placement` + `pending_title` are protected by Mutexes.
+unsafe impl Send for ViewerShared {}
+// SAFETY: Same synchronization guarantee across message loop and decoder threads.
+unsafe impl Sync for ViewerShared {}
+
+impl ViewerShared {
+    fn current_viewport(&self) -> (i32, i32, i32, i32) {
+        if let Ok(guard) = self.swap.lock() {
+            compute_letterbox_viewport(
+                guard.client_w as i32,
+                guard.client_h as i32,
+                guard.video_w,
+                guard.video_h,
+            )
+        } else {
+            (0, 0, 1, 1)
+        }
+    }
+
+    fn hide_cursor_locked(&self) {
+        // SAFETY: Matches Windows cursor refcounting cleanly without negative runaway.
+        unsafe {
+            let mut hidden = self.cursor_hidden_count.load(Ordering::Acquire);
+            while ShowCursor(false) >= 0 {
+                hidden += 1;
+                if hidden > 8 {
+                    break;
+                }
+            }
+            self.cursor_hidden_count
+                .store(hidden + 1, Ordering::Release);
+        }
+    }
+
+    fn restore_cursor_unlocked(&self) {
+        let count = self.cursor_hidden_count.swap(0, Ordering::AcqRel);
+        if count > 0 {
+            // SAFETY: Balances prior `ShowCursor(false)` calls cleanly.
+            unsafe {
+                for _ in 0..count {
+                    if ShowCursor(true) >= 0 {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    fn set_game_lock(&self, hwnd: HWND, enable: bool) {
+        let was_locked = self.game_locked.swap(enable, Ordering::AcqRel);
+        if was_locked == enable {
+            return;
+        }
+        if enable {
+            let mut rc = RECT::default();
+            // SAFETY: Computes client screen-space bounds for cursor confinement.
+            unsafe {
+                if GetClientRect(hwnd, &raw mut rc).is_ok() {
+                    let mut tl = POINT {
+                        x: rc.left,
+                        y: rc.top,
+                    };
+                    let mut br = POINT {
+                        x: rc.right,
+                        y: rc.bottom,
+                    };
+                    let _ = ClientToScreen(hwnd, &raw mut tl);
+                    let _ = ClientToScreen(hwnd, &raw mut br);
+                    let screen_rc = RECT {
+                        left: tl.x,
+                        top: tl.y,
+                        right: br.x,
+                        bottom: br.y,
+                    };
+                    let _ = ClipCursor(Some(&raw const screen_rc));
+                }
+            }
+            self.hide_cursor_locked();
+            let rid = [RAWINPUTDEVICE {
+                usUsagePage: 0x01,
+                usUsage: 0x02,
+                dwFlags: Default::default(),
+                hwndTarget: hwnd,
+            }];
+            // SAFETY: Captures high-resolution relative mouse deltas only while locked.
+            unsafe {
+                let _ = RegisterRawInputDevices(&rid, std::mem::size_of::<RAWINPUTDEVICE>() as u32);
+            }
+            let _ = self.input_tx.send(StreamInputEvent::FocusRequest);
+        } else {
+            let rid = [RAWINPUTDEVICE {
+                usUsagePage: 0x01,
+                usUsage: 0x02,
+                dwFlags: RIDEV_REMOVE,
+                hwndTarget: HWND::default(),
+            }];
+            // SAFETY: Releases Raw Input mouse registration and OS cursor clip cleanly.
+            unsafe {
+                let _ = RegisterRawInputDevices(&rid, std::mem::size_of::<RAWINPUTDEVICE>() as u32);
+                let _ = ClipCursor(None);
+            }
+            self.restore_cursor_unlocked();
+        }
+    }
+
+    fn toggle_fullscreen(&self, hwnd: HWND) {
+        let entering = !self
+            .fullscreen
+            .swap(!self.fullscreen.load(Ordering::Acquire), Ordering::AcqRel);
+        // SAFETY: Standard Win32 borderless fullscreen toggle preserving WINDOWPLACEMENT.
+        unsafe {
+            let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+            if entering {
+                let mut wp = WINDOWPLACEMENT {
+                    length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+                    ..Default::default()
+                };
+                if GetWindowPlacement(hwnd, &raw mut wp).is_ok()
+                    && let Ok(mut g) = self.saved_placement.lock()
+                {
+                    *g = Some(wp);
+                }
+                let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                let mut mi = MONITORINFO {
+                    cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                    ..Default::default()
+                };
+                if windows::Win32::Graphics::Gdi::GetMonitorInfoW(mon, &raw mut mi).as_bool() {
+                    SetWindowLongPtrW(
+                        hwnd,
+                        GWL_STYLE,
+                        style & !(WS_OVERLAPPEDWINDOW.0 as isize) | (WS_POPUP.0 as isize),
+                    );
+                    let _ = SetWindowPos(
+                        hwnd,
+                        Some(HWND_TOP),
+                        mi.rcMonitor.left,
+                        mi.rcMonitor.top,
+                        mi.rcMonitor.right - mi.rcMonitor.left,
+                        mi.rcMonitor.bottom - mi.rcMonitor.top,
+                        SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
+                    );
+                }
+            } else {
+                SetWindowLongPtrW(
+                    hwnd,
+                    GWL_STYLE,
+                    style & !(WS_POPUP.0 as isize) | (WS_OVERLAPPEDWINDOW.0 as isize),
+                );
+                if let Ok(mut g) = self.saved_placement.lock()
+                    && let Some(wp) = g.take()
+                {
+                    let _ = SetWindowPlacement(hwnd, &raw const wp);
+                }
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOZORDER
+                        | SWP_NOACTIVATE
+                        | SWP_NOOWNERZORDER
+                        | SWP_FRAMECHANGED
+                        | windows::Win32::UI::WindowsAndMessaging::SWP_NOMOVE
+                        | windows::Win32::UI::WindowsAndMessaging::SWP_NOSIZE,
+                );
+            }
+        }
+    }
+}
+
+fn build_rtv(device: &ID3D11Device, swap: &IDXGISwapChain1) -> Option<ID3D11RenderTargetView> {
+    // SAFETY: Creates render target view for backbuffer 0 cleanly.
+    unsafe {
+        let backbuf: ID3D11Texture2D = swap.GetBuffer(0).ok()?;
+        let mut rtv = None;
+        device
+            .CreateRenderTargetView(&backbuf, None, Some(&mut rtv))
+            .ok()?;
+        rtv
+    }
+}
+
+fn ctrl_and_alt_down() -> bool {
+    // SAFETY: Queries asynchronous key state bits safely on message thread.
+    unsafe { GetKeyState(i32::from(VK_CONTROL.0)) < 0 && GetKeyState(i32::from(VK_MENU.0)) < 0 }
+}
+
+fn signed_lo_word(lparam: LPARAM) -> i32 {
+    (lparam.0 & 0xFFFF) as i16 as i32
+}
+
+fn signed_hi_word(lparam: LPARAM) -> i32 {
+    ((lparam.0 >> 16) & 0xFFFF) as i16 as i32
+}
+
+fn signed_hi_word_u(wparam: WPARAM) -> i32 {
+    ((wparam.0 >> 16) & 0xFFFF) as i16 as i32
+}
+
+unsafe extern "system" fn viewer_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    // SAFETY: User-data pointer is stored during `CreateWindowExW` lifetime before `WM_DESTROY`.
+    let ptr = unsafe { GetWinLong(hwnd, windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA) }
+        as *const ViewerShared;
+    if ptr.is_null() {
+        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+    }
+    let shared = unsafe { &*ptr };
+
+    match msg {
+        WM_SIZE => {
+            let new_w = (lparam.0 & 0xFFFF) as u32;
+            let new_h = ((lparam.0 >> 16) & 0xFFFF) as u32;
+            if new_w >= 64
+                && new_h >= 64
+                && let Ok(mut guard) = shared.swap.lock()
+            {
+                guard.client_w = new_w;
+                guard.client_h = new_h;
+                guard.rtv = None;
+                // SAFETY: Re-allocates swapchain backbuffer cleanly on resize.
+                unsafe {
+                    let _ = guard.swap_chain.ResizeBuffers(
+                        2,
+                        new_w,
+                        new_h,
+                        DXGI_FORMAT_B8G8R8A8_UNORM,
+                        DXGI_SWAP_CHAIN_FLAG(0),
+                    );
+                }
+                guard.rtv = build_rtv(&shared.device, &guard.swap_chain);
+            }
+            LRESULT(0)
+        }
+        WM_APP_UPDATE_TITLE => {
+            if let Ok(guard) = shared.pending_title.lock() {
+                let wide = to_wide_null(&guard);
+                // SAFETY: Valid null-terminated UTF-16 buffer for our viewer HWND.
+                unsafe {
+                    let _ = SetWindowTextW(hwnd, PCWSTR(wide.as_ptr()));
+                }
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            if !shared.game_locked.load(Ordering::Acquire) {
+                let px = signed_lo_word(lparam);
+                let py = signed_hi_word(lparam);
+                let vp = shared.current_viewport();
+                if let Some((u_norm, v_norm)) = map_client_point_to_norm(px, py, vp) {
+                    let _ = shared
+                        .input_tx
+                        .send(StreamInputEvent::MouseMoveAbs { u_norm, v_norm });
+                }
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP | WM_MBUTTONDOWN
+        | WM_MBUTTONUP | WM_XBUTTONDOWN | WM_XBUTTONUP => {
+            let (button, pressed) = match msg {
+                WM_LBUTTONDOWN => (1, true),
+                WM_LBUTTONUP => (1, false),
+                WM_RBUTTONDOWN => (2, true),
+                WM_RBUTTONUP => (2, false),
+                WM_MBUTTONDOWN => (3, true),
+                WM_MBUTTONUP => (3, false),
+                WM_XBUTTONDOWN => (
+                    if ((wparam.0 >> 16) & 0xFFFF) as u16 == XBUTTON1 {
+                        4
+                    } else {
+                        5
+                    },
+                    true,
+                ),
+                _ => (
+                    if ((wparam.0 >> 16) & 0xFFFF) as u16 == XBUTTON1 {
+                        4
+                    } else {
+                        5
+                    },
+                    false,
+                ),
+            };
+            if !shared.game_locked.load(Ordering::Acquire) && pressed {
+                let px = signed_lo_word(lparam);
+                let py = signed_hi_word(lparam);
+                if let Some((u_norm, v_norm)) =
+                    map_client_point_to_norm(px, py, shared.current_viewport())
+                {
+                    let _ = shared
+                        .input_tx
+                        .send(StreamInputEvent::MouseMoveAbs { u_norm, v_norm });
+                }
+            }
+            let _ = shared
+                .input_tx
+                .send(StreamInputEvent::MouseButton { button, pressed });
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
+            let delta = signed_hi_word_u(wparam);
+            let ev = if msg == WM_MOUSEWHEEL {
+                StreamInputEvent::MouseWheel {
+                    delta_x: 0,
+                    delta_y: delta,
+                }
+            } else {
+                StreamInputEvent::MouseWheel {
+                    delta_x: delta,
+                    delta_y: 0,
+                }
+            };
+            let _ = shared.input_tx.send(ev);
+            LRESULT(0)
+        }
+        WM_INPUT => {
+            if shared.game_locked.load(Ordering::Acquire) {
+                let mut size = 0u32;
+                let hraw = HRAWINPUT(lparam.0 as *mut c_void);
+                let hdr_sz = std::mem::size_of::<RAWINPUTHEADER>() as u32;
+                // SAFETY: Queries size then reads relative `RAWINPUT` mouse payload cleanly.
+                unsafe {
+                    if GetRawInputData(hraw, RID_INPUT, None, &raw mut size, hdr_sz) == 0
+                        && size > 0
+                        && size <= 256
+                    {
+                        let mut buf = [0u8; 256];
+                        if GetRawInputData(
+                            hraw,
+                            RID_INPUT,
+                            Some(buf.as_mut_ptr().cast()),
+                            &raw mut size,
+                            hdr_sz,
+                        ) == size
+                        {
+                            let raw = &*(buf.as_ptr().cast::<RAWINPUT>());
+                            if raw.header.dwType == RIM_TYPEMOUSE.0 {
+                                let mouse = &raw.data.mouse;
+                                if (mouse.lLastX != 0 || mouse.lLastY != 0)
+                                    && (mouse.usFlags.0 & 1) == 0
+                                {
+                                    let _ = shared.input_tx.send(StreamInputEvent::MouseDelta {
+                                        dx: mouse.lLastX,
+                                        dy: mouse.lLastY,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP => {
+            let pressed = matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN);
+            let vk = (wparam.0 & 0xFFFF) as u16;
+            let scan_code = ((lparam.0 >> 16) & 0xFF) as u32;
+            let is_repeat = pressed && ((lparam.0 >> 30) & 1) == 1;
+
+            // Local viewer hotkeys (`Ctrl+Alt+G` = Game Mouse Lock, `F11` / `Alt+Enter` = Fullscreen).
+            if pressed && !is_repeat && vk == VK_G_KEY && ctrl_and_alt_down() {
+                let next = !shared.game_locked.load(Ordering::Acquire);
+                shared.set_game_lock(hwnd, next);
+                return LRESULT(0);
+            }
+            if pressed
+                && !is_repeat
+                && (vk == VK_F11.0 || (vk == VK_RETURN.0 && (lparam.0 & (1 << 29)) != 0))
+            {
+                shared.toggle_fullscreen(hwnd);
+                return LRESULT(0);
+            }
+
+            let _ = shared.input_tx.send(StreamInputEvent::KeyEvent {
+                scan_code,
+                virtual_key: u32::from(vk),
+                pressed,
+            });
+            LRESULT(0)
+        }
+        WM_KILLFOCUS => {
+            shared.set_game_lock(hwnd, false);
+            LRESULT(0)
+        }
+        WM_ACTIVATE => {
+            if (wparam.0 & 0xFFFF) == 0 {
+                shared.set_game_lock(hwnd, false);
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_CLOSE => {
+            shared.set_game_lock(hwnd, false);
+            shared.closed.store(true, Ordering::Release);
+            // SAFETY: Closes viewer cleanly.
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_HIDE);
+                let _ = DestroyWindow(hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            shared.set_game_lock(hwnd, false);
+            shared.closed.store(true, Ordering::Release);
+            unsafe { PostQuitMessage(0) };
+            LRESULT(0)
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+/// Hardware-accelerated native DXGI window rendering decoded remote frames and capturing viewer input.
+pub struct DxgiStreamViewer {
+    hwnd_raw: Arc<AtomicIsize>,
+    thread_id: Arc<AtomicU32>,
+    shared: Arc<ViewerShared>,
+    d3d_manager: SendD3dManager,
+    converter: Mutex<D3D11VideoColorConverter>,
+    input_rx: Mutex<Option<flume::Receiver<StreamInputEvent>>>,
+    worker: Option<JoinHandle<()>>,
+}
+
+// SAFETY: `D3D11VideoColorConverter` wraps multithread-protected D3D11 interfaces behind `Mutex`.
+unsafe impl Send for DxgiStreamViewer {}
+// SAFETY: Synchronized via internal Mutexes and atomic flags.
+unsafe impl Sync for DxgiStreamViewer {}
+
+impl DxgiStreamViewer {
+    /// Creates and shows the native Win32 DXGI viewer window on a dedicated message-loop thread.
+    pub fn open(title: String, video_w: u32, video_h: u32) -> Result<Self, String> {
+        let (input_tx, input_rx) = flume::unbounded();
+        let closed = Arc::new(AtomicBool::new(false));
+        let game_locked = Arc::new(AtomicBool::new(false));
+        let hwnd_raw = Arc::new(AtomicIsize::new(0));
+        let thread_id = Arc::new(AtomicU32::new(0));
+        let (init_tx, init_rx) =
+            mpsc::sync_channel::<Result<(Arc<ViewerShared>, SendD3dManager), String>>(1);
+
+        let hwnd_ref = Arc::clone(&hwnd_raw);
+        let tid_ref = Arc::clone(&thread_id);
+        let closed_ref = Arc::clone(&closed);
+        let lock_ref = Arc::clone(&game_locked);
+
+        let worker = std::thread::Builder::new()
+            .name("yestkvm-stream-viewer".into())
+            .spawn(move || {
+                ensure_winrt_mta();
+                // SAFETY: Queries current Win32 thread ID for message posting.
+                let tid = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
+                tid_ref.store(tid, Ordering::Release);
+
+                match Self::init_on_thread(
+                    &title,
+                    video_w,
+                    video_h,
+                    input_tx,
+                    closed_ref.clone(),
+                    lock_ref,
+                ) {
+                    Ok((hwnd, shared, d3d_manager, raw_arc)) => {
+                        hwnd_ref.store(hwnd.0 as isize, Ordering::Release);
+                        let _ = init_tx.send(Ok((shared, SendD3dManager(d3d_manager))));
+                        let mut msg = windows::Win32::UI::WindowsAndMessaging::MSG::default();
+                        // SAFETY: Blocking `GetMessageW` pump for viewer HWND.
+                        unsafe {
+                            while GetMessageW(&raw mut msg, None, 0, 0).as_bool() {
+                                let _ = TranslateMessage(&raw const msg);
+                                DispatchMessageW(&raw const msg);
+                            }
+                            let _ = SetWindowLongPtrW(
+                                hwnd,
+                                windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA,
+                                0,
+                            );
+                        }
+                        drop(raw_arc);
+                    }
+                    Err(err) => {
+                        let _ = init_tx.send(Err(err));
+                    }
+                }
+                closed_ref.store(true, Ordering::Release);
+            })
+            .map_err(|e| format!("spawn stream viewer thread: {e}"))?;
+
+        let (shared, d3d_manager) = init_rx
+            .recv()
+            .map_err(|_| "stream viewer thread exited during init".to_string())??;
+        let converter = Mutex::new(D3D11VideoColorConverter::new(
+            shared.device.clone(),
+            shared.context.clone(),
+        ));
+
+        Ok(Self {
+            hwnd_raw,
+            thread_id,
+            shared,
+            d3d_manager,
+            converter,
+            input_rx: Mutex::new(Some(input_rx)),
+            worker: Some(worker),
+        })
+    }
+
+    fn init_on_thread(
+        title: &str,
+        video_w: u32,
+        video_h: u32,
+        input_tx: flume::Sender<StreamInputEvent>,
+        closed: Arc<AtomicBool>,
+        game_locked: Arc<AtomicBool>,
+    ) -> Result<
+        (
+            HWND,
+            Arc<ViewerShared>,
+            IMFDXGIDeviceManager,
+            Arc<ViewerShared>,
+        ),
+        String,
+    > {
+        let (device, context) = create_d3d11_device()?;
+        let d3d_manager = create_dxgi_device_manager(&device)?;
+        // SAFETY: Current module handle + dark charcoal brush for viewer class.
+        let hinstance: HINSTANCE = unsafe { GetModuleHandleW(None) }
+            .map_err(|e| format!("GetModuleHandleW: {e}"))?
+            .into();
+        let class_name = w!("YestKvmStreamViewerClass");
+        let bg_brush: HBRUSH = unsafe { CreateSolidBrush(COLORREF(0x0016_1410)) };
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(viewer_wnd_proc),
+            hInstance: hinstance,
+            lpszClassName: class_name,
+            hbrBackground: bg_brush,
+            ..Default::default()
+        };
+        // SAFETY: Idempotent class registration; ignores already-registered class.
+        unsafe {
+            let _ = RegisterClassW(&raw const wc);
+        }
+
+        // Size initial window to preserve stream aspect ratio cleanly within 1280x820 max.
+        let (init_cw, init_ch) = crate::align_and_clamp_dimensions(video_w, video_h, 1280, 760);
+        let mut rect = RECT {
+            left: 0,
+            top: 0,
+            right: init_cw as i32,
+            bottom: init_ch as i32,
+        };
+        // SAFETY: Computes outer window dimensions from desired client size.
+        unsafe {
+            let _ = AdjustWindowRectEx(
+                &raw mut rect,
+                WS_OVERLAPPEDWINDOW,
+                false,
+                WINDOW_EX_STYLE(0),
+            );
+        }
+        let win_w = (rect.right - rect.left).max(320);
+        let win_h = (rect.bottom - rect.top).max(240);
+        let wide_title = to_wide_null(title);
+
+        // SAFETY: Creates visible hardware viewer window on this thread.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                class_name,
+                PCWSTR(wide_title.as_ptr()),
+                WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                100,
+                80,
+                win_w,
+                win_h,
+                None,
+                None,
+                Some(hinstance),
+                None,
+            )
+        }
+        .map_err(|e| format!("CreateWindowExW stream viewer: {e}"))?;
+
+        let dxgi_dev: IDXGIDevice = device
+            .cast()
+            .map_err(|e| format!("viewer cast IDXGIDevice: {e}"))?;
+        // SAFETY: Retrieves DXGI factory2 for swap chain creation.
+        let swap_chain: IDXGISwapChain1 = unsafe {
+            let adapter = dxgi_dev
+                .GetAdapter()
+                .map_err(|e| format!("GetAdapter: {e}"))?;
+            let factory: IDXGIFactory2 = adapter
+                .GetParent()
+                .map_err(|e| format!("GetParent(IDXGIFactory2): {e}"))?;
+            let _ = factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
+            let desc = DXGI_SWAP_CHAIN_DESC1 {
+                Width: init_cw,
+                Height: init_ch,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                Stereo: false.into(),
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                BufferCount: 2,
+                Scaling: DXGI_SCALING_STRETCH,
+                SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+                AlphaMode: DXGI_ALPHA_MODE_IGNORE,
+                Flags: 0,
+            };
+            factory
+                .CreateSwapChainForHwnd(&device, hwnd, &raw const desc, None, None)
+                .map_err(|e| format!("CreateSwapChainForHwnd: {e}"))?
+        };
+
+        let rtv = build_rtv(&device, &swap_chain);
+        let shared = Arc::new(ViewerShared {
+            input_tx,
+            closed,
+            game_locked,
+            fullscreen: AtomicBool::new(false),
+            cursor_hidden_count: std::sync::atomic::AtomicI32::new(0),
+            saved_placement: Mutex::new(None),
+            pending_title: Mutex::new(title.to_string()),
+            device,
+            context,
+            swap: Mutex::new(SwapChainState {
+                client_w: init_cw,
+                client_h: init_ch,
+                video_w: video_w.max(64),
+                video_h: video_h.max(64),
+                swap_chain,
+                rtv,
+            }),
+        });
+
+        let raw_arc = Arc::clone(&shared);
+        let ptr = Arc::as_ptr(&raw_arc) as isize;
+        // SAFETY: `raw_arc` stays alive until `GetMessageW` exits on this thread.
+        unsafe {
+            SetWindowLongPtrW(
+                hwnd,
+                windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA,
+                ptr,
+            );
+        }
+
+        Ok((hwnd, shared, d3d_manager, raw_arc))
+    }
+
+    pub fn d3d_manager(&self) -> &SendD3dManager {
+        &self.d3d_manager
+    }
+
+    pub fn closed_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.shared.closed)
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.shared.closed.load(Ordering::Acquire)
+    }
+
+    pub fn is_game_locked(&self) -> bool {
+        self.shared.game_locked.load(Ordering::Acquire)
+    }
+
+    pub fn take_input_receiver(&self) -> Option<flume::Receiver<StreamInputEvent>> {
+        self.input_rx.lock().ok().and_then(|mut g| g.take())
+    }
+
+    pub fn set_title(&self, title: String) {
+        if let Ok(mut g) = self.shared.pending_title.lock() {
+            *g = title;
+        }
+        let raw = self.hwnd_raw.load(Ordering::Acquire);
+        if raw != 0 {
+            // SAFETY: Posts non-blocking notification to message thread to update caption.
+            unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(raw as *mut c_void)),
+                    WM_APP_UPDATE_TITLE,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        }
+    }
+
+    /// Blits a decoded NV12 frame onto the DXGI SwapChain backbuffer and presents immediately.
+    pub fn present_frame(&self, frame: &DecodedVideoFrame) -> Result<(), String> {
+        if self.is_closed() {
+            return Err("viewer window closed".into());
+        }
+        let (crop_w, crop_h) = match frame {
+            DecodedVideoFrame::GpuTexture { crop, .. } => {
+                (crop.2.max(1) as u32, crop.3.max(1) as u32)
+            }
+            DecodedVideoFrame::CpuNv12 { crop, .. } => (crop.2.max(1) as u32, crop.3.max(1) as u32),
+        };
+        let mut guard = self
+            .shared
+            .swap
+            .lock()
+            .map_err(|_| "viewer swap mutex poisoned".to_string())?;
+        guard.video_w = crop_w;
+        guard.video_h = crop_h;
+        let cw = guard.client_w.max(64);
+        let ch = guard.client_h.max(64);
+        let viewport = compute_letterbox_viewport(cw as i32, ch as i32, crop_w, crop_h);
+
+        if let Some(ref rtv) = guard.rtv {
+            // SAFETY: Clears letterbox surround before blitting decoded video frame.
+            unsafe {
+                self.shared
+                    .context
+                    .ClearRenderTargetView(rtv, &COLOR_LETTERBOX_DARK);
+            }
+        }
+
+        // SAFETY: Accesses swapchain backbuffer 0 cleanly.
+        let backbuf: ID3D11Texture2D = unsafe { guard.swap_chain.GetBuffer(0) }
+            .map_err(|e| format!("SwapChain::GetBuffer(0): {e}"))?;
+        if let Ok(mut conv) = self.converter.lock() {
+            conv.present_nv12_to_bgra(frame, &backbuf, cw, ch, viewport)?;
+        }
+        // SAFETY: Immediate 0-interval present for minimal frame latency.
+        let hr = unsafe { guard.swap_chain.Present(0, DXGI_PRESENT(0)) };
+        hr.ok().map_err(|e| format!("SwapChain::Present: {e}"))?;
+        Ok(())
+    }
+
+    pub fn close(&mut self) {
+        self.shared.closed.store(true, Ordering::Release);
+        let raw = self.hwnd_raw.load(Ordering::Acquire);
+        if raw != 0 {
+            // SAFETY: Requests window thread teardown cleanly.
+            unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(raw as *mut c_void)),
+                    WM_CLOSE,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        }
+        let tid = self.thread_id.load(Ordering::Acquire);
+        if let Some(handle) = self.worker.take() {
+            let _ = tid;
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for DxgiStreamViewer {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+/// Self-contained animated test window (`WM_PAINT`) used by `yestkvm stream self-test` when
+/// no external target HWND is specified.
+pub fn spawn_self_test_source_window() -> Result<(u64, JoinHandle<()>), String> {
+    let hwnd_raw = Arc::new(AtomicIsize::new(0));
+    let hwnd_ref = Arc::clone(&hwnd_raw);
+    let (tx, rx) = mpsc::sync_channel::<Result<u64, String>>(1);
+    static SELF_TEST_TICK: AtomicU32 = AtomicU32::new(0);
+
+    unsafe extern "system" fn test_wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        match msg {
+            WM_TIMER => {
+                SELF_TEST_TICK.fetch_add(1, Ordering::Relaxed);
+                unsafe {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+                LRESULT(0)
+            }
+            windows::Win32::UI::WindowsAndMessaging::WM_PAINT => {
+                use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, FillRect, PAINTSTRUCT};
+                let mut ps = PAINTSTRUCT::default();
+                let tick = SELF_TEST_TICK.load(Ordering::Relaxed) as i32;
+                unsafe {
+                    let dc = BeginPaint(hwnd, &raw mut ps);
+                    let mut client = RECT::default();
+                    let _ = GetClientRect(hwnd, &raw mut client);
+                    let bg = CreateSolidBrush(COLORREF(0x0080_7C16)); // #167C80 teal BGR
+                    let _ = FillRect(dc, &raw const client, bg);
+                    let _ = windows::Win32::Graphics::Gdi::DeleteObject(bg.into());
+
+                    // Animated sweeping gold bar so WGC emits continuous 60fps DWM frames.
+                    let w = (client.right - client.left).max(120);
+                    let bar_w = 80;
+                    let x = (tick * 8) % (w - bar_w + 1).max(1);
+                    let bar = RECT {
+                        left: x,
+                        top: 90,
+                        right: x + bar_w,
+                        bottom: (client.bottom - 90).max(130),
+                    };
+                    let gold = CreateSolidBrush(COLORREF(0x005A_A0C9)); // #C9A05A gold BGR
+                    let _ = FillRect(dc, &raw const bar, gold);
+                    let _ = windows::Win32::Graphics::Gdi::DeleteObject(gold.into());
+                    let _ = EndPaint(hwnd, &raw const ps);
+                }
+                LRESULT(0)
+            }
+            WM_CLOSE => {
+                unsafe {
+                    let _ = KillTimer(Some(hwnd), 1);
+                    let _ = DestroyWindow(hwnd);
+                }
+                LRESULT(0)
+            }
+            WM_DESTROY => {
+                unsafe {
+                    let _ = KillTimer(Some(hwnd), 1);
+                    PostQuitMessage(0);
+                }
+                LRESULT(0)
+            }
+            _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+        }
+    }
+
+    let handle = std::thread::Builder::new()
+        .name("yestkvm-stream-selftest-src".into())
+        .spawn(move || {
+            let Ok(hmod) = (unsafe { GetModuleHandleW(None) }) else {
+                let _ = tx.send(Err("GetModuleHandleW failed".into()));
+                return;
+            };
+            let hinst: HINSTANCE = hmod.into();
+            let class_name = w!("YestKvmSelfTestSourceClass");
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(test_wnd_proc),
+                hInstance: hinst,
+                lpszClassName: class_name,
+                ..Default::default()
+            };
+            unsafe {
+                let _ = RegisterClassW(&raw const wc);
+            }
+            let title = w!("Yest KVM Stream Self-Test Source");
+            let Ok(hwnd) = (unsafe {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    class_name,
+                    title,
+                    WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                    40,
+                    40,
+                    640,
+                    380,
+                    None,
+                    None,
+                    Some(hinst),
+                    None,
+                )
+            }) else {
+                let _ = tx.send(Err("CreateWindowExW self-test source failed".into()));
+                return;
+            };
+            unsafe {
+                let _ = SetTimer(Some(hwnd), 1, 16, None);
+            }
+            hwnd_ref.store(hwnd.0 as isize, Ordering::Release);
+            let _ = tx.send(Ok(hwnd.0 as u64));
+
+            let mut msg = windows::Win32::UI::WindowsAndMessaging::MSG::default();
+            unsafe {
+                while GetMessageW(&raw mut msg, None, 0, 0).as_bool() {
+                    let _ = TranslateMessage(&raw const msg);
+                    DispatchMessageW(&raw const msg);
+                }
+            }
+        })
+        .map_err(|e| format!("spawn self-test source window: {e}"))?;
+
+    let id = rx
+        .recv()
+        .map_err(|_| "self-test source window thread failed".to_string())??;
+    Ok((id, handle))
+}
+
+/// Closes a test source HWND spawned via [`spawn_self_test_source_window`].
+pub fn close_hwnd(hwnd_id: u64) {
+    if hwnd_id != 0 {
+        // SAFETY: Signals window thread cleanly to destroy HWND.
+        unsafe {
+            let _ = PostMessageW(
+                Some(HWND(hwnd_id as *mut c_void)),
+                WM_CLOSE,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
+    }
+}

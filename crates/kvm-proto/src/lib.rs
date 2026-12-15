@@ -7,13 +7,13 @@ pub mod transport;
 pub use crypto::{ENCRYPTED_DATAGRAM_LEN, StaticKeypair, UdpCipher};
 pub use hybrid::{
     CoalescerPump, HybridConfig, HybridListener, HybridSession, PeerAuthPolicy, SessionEvent,
-    SessionMetricsSnapshot,
+    SessionMetricsSnapshot, VideoStreamBroker,
 };
 pub use icon_cache::IconCache;
 pub use messages::{
     ControlMessage, ControlPriority, FastDatagram, FocusOutcome, HANDSHAKE_MODE_IK_PINNED,
-    HANDSHAKE_MODE_XX_PAIRING, NOISE_PATTERN_PAIRING, NOISE_PATTERN_SESSION, PROTOCOL_VERSION,
-    ProtoError, ReplayGuard,
+    HANDSHAKE_MODE_VIDEO_STREAM, HANDSHAKE_MODE_XX_PAIRING, NOISE_PATTERN_PAIRING,
+    NOISE_PATTERN_SESSION, PROTOCOL_VERSION, ProtoError, ReplayGuard,
 };
 pub use transport::{TransportError, TransportSession};
 

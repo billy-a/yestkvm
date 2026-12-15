@@ -10,6 +10,8 @@ pub struct MockWindowManager {
     icons: Mutex<HashMap<WindowId, IconBitmap>>,
     thumbnails: Mutex<HashMap<WindowId, IconBitmap>>,
     centers: Mutex<HashMap<WindowId, (i32, i32)>>,
+    client_rects: Mutex<HashMap<WindowId, (i32, i32, i32, i32)>>,
+    dragged_window: Mutex<Option<WindowId>>,
     monitors: Mutex<Vec<MonitorRect>>,
     cursor: Mutex<Option<(i32, i32)>>,
 }
@@ -21,6 +23,8 @@ impl MockWindowManager {
             icons: Mutex::new(HashMap::new()),
             thumbnails: Mutex::new(HashMap::new()),
             centers: Mutex::new(HashMap::new()),
+            client_rects: Mutex::new(HashMap::new()),
+            dragged_window: Mutex::new(None),
             monitors: Mutex::new(Vec::new()),
             cursor: Mutex::new(None),
         }
@@ -57,6 +61,20 @@ impl MockWindowManager {
 
     pub fn set_monitors(&self, next: Vec<MonitorRect>) {
         *self.monitors.lock().expect("mock monitor mutex poisoned") = next;
+    }
+
+    pub fn set_dragged_window(&self, window_id: Option<WindowId>) {
+        *self
+            .dragged_window
+            .lock()
+            .expect("mock drag mutex poisoned") = window_id;
+    }
+
+    pub fn set_window_client_rect(&self, window_id: WindowId, rect: (i32, i32, i32, i32)) {
+        self.client_rects
+            .lock()
+            .expect("mock rect mutex poisoned")
+            .insert(window_id, rect);
     }
 }
 
@@ -127,6 +145,31 @@ impl WindowManager for MockWindowManager {
 
     fn cursor_pos(&self) -> Option<(i32, i32)> {
         *self.cursor.lock().expect("mock cursor mutex poisoned")
+    }
+
+    fn active_drag_window(&self) -> Option<WindowId> {
+        *self
+            .dragged_window
+            .lock()
+            .expect("mock drag mutex poisoned")
+    }
+
+    fn window_client_rect(&self, window_id: WindowId) -> Option<(i32, i32, i32, i32)> {
+        self.client_rects
+            .lock()
+            .expect("mock rect mutex poisoned")
+            .get(&window_id)
+            .copied()
+    }
+
+    fn cancel_drag_and_clamp(&self, window_id: WindowId) {
+        let mut guard = self
+            .dragged_window
+            .lock()
+            .expect("mock drag mutex poisoned");
+        if *guard == Some(window_id) {
+            *guard = None;
+        }
     }
 }
 

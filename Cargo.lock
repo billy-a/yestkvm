@@ -2849,7 +2849,9 @@ dependencies = [
 name = "kvm-cli"
 version = "0.1.0"
 dependencies = [
+ "kvm-core",
  "kvm-ipc",
+ "kvm-stream",
  "tokio",
 ]
 
@@ -2873,6 +2875,7 @@ dependencies = [
  "kvm-input-emulation",
  "kvm-ipc",
  "kvm-proto",
+ "kvm-stream",
  "kvm-window-mgr",
  "png",
  "serde",
@@ -2944,6 +2947,23 @@ dependencies = [
  "serde",
  "sha2",
  "snow",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "windows 0.101.0",
+]
+
+[[package]]
+name = "kvm-stream"
+version = "0.1.0"
+dependencies = [
+ "chacha20poly1305",
+ "flume",
+ "getrandom 0.4.4",
+ "kvm-core",
+ "postcard",
+ "serde",
+ "sha2",
  "thiserror 2.0.21",
  "tokio",
  "tracing",

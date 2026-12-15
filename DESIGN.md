@@ -53,6 +53,6 @@
 ## 4. Layout & Anti-AI-Slop Rules
 
 - Flat `48px` white header (`Y-Bridge` logo + `"Yest KVM"`, version, quiet network state, `Refresh`, `Hide to Tray`) + `41px` underline tabs (`Link & Desk`, `Devices`, `Settings`, `Diagnostics`).
-- **Single-home settings rule:** Zero duplicate controls across tabs — `Desk edge` and `Direct connect by LAN IP` live exclusively on `Link & Desk`; `Cursor speed`, `Automatic multi-DPI scaling`, `Direct Wi-Fi P2P`, `Shared clipboard`, and `Unified cross-PC Alt+Tab switcher` live exclusively on `Settings`; `Preview Alt+Tab` lives on `Diagnostics` and the system tray menu.
+- **Single-home settings rule:** Zero duplicate controls across tabs — `Desk edge` and `Direct connect by LAN IP` live exclusively on `Link & Desk`; `Cursor speed`, `Automatic multi-DPI scaling`, `Direct Wi-Fi P2P`, `Shared clipboard`, `Unified cross-PC Alt+Tab switcher`, and `WINDOW STREAMING` (strictly opt-in, OFF by default) live exclusively on `Settings`; `Preview Alt+Tab` lives on `Diagnostics` and the system tray menu. When per-window streaming is toggled ON, live stream controls and the window picker appear contextually on `Link & Desk` without cluttering the default standby view.
 - **Scrollable `Flickable` body:** Responsive down to `740x540` (and up through `1024x768`, `1280x720`, `1440x900`) without clipping or horizontal scrolling.
 - **No AI-dashboard clutter:** Single flat `#FFFFFF` section containers separated by `1px` hairline rules instead of nested cards-within-cards, oversized empty boxes, decorative gradients, or pill-shaped buttons.

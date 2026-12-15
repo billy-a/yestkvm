@@ -102,6 +102,27 @@ pub struct DaemonConfigSummary {
     pub p2p_enabled: bool,
     #[serde(default)]
     pub p2p_active: bool,
+    #[serde(default)]
+    pub window_streaming_enabled: bool,
+    #[serde(default)]
+    pub drag_to_stream_enabled: bool,
+    #[serde(default)]
+    pub stream_quality_preset: String,
+}
+
+/// Live summary of an active outbound or inbound streamed window.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ActiveStreamIpcItem {
+    pub stream_id: u64,
+    pub window_id: WindowId,
+    pub title: String,
+    pub app_name: String,
+    pub outbound: bool,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u16,
+    pub codec_name: String,
+    pub game_mouse_locked: bool,
 }
 
 /// Monitor rectangle owned by a specific peer.
@@ -189,6 +210,18 @@ pub struct SetupStateSnapshot {
     pub p2p_connecting: bool,
     #[serde(default)]
     pub p2p_status_text: String,
+    #[serde(default)]
+    pub window_streaming_enabled: bool,
+    #[serde(default)]
+    pub drag_to_stream_enabled: bool,
+    #[serde(default)]
+    pub stream_quality_preset: String,
+    #[serde(default)]
+    pub stream_capability_text: String,
+    #[serde(default)]
+    pub stream_hw_encoder: bool,
+    #[serde(default)]
+    pub active_streams: Vec<ActiveStreamIpcItem>,
 }
 
 /// Commands issued by `yestkvm-ui` or `yestkvm-cli` to `yestkvm-daemon`.
@@ -215,6 +248,17 @@ pub enum IpcRequest {
         enabled: bool,
     },
     ScanDirectLink,
+    SetWindowStreaming {
+        enabled: bool,
+        drag_to_stream: bool,
+        quality_preset: String,
+    },
+    StartWindowStream {
+        window_id: WindowId,
+    },
+    StopWindowStream {
+        stream_id: Option<u64>,
+    },
     Shutdown,
     ListWindows {
         filter: String,
@@ -367,6 +411,15 @@ mod tests {
             },
             IpcRequest::SetDirectP2p { enabled: true },
             IpcRequest::ScanDirectLink,
+            IpcRequest::SetWindowStreaming {
+                enabled: true,
+                drag_to_stream: true,
+                quality_preset: "balanced".into(),
+            },
+            IpcRequest::StartWindowStream {
+                window_id: WindowId(7),
+            },
+            IpcRequest::StopWindowStream { stream_id: Some(1) },
             IpcRequest::Shutdown,
             IpcRequest::ConnectPeer {
                 endpoint: "192.168.1.50:24800".into(),
@@ -417,6 +470,12 @@ mod tests {
             p2p_active: false,
             p2p_connecting: false,
             p2p_status_text: String::new(),
+            window_streaming_enabled: false,
+            drag_to_stream_enabled: true,
+            stream_quality_preset: "balanced".into(),
+            stream_capability_text: String::new(),
+            stream_hw_encoder: false,
+            active_streams: vec![],
         }));
         assert_eq!(
             serde_json::from_str::<IpcResponse>(&serde_json::to_string(&setup_resp).unwrap())

@@ -27,6 +27,21 @@ export struct PairedPeerRow {
     connected: bool,
 }
 
+export struct LocalWindowRow {
+    window-id-str: string,
+    app-name: string,
+    title: string,
+}
+
+export struct ActiveStreamRow {
+    stream-id-str: string,
+    title: string,
+    app-name: string,
+    direction: string,
+    stats: string,
+    game-locked: bool,
+}
+
 component WinButton inherits Rectangle {
     in property <string> label;
     in property <string> icon-kind: "";
@@ -375,6 +390,13 @@ export component SettingsWindow inherits Window {
     in property <bool> p2p-active: false;
     in property <bool> p2p-connecting: false;
     in property <string> p2p-status-text: "Scanning Wi-Fi Direct hardware...";
+    in-out property <bool> window-streaming-enabled: false;
+    in-out property <bool> drag-to-stream-enabled: true;
+    in-out property <string> stream-quality-preset: "balanced";
+    in property <string> stream-capability-text: "";
+    in property <bool> stream-hw-encoder: false;
+    in property <[LocalWindowRow]> local-stream-windows: [];
+    in property <[ActiveStreamRow]> active-streams: [];
     in-out property <int> active-tab: 0;
     in-out property <string> device-filter: "";
 
@@ -415,6 +437,10 @@ export component SettingsWindow inherits Window {
     callback set-mouse-scale-text(bool, string);
     callback toggle-direct-p2p(bool);
     callback scan-direct-link();
+    callback set-window-streaming(bool, bool, string);
+    callback start-window-stream(string);
+    callback stop-window-stream(string);
+    callback stop-all-window-streams();
     callback connect-peer(string);
     callback disconnect-peer();
     callback approve-pairing(bool);
@@ -1098,6 +1124,164 @@ export component SettingsWindow inherits Window {
                             }
                         }
                     }
+
+                    // Section 4: Opt-In Window Streaming (Only rendered when enabled in Settings)
+                    if root.window-streaming-enabled: VerticalLayout {
+                        spacing: 10px;
+
+                        HorizontalLayout {
+                            alignment: space-between;
+                            SectionHeading {
+                                text: "WINDOW STREAMING";
+                                vertical-alignment: center;
+                            }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                Text {
+                                    text: root.active-streams.length > 0
+                                        ? root.active-streams.length + " active · Ctrl+Alt+G mouse lock · F11 fullscreen"
+                                        : (root.has-connected-peer ? "Pick a window or hold dragged titlebar on linked edge" : "Connect to a peer PC to start streaming");
+                                    color: root.active-streams.length > 0 ? Theme.accent : Theme.ink-muted;
+                                    font-size: 11px;
+                                    vertical-alignment: center;
+                                }
+                                if root.active-streams.length > 0: WinButton {
+                                    height: 24px;
+                                    label: "Stop All";
+                                    variant: "danger";
+                                    clicked => { root.stop-all-window-streams(); }
+                                }
+                            }
+                        }
+
+                        Rectangle {
+                            border-radius: 6px;
+                            background: Theme.bg-surface;
+                            border-width: 1px;
+                            border-color: Theme.border-subtle;
+
+                            VerticalLayout {
+                                for st[idx] in root.active-streams: VerticalLayout {
+                                    if idx > 0: Rectangle {
+                                        height: 1px;
+                                        background: Theme.border-subtle;
+                                    }
+                                    Rectangle {
+                                        height: 48px;
+                                        background: Theme.accent-subtle;
+
+                                        HorizontalLayout {
+                                            padding-left: 14px;
+                                            padding-right: 14px;
+                                            spacing: 10px;
+
+                                            Rectangle {
+                                                width: 8px;
+                                                height: 8px;
+                                                y: (parent.height - self.height) / 2;
+                                                border-radius: 4px;
+                                                background: st.game-locked ? Theme.warning : Theme.success;
+                                            }
+
+                                            VerticalLayout {
+                                                alignment: center;
+                                                horizontal-stretch: 1;
+                                                spacing: 1px;
+                                                Text {
+                                                    text: st.title + " (" + st.app-name + ")";
+                                                    color: Theme.ink-primary;
+                                                    font-size: 13px;
+                                                    font-weight: 600;
+                                                    overflow: elide;
+                                                }
+                                                Text {
+                                                    text: st.direction + " · " + st.stats + (st.game-locked ? " · Game Lock ON" : "");
+                                                    color: Theme.accent;
+                                                    font-family: "Consolas";
+                                                    font-size: 11px;
+                                                    overflow: elide;
+                                                }
+                                            }
+
+                                            WinButton {
+                                                y: (parent.height - self.height) / 2;
+                                                label: "Stop";
+                                                variant: "danger";
+                                                clicked => { root.stop-window-stream(st.stream-id-str); }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                if root.active-streams.length > 0 && root.local-stream-windows.length > 0: Rectangle {
+                                    height: 1px;
+                                    background: Theme.border-subtle;
+                                }
+
+                                for win[widx] in root.local-stream-windows: VerticalLayout {
+                                    if widx > 0: Rectangle {
+                                        height: 1px;
+                                        background: Theme.border-subtle;
+                                    }
+                                    Rectangle {
+                                        height: 44px;
+                                        HorizontalLayout {
+                                            padding-left: 14px;
+                                            padding-right: 14px;
+                                            spacing: 10px;
+
+                                            IconDevices {
+                                                y: (parent.height - self.height) / 2;
+                                                size: 14px;
+                                                color: Theme.ink-secondary;
+                                            }
+
+                                            VerticalLayout {
+                                                alignment: center;
+                                                horizontal-stretch: 1;
+                                                spacing: 1px;
+                                                Text {
+                                                    text: win.title;
+                                                    color: Theme.ink-primary;
+                                                    font-size: 12px;
+                                                    font-weight: 500;
+                                                    overflow: elide;
+                                                }
+                                                Text {
+                                                    text: win.app-name;
+                                                    color: Theme.ink-secondary;
+                                                    font-size: 11px;
+                                                    overflow: elide;
+                                                }
+                                            }
+
+                                            WinButton {
+                                                y: (parent.height - self.height) / 2;
+                                                label: "Stream";
+                                                variant: "primary";
+                                                disabled: !root.has-connected-peer;
+                                                clicked => { root.start-window-stream(win.window-id-str); }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                if root.active-streams.length == 0 && root.local-stream-windows.length == 0: Rectangle {
+                                    height: 44px;
+                                    HorizontalLayout {
+                                        padding-left: 14px;
+                                        padding-right: 14px;
+                                        Text {
+                                            text: "No streamable local windows detected yet — click Refresh or open an app.";
+                                            color: Theme.ink-secondary;
+                                            font-size: 12px;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
 
                 // =================================================================
@@ -1726,6 +1910,190 @@ export component SettingsWindow inherits Window {
                                     toggled => {
                                         root.unified-alt-tab = !root.unified-alt-tab;
                                         root.toggle-unified-alt-tab(root.unified-alt-tab);
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Section 4: Opt-In Window Streaming (OFF by default, hardware-first)
+                    SectionHeading { text: "WINDOW STREAMING"; }
+
+                    Rectangle {
+                        border-radius: 6px;
+                        background: Theme.bg-surface;
+                        border-width: 1px;
+                        border-color: Theme.border-subtle;
+
+                        VerticalLayout {
+                            // Row 1: Opt-In Master Toggle
+                            HorizontalLayout {
+                                padding-left: 14px;
+                                padding-right: 14px;
+                                padding-top: 10px;
+                                padding-bottom: 10px;
+                                spacing: 12px;
+
+                                IconDevices {
+                                    y: (parent.height - self.height) / 2;
+                                    size: 15px;
+                                    color: root.window-streaming-enabled ? Theme.accent : Theme.ink-muted;
+                                }
+
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: 1px;
+                                    Text {
+                                        text: "Enable per-window streaming (beta)";
+                                        color: Theme.ink-primary;
+                                        font-size: 13px;
+                                        font-weight: 500;
+                                    }
+                                    Text {
+                                        text: root.stream-capability-text != ""
+                                            ? root.stream-capability-text + " · OFF by default; enable on both PCs"
+                                            : "Hardware WGC + H.264 stream (OFF by default — enable on both PCs)";
+                                        color: Theme.ink-secondary;
+                                        font-size: 11px;
+                                        overflow: elide;
+                                    }
+                                }
+
+                                WinToggle {
+                                    y: (parent.height - self.height) / 2;
+                                    checked: root.window-streaming-enabled;
+                                    toggled => {
+                                        root.window-streaming-enabled = !root.window-streaming-enabled;
+                                        root.set-window-streaming(
+                                            root.window-streaming-enabled,
+                                            root.drag-to-stream-enabled,
+                                            root.stream-quality-preset,
+                                        );
+                                    }
+                                }
+                            }
+
+                            Rectangle {
+                                height: 1px;
+                                background: Theme.border-subtle;
+                            }
+
+                            // Row 2: Drag-to-Edge Window Stream Trigger
+                            HorizontalLayout {
+                                padding-left: 14px;
+                                padding-right: 14px;
+                                padding-top: 10px;
+                                padding-bottom: 10px;
+                                spacing: 12px;
+
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: 1px;
+                                    Text {
+                                        text: "Drag window to linked edge to stream";
+                                        color: root.window-streaming-enabled ? Theme.ink-primary : Theme.ink-muted;
+                                        font-size: 13px;
+                                        font-weight: 500;
+                                    }
+                                    Text {
+                                        text: "Hold any dragged window against a linked screen edge (180 ms) to cast it onto the remote PC";
+                                        color: Theme.ink-secondary;
+                                        font-size: 11px;
+                                        overflow: elide;
+                                    }
+                                }
+
+                                WinToggle {
+                                    y: (parent.height - self.height) / 2;
+                                    enabled: root.window-streaming-enabled;
+                                    checked: root.drag-to-stream-enabled;
+                                    toggled => {
+                                        root.drag-to-stream-enabled = !root.drag-to-stream-enabled;
+                                        root.set-window-streaming(
+                                            root.window-streaming-enabled,
+                                            root.drag-to-stream-enabled,
+                                            root.stream-quality-preset,
+                                        );
+                                    }
+                                }
+                            }
+
+                            Rectangle {
+                                height: 1px;
+                                background: Theme.border-subtle;
+                            }
+
+                            // Row 3: Quality / Bitrate Preset
+                            HorizontalLayout {
+                                padding-left: 14px;
+                                padding-right: 14px;
+                                padding-top: 10px;
+                                padding-bottom: 10px;
+                                spacing: 12px;
+
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    alignment: center;
+                                    spacing: 1px;
+                                    Text {
+                                        text: "Stream quality preset";
+                                        color: root.window-streaming-enabled ? Theme.ink-primary : Theme.ink-muted;
+                                        font-size: 13px;
+                                        font-weight: 500;
+                                    }
+                                    Text {
+                                        text: "Ctrl+Alt+G toggles FPS relative mouse lock · F11 or Alt+Enter toggles borderless fullscreen";
+                                        color: Theme.ink-secondary;
+                                        font-size: 11px;
+                                        overflow: elide;
+                                    }
+                                }
+
+                                Rectangle {
+                                    width: 286px;
+                                    height: 32px;
+                                    y: (parent.height - self.height) / 2;
+                                    border-radius: 6px;
+                                    background: Theme.bg-canvas;
+                                    border-width: 1px;
+                                    border-color: Theme.border-subtle;
+                                    opacity: root.window-streaming-enabled ? 1.0 : 0.55;
+
+                                    HorizontalLayout {
+                                        padding: 3px;
+                                        spacing: 2px;
+
+                                        for preset in [
+                                            { id: "lite", label: "Lite 30fps" },
+                                            { id: "balanced", label: "Balanced 60fps" },
+                                            { id: "game", label: "Game 60fps" },
+                                        ]: Rectangle {
+                                            horizontal-stretch: 1;
+                                            border-radius: 4px;
+                                            background: root.stream-quality-preset == preset.id ? Theme.accent : (pr-ta.has-hover && root.window-streaming-enabled ? Theme.bg-surface-hover : transparent);
+
+                                            pr-ta := TouchArea {
+                                                enabled: root.window-streaming-enabled;
+                                                mouse-cursor: root.window-streaming-enabled ? pointer : default;
+                                                clicked => {
+                                                    root.stream-quality-preset = preset.id;
+                                                    root.set-window-streaming(
+                                                        root.window-streaming-enabled,
+                                                        root.drag-to-stream-enabled,
+                                                        preset.id,
+                                                    );
+                                                }
+                                            }
+
+                                            Text {
+                                                text: preset.label;
+                                                color: root.stream-quality-preset == preset.id ? Theme.ink-on-accent : (root.window-streaming-enabled ? Theme.ink-primary : Theme.ink-muted);
+                                                font-size: 11px;
+                                                font-weight: root.stream-quality-preset == preset.id ? 600 : 500;
+                                                horizontal-alignment: center;
+                                                vertical-alignment: center;
+                                            }
+                                        }
                                     }
                                 }
                             }

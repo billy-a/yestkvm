@@ -1,0 +1,349 @@
+//! Hardware-accelerated per-window video streaming (`WGC + Media Foundation H.264 + DXGI`),
+//! encrypted dedicated TCP media transport (`ChaCha20-Poly1305`), and viewer input capture.
+
+pub mod session;
+pub mod transport;
+
+#[cfg(target_os = "windows")]
+mod win_capture;
+#[cfg(target_os = "windows")]
+mod win_codec;
+#[cfg(target_os = "windows")]
+mod win_viewer;
+
+pub use kvm_core::{PeerId, StreamInputEvent, WindowId};
+pub use session::{
+    SelfTestReport, WindowStreamReceiverHandle, WindowStreamSenderHandle,
+    run_local_loopback_self_test,
+};
+pub use transport::{
+    HANDSHAKE_MODE_VIDEO_STREAM, LatestFrameSlot, VIDEO_PREAMBLE_LEN, VIDEO_PROTOCOL_VERSION,
+    VideoFrameCipher, decode_video_preamble, encode_video_preamble, read_encrypted_video_frame,
+    tune_video_tcp_stream, write_encrypted_video_frame,
+};
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+/// Flag bit indicating `EncodedVideoFrame::payload` starts with an IDR keyframe + SPS/PPS.
+pub const FRAME_FLAG_KEYFRAME: u8 = 1 << 0;
+
+/// Streaming resolution, frame-rate, and H.264 target bitrate preset.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub enum StreamQualityPreset {
+    Lite,
+    #[default]
+    Balanced,
+    GameLowLatency,
+}
+
+impl StreamQualityPreset {
+    pub fn from_str_lossy(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "lite" | "low" => Self::Lite,
+            "game" | "game_low_latency" | "gamelowlatency" | "high" | "ultra" => {
+                Self::GameLowLatency
+            }
+            _ => Self::Balanced,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Lite => "lite",
+            Self::Balanced => "balanced",
+            Self::GameLowLatency => "game",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Lite => "Lite 30fps",
+            Self::Balanced => "Balanced 60fps",
+            Self::GameLowLatency => "Game 60fps",
+        }
+    }
+
+    pub const fn max_fps(self) -> u8 {
+        match self {
+            Self::Lite => 30,
+            Self::Balanced => 60,
+            Self::GameLowLatency => 60,
+        }
+    }
+
+    pub const fn bitrate_kbps(self) -> u32 {
+        match self {
+            Self::Lite => 6_000,
+            Self::Balanced => 12_000,
+            Self::GameLowLatency => 20_000,
+        }
+    }
+
+    pub const fn max_dimensions(self) -> (u32, u32) {
+        match self {
+            Self::Lite => (1280, 720),
+            Self::Balanced => (1920, 1080),
+            Self::GameLowLatency => (2560, 1440),
+        }
+    }
+}
+
+/// Encoded bitstream format carried inside [`EncodedVideoFrame`].
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum StreamCodec {
+    H264AnnexB,
+    RawRgbaTest,
+}
+
+impl StreamCodec {
+    pub const fn as_tag(self) -> u8 {
+        match self {
+            Self::H264AnnexB => 1,
+            Self::RawRgbaTest => 2,
+        }
+    }
+
+    pub const fn short_name(self) -> &'static str {
+        match self {
+            Self::H264AnnexB => "H.264",
+            Self::RawRgbaTest => "RGBA",
+        }
+    }
+}
+
+/// Encrypted media packet header + payload exchanged over the dedicated video TCP channel.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct EncodedVideoFrame {
+    pub seq: u64,
+    pub pts_us: u64,
+    pub width: u32,
+    pub height: u32,
+    pub flags: u8,
+    pub codec: StreamCodec,
+    pub payload: Vec<u8>,
+}
+
+/// Local OS encoder/capture readiness surfaced in Settings & CLI diagnostics.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct StreamCapabilities {
+    pub supported: bool,
+    pub hw_encoder: bool,
+    pub encoder_name: String,
+    pub summary: String,
+}
+
+/// Live telemetry snapshot for an active inbound or outbound streamed window.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ActiveStreamStats {
+    pub stream_id: u64,
+    pub window_id: WindowId,
+    pub title: String,
+    pub app_name: String,
+    pub outbound: bool,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u16,
+    pub bitrate_kbps: u32,
+    pub frames_processed: u64,
+    pub frames_dropped: u64,
+    pub codec_name: String,
+    pub game_mouse_locked: bool,
+}
+
+/// Probes available Windows Media Foundation / WGC streaming capabilities on this PC.
+pub fn probe_local_stream_capabilities() -> StreamCapabilities {
+    #[cfg(target_os = "windows")]
+    {
+        win_codec::probe_local_stream_capabilities()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        StreamCapabilities {
+            supported: false,
+            hw_encoder: false,
+            encoder_name: "Unsupported on this OS".into(),
+            summary: "Per-window WGC + Media Foundation streaming is Windows-only for now".into(),
+        }
+    }
+}
+
+/// Scales and aligns `(src_w, src_h)` to even H.264 macroblock-friendly dimensions clamped to `>= 64`.
+pub fn align_and_clamp_dimensions(src_w: u32, src_h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
+    let sw = src_w.max(64);
+    let sh = src_h.max(64);
+    let mw = max_w.max(64);
+    let mh = max_h.max(64);
+
+    let (scaled_w, scaled_h) = if sw <= mw && sh <= mh {
+        (sw, sh)
+    } else {
+        let sx = f64::from(mw) / f64::from(sw);
+        let sy = f64::from(mh) / f64::from(sh);
+        let scale = sx.min(sy);
+        (
+            ((f64::from(sw) * scale).round() as u32).max(64),
+            ((f64::from(sh) * scale).round() as u32).max(64),
+        )
+    };
+
+    let even_w = (scaled_w & !1).max(64);
+    let even_h = (scaled_h & !1).max(64);
+    (even_w, even_h)
+}
+
+/// Computes centered aspect-preserving `(x, y, w, h)` letterbox rectangle inside `(client_w, client_h)`.
+pub fn compute_letterbox_viewport(
+    client_w: i32,
+    client_h: i32,
+    video_w: u32,
+    video_h: u32,
+) -> (i32, i32, i32, i32) {
+    let cw = client_w.max(1);
+    let ch = client_h.max(1);
+    let vw = video_w.max(1) as f64;
+    let vh = video_h.max(1) as f64;
+    let scale = (f64::from(cw) / vw).min(f64::from(ch) / vh);
+    let draw_w = ((vw * scale).round() as i32).clamp(1, cw);
+    let draw_h = ((vh * scale).round() as i32).clamp(1, ch);
+    let x = (cw - draw_w) / 2;
+    let y = (ch - draw_h) / 2;
+    (x, y, draw_w, draw_h)
+}
+
+/// Maps client cursor coordinates `(px, py)` inside a letterboxed `viewport` into normalized `0..=65535` space.
+pub fn map_client_point_to_norm(
+    px: i32,
+    py: i32,
+    viewport: (i32, i32, i32, i32),
+) -> Option<(u16, u16)> {
+    let (vx, vy, vw, vh) = viewport;
+    if vw <= 1 || vh <= 1 {
+        return None;
+    }
+    if px < vx || py < vy || px >= vx + vw || py >= vy + vh {
+        return None;
+    }
+    let rx = px - vx;
+    let ry = py - vy;
+    let u = ((f64::from(rx) / f64::from(vw - 1)) * 65535.0)
+        .round()
+        .clamp(0.0, 65535.0) as u16;
+    let v = ((f64::from(ry) / f64::from(vh - 1)) * 65535.0)
+        .round()
+        .clamp(0.0, 65535.0) as u16;
+    Some((u, v))
+}
+
+/// Generates 32 cryptographically random bytes for a per-window video stream session key.
+pub fn generate_stream_key() -> Result<[u8; 32], String> {
+    let mut key = [0u8; 32];
+    getrandom::fill(&mut key).map_err(|e| format!("CSPRNG failure generating stream key: {e}"))?;
+    Ok(key)
+}
+
+/// Derives the 32-byte video-stream authentication token bound to `(stream_key, stream_id)`.
+pub fn derive_stream_auth_token(stream_key: &[u8; 32], stream_id: u64) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(stream_key);
+    hasher.update(stream_id.to_be_bytes());
+    hasher.update(b"yestkvm-stream-auth");
+    hasher.finalize().into()
+}
+
+fn find_annexb_nals(data: &[u8]) -> Vec<(usize, usize, u8)> {
+    let mut starts = Vec::new();
+    let mut i = 0usize;
+    while i + 3 <= data.len() {
+        if i + 4 <= data.len() && data[i..i + 4] == [0, 0, 0, 1] {
+            starts.push((i, 4));
+            i += 4;
+        } else if data[i..i + 3] == [0, 0, 1] {
+            starts.push((i, 3));
+            i += 3;
+        } else {
+            i += 1;
+        }
+    }
+    let mut out = Vec::with_capacity(starts.len());
+    for idx in 0..starts.len() {
+        let (sc_off, sc_len) = starts[idx];
+        let next = starts.get(idx + 1).map_or(data.len(), |s| s.0);
+        if sc_off + sc_len < next {
+            let nal_type = data[sc_off + sc_len] & 0x1F;
+            out.push((sc_off, next, nal_type));
+        }
+    }
+    out
+}
+
+/// Extracts concatenated Annex-B SPS (NAL type 7) + PPS (NAL type 8) parameter sets if present.
+pub fn extract_annexb_sps_pps(data: &[u8]) -> Option<Vec<u8>> {
+    let mut sps_pps = Vec::new();
+    let mut has_sps = false;
+    let mut has_pps = false;
+    for (start, end, nal_type) in find_annexb_nals(data) {
+        if nal_type == 7 {
+            has_sps = true;
+            sps_pps.extend_from_slice(&data[start..end]);
+        } else if nal_type == 8 {
+            has_pps = true;
+            sps_pps.extend_from_slice(&data[start..end]);
+        }
+    }
+    (has_sps && has_pps).then_some(sps_pps)
+}
+
+/// Returns `true` when `data` contains an Annex-B IDR slice (NAL type 5).
+pub fn contains_annexb_idr(data: &[u8]) -> bool {
+    find_annexb_nals(data)
+        .into_iter()
+        .any(|(_, _, nal_type)| nal_type == 5)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn align_dimensions_preserves_aspect_and_evens() {
+        assert_eq!(
+            align_and_clamp_dimensions(2560, 1600, 1920, 1080),
+            (1728, 1080)
+        );
+        assert_eq!(align_and_clamp_dimensions(801, 603, 1920, 1080), (800, 602));
+        assert_eq!(align_and_clamp_dimensions(17, 19, 1280, 720), (64, 64));
+    }
+
+    #[test]
+    fn letterbox_and_mouse_mapping_preserve_bounds() {
+        let vp = compute_letterbox_viewport(1600, 900, 1280, 960);
+        assert_eq!(vp, (200, 0, 1200, 900));
+        assert_eq!(map_client_point_to_norm(100, 450, vp), None);
+        assert_eq!(map_client_point_to_norm(200, 0, vp), Some((0, 0)));
+        assert_eq!(
+            map_client_point_to_norm(1399, 899, vp),
+            Some((65535, 65535))
+        );
+    }
+
+    #[test]
+    fn annexb_parser_finds_sps_pps_and_idr() {
+        let au = [
+            0, 0, 0, 1, 0x67, 0x42, 0xE0, 0x1E, // SPS (7)
+            0, 0, 0, 1, 0x68, 0xCE, 0x3C, 0x80, // PPS (8)
+            0, 0, 1, 0x65, 0x88, 0x84, 0x21, // IDR (5)
+        ];
+        assert!(contains_annexb_idr(&au));
+        let headers = extract_annexb_sps_pps(&au).expect("SPS+PPS found");
+        assert_eq!(headers, &au[..16]);
+    }
+
+    #[test]
+    fn auth_token_is_bound_to_key_and_stream_id() {
+        let key = [0x42u8; 32];
+        let a = derive_stream_auth_token(&key, 100);
+        let b = derive_stream_auth_token(&key, 101);
+        assert_ne!(a, b);
+    }
+}

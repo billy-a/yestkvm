@@ -5,19 +5,20 @@ use crate::crypto::{
 };
 use crate::messages::{
     ControlMessage, ControlPriority, FastDatagram, HANDSHAKE_MODE_IK_PINNED,
-    HANDSHAKE_MODE_XX_PAIRING, NOISE_PATTERN_PAIRING, NOISE_PATTERN_SESSION, PROTOCOL_VERSION,
-    ProtoError, ReplayGuard,
+    HANDSHAKE_MODE_VIDEO_STREAM, HANDSHAKE_MODE_XX_PAIRING, NOISE_PATTERN_PAIRING,
+    NOISE_PATTERN_SESSION, PROTOCOL_VERSION, ProtoError, ReplayGuard,
 };
 use crate::transport::{TransportError, TransportSession};
 use kvm_core::{LockFreeDeltaCoalescer, NetworkQuality, PeerId};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpSocket, TcpStream, UdpSocket};
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 /// Callback deciding whether to trust a new peer during 6-digit TOFU pairing.
@@ -78,13 +79,78 @@ struct SessionSetup {
     display_name: String,
 }
 
-/// Listener accepting incoming encrypted KVM connections (`Noise_XX` pairing & `Noise_IK` pinned).
+type PendingVideoStreams = HashMap<u64, ([u8; 32], oneshot::Sender<TcpStream>)>;
+
+/// Rendezvous registry routing multiplexed `[PROTOCOL_VERSION, HANDSHAKE_MODE_VIDEO_STREAM]`
+/// connections accepted on [`HybridListener`] to their awaiting stream tasks.
+#[derive(Clone, Default)]
+pub struct VideoStreamBroker {
+    pending: Arc<Mutex<PendingVideoStreams>>,
+}
+
+impl VideoStreamBroker {
+    pub fn register(
+        &self,
+        stream_id: u64,
+        expected_token: [u8; 32],
+    ) -> oneshot::Receiver<TcpStream> {
+        let (tx, rx) = oneshot::channel();
+        if let Ok(mut guard) = self.pending.lock() {
+            guard.insert(stream_id, (expected_token, tx));
+        }
+        rx
+    }
+
+    pub fn cancel(&self, stream_id: u64) {
+        if let Ok(mut guard) = self.pending.lock() {
+            guard.remove(&stream_id);
+        }
+    }
+
+    pub fn fulfill(&self, stream_id: u64, auth_token: &[u8; 32], stream: TcpStream) -> bool {
+        let matched = {
+            let Ok(mut guard) = self.pending.lock() else {
+                return false;
+            };
+            let matches = guard.get(&stream_id).is_some_and(|(expected, _)| {
+                let mut diff = 0u8;
+                for (a, b) in expected.iter().zip(auth_token.iter()) {
+                    diff |= a ^ b;
+                }
+                diff == 0
+            });
+            if matches {
+                guard.remove(&stream_id)
+            } else {
+                None
+            }
+        };
+        matched.is_some_and(|(_, tx)| tx.send(stream).is_ok())
+    }
+}
+
+async fn dispatch_video_stream(mut stream: TcpStream, broker: VideoStreamBroker) {
+    let mut header = [0u8; 40];
+    if tokio::time::timeout(Duration::from_secs(3), stream.read_exact(&mut header))
+        .await
+        .is_ok_and(|r| r.is_ok())
+    {
+        let stream_id = u64::from_be_bytes(header[0..8].try_into().unwrap_or([0; 8]));
+        let mut token = [0u8; 32];
+        token.copy_from_slice(&header[8..40]);
+        let _ = broker.fulfill(stream_id, &token, stream);
+    }
+}
+
+/// Listener accepting incoming encrypted KVM connections (`Noise_XX` pairing & `Noise_IK` pinned)
+/// as well as multiplexed video-stream channels on the same `listen_port`.
 pub struct HybridListener {
     tcp_listener: TcpListener,
     udp_bind_addr: SocketAddr,
     local_keypair: StaticKeypair,
     display_name: String,
     config: HybridConfig,
+    video_broker: VideoStreamBroker,
 }
 
 impl HybridListener {
@@ -102,6 +168,7 @@ impl HybridListener {
             local_keypair,
             display_name: display_name.into(),
             config,
+            video_broker: VideoStreamBroker::default(),
         })
     }
 
@@ -113,22 +180,64 @@ impl HybridListener {
         self.udp_bind_addr
     }
 
+    pub fn video_broker(&self) -> VideoStreamBroker {
+        self.video_broker.clone()
+    }
+
+    /// Pumps incoming `[PROTOCOL_VERSION, HANDSHAKE_MODE_VIDEO_STREAM]` sockets while an active
+    /// KVM session is running and [`Self::accept`] is not currently polled.
+    pub async fn pump_video_accepts(&self) {
+        loop {
+            match self.tcp_listener.accept().await {
+                Ok((mut stream, _addr)) => {
+                    let _ = stream.set_nodelay(true);
+                    configure_low_latency_tcp_stream(&stream);
+                    let mut preamble = [0u8; 2];
+                    if tokio::time::timeout(
+                        Duration::from_secs(2),
+                        stream.read_exact(&mut preamble),
+                    )
+                    .await
+                    .is_ok_and(|r| r.is_ok())
+                        && preamble == [PROTOCOL_VERSION, HANDSHAKE_MODE_VIDEO_STREAM]
+                    {
+                        let broker = self.video_broker.clone();
+                        tokio::spawn(async move {
+                            dispatch_video_stream(stream, broker).await;
+                        });
+                    }
+                }
+                Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+            }
+        }
+    }
+
     /// Accepts and authenticates one incoming peer connection.
     pub async fn accept(&self, policy: PeerAuthPolicy) -> Result<HybridSession, TransportError> {
-        let (mut stream, remote_addr) = self.tcp_listener.accept().await?;
-        stream.set_nodelay(true)?;
-        configure_low_latency_tcp_stream(&stream);
+        let (mut stream, remote_addr, preamble1) = loop {
+            let (mut stream, remote_addr) = self.tcp_listener.accept().await?;
+            stream.set_nodelay(true)?;
+            configure_low_latency_tcp_stream(&stream);
 
-        let mut preamble = [0u8; 2];
-        stream.read_exact(&mut preamble).await?;
-        if preamble[0] != PROTOCOL_VERSION {
-            return Err(TransportError::Encryption(format!(
-                "unsupported protocol version {}",
-                preamble[0]
-            )));
-        }
+            let mut preamble = [0u8; 2];
+            stream.read_exact(&mut preamble).await?;
+            if preamble[0] != PROTOCOL_VERSION {
+                return Err(TransportError::Encryption(format!(
+                    "unsupported protocol version {}",
+                    preamble[0]
+                )));
+            }
+            if preamble[1] == HANDSHAKE_MODE_VIDEO_STREAM {
+                let broker = self.video_broker.clone();
+                tokio::spawn(async move {
+                    dispatch_video_stream(stream, broker).await;
+                });
+                continue;
+            }
+            break (stream, remote_addr, preamble[1]);
+        };
 
-        let (mut hs, is_ik) = match preamble[1] {
+        let (mut hs, is_ik) = match preamble1 {
             HANDSHAKE_MODE_XX_PAIRING => {
                 if !matches!(policy, PeerAuthPolicy::TofuPairing(_)) {
                     return Err(TransportError::Encryption(
@@ -389,6 +498,7 @@ impl SessionMetrics {
 pub struct HybridSession {
     peer_id: PeerId,
     peer_name: String,
+    is_initiator: bool,
     remote_udp_addr: SocketAddr,
     network_quality: NetworkQuality,
     udp_socket: Arc<UdpSocket>,
@@ -557,6 +667,14 @@ impl HybridSession {
 
     pub fn remote_udp_addr(&self) -> SocketAddr {
         self.remote_udp_addr
+    }
+
+    pub const fn remote_tcp_ip(&self) -> IpAddr {
+        self.remote_udp_addr.ip()
+    }
+
+    pub const fn is_initiator(&self) -> bool {
+        self.is_initiator
     }
 
     pub fn events(&self) -> &flume::Receiver<SessionEvent> {
@@ -915,6 +1033,7 @@ impl HybridSession {
         Self {
             peer_id,
             peer_name,
+            is_initiator,
             remote_udp_addr,
             network_quality: config.network_quality,
             udp_socket,

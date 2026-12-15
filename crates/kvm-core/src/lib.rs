@@ -11,7 +11,9 @@ pub use topology::{
     DpiDeltaScaler, EdgeDetector, EdgeTransition, MonitorLink, MonitorTopology,
     map_edge_coordinates,
 };
-pub use types::{DpiScale, KvmState, MonitorRect, PeerId, ScreenEdge, WindowId, WindowInfo};
+pub use types::{
+    DpiScale, KvmState, MonitorRect, PeerId, ScreenEdge, StreamInputEvent, WindowId, WindowInfo,
+};
 
 #[cfg(test)]
 mod tests {

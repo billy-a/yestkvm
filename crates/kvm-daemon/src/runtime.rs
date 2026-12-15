@@ -8,8 +8,8 @@ use crate::{
 };
 use kvm_core::{
     DpiDeltaScaler, DpiScale, EdgeDetector, LockFreeDeltaCoalescer, MonitorLink, MonitorRect,
-    MonitorTopology, NetworkQuality, PeerId, ScreenEdge, UnifiedWindowAggregator, WindowId,
-    WindowInfo,
+    MonitorTopology, NetworkQuality, PeerId, ScreenEdge, StreamInputEvent, UnifiedWindowAggregator,
+    WindowId, WindowInfo,
 };
 use kvm_discovery::{
     DeviceIdentity, DiscoveryEvent, InMemorySecretStore, MdnsPeerDiscovery, NetworkProfileStatus,
@@ -21,13 +21,18 @@ use kvm_input_capture::{CaptureConfig, CapturedInputEvent, InputCapture};
 use kvm_input_emulation::mock::MockInputEmulation;
 use kvm_input_emulation::{EmulatedInputEvent, InputEmulation};
 use kvm_ipc::{
-    DEFAULT_IPC_ENDPOINT, DaemonConfigSummary, DiagnosticsSnapshot, DiscoveredPeerItem, IpcRequest,
-    IpcResponse, IpcServer, OverlayIpcEvent, PeerMonitorItem, PeerSummary, PendingPairingInfo,
-    SetupStateSnapshot,
+    ActiveStreamIpcItem, DEFAULT_IPC_ENDPOINT, DaemonConfigSummary, DiagnosticsSnapshot,
+    DiscoveredPeerItem, IpcRequest, IpcResponse, IpcServer, OverlayIpcEvent, PeerMonitorItem,
+    PeerSummary, PendingPairingInfo, SetupStateSnapshot,
 };
 use kvm_proto::{
     ControlMessage, FocusOutcome, HybridConfig, HybridListener, HybridSession, IconCache,
-    PeerAuthPolicy, TransportSession,
+    PeerAuthPolicy, TransportSession, VideoStreamBroker,
+};
+use kvm_stream::{
+    StreamCapabilities, StreamQualityPreset, WindowStreamReceiverHandle, WindowStreamSenderHandle,
+    align_and_clamp_dimensions, derive_stream_auth_token, encode_video_preamble,
+    generate_stream_key, probe_local_stream_capabilities,
 };
 use kvm_window_mgr::mock::MockWindowManager;
 use kvm_window_mgr::{FocusResult, WindowManager};
@@ -39,6 +44,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+use tokio::io::AsyncWriteExt;
+use tokio::net::TcpStream;
 use tokio::sync::{Notify, broadcast, mpsc, oneshot};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -49,6 +56,10 @@ const fn default_true() -> bool {
 
 const fn default_sensitivity_pct() -> u16 {
     100
+}
+
+fn default_stream_preset() -> String {
+    "balanced".into()
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -63,6 +74,12 @@ struct PersistedPrefs {
     dpi_scaling_enabled: bool,
     #[serde(default = "default_sensitivity_pct")]
     mouse_sensitivity_pct: u16,
+    #[serde(default)]
+    window_streaming_enabled: bool,
+    #[serde(default = "default_true")]
+    drag_to_stream_enabled: bool,
+    #[serde(default = "default_stream_preset")]
+    stream_quality_preset: String,
 }
 
 impl Default for PersistedPrefs {
@@ -73,6 +90,9 @@ impl Default for PersistedPrefs {
             preferred_edge: None,
             dpi_scaling_enabled: false,
             mouse_sensitivity_pct: 100,
+            window_streaming_enabled: false,
+            drag_to_stream_enabled: true,
+            stream_quality_preset: default_stream_preset(),
         }
     }
 }
@@ -836,6 +856,20 @@ enum DaemonCommand {
     SetDirectP2p {
         enabled: bool,
     },
+    SetWindowStreaming {
+        enabled: bool,
+        drag_to_stream: bool,
+        quality_preset: String,
+        reply: oneshot::Sender<DaemonConfigSummary>,
+    },
+    StartWindowStream {
+        window_id: WindowId,
+        reply: oneshot::Sender<Result<u64, String>>,
+    },
+    StopWindowStream {
+        stream_id: Option<u64>,
+        reply: oneshot::Sender<usize>,
+    },
 }
 
 enum StandbyCommand {
@@ -889,6 +923,8 @@ struct IpcSnapshotState {
     p2p_remote_cap: Option<DirectLinkCapability>,
     p2p_connecting: bool,
     p2p_status_text: String,
+    stream_cap: StreamCapabilities,
+    active_streams: Vec<ActiveStreamIpcItem>,
     cmd_tx: Option<mpsc::Sender<DaemonCommand>>,
     standby_tx: Option<mpsc::Sender<StandbyCommand>>,
 }
@@ -901,6 +937,7 @@ impl IpcSnapshotState {
         preferred_edge: Option<ScreenEdge>,
         ephemeral: bool,
         p2p_local_cap: DirectLinkCapability,
+        stream_cap: StreamCapabilities,
     ) -> Self {
         let p2p_status_text =
             format_p2p_status_summary(false, &p2p_local_cap, None, config.p2p_active, false, None);
@@ -930,6 +967,8 @@ impl IpcSnapshotState {
             p2p_remote_cap: None,
             p2p_connecting: false,
             p2p_status_text,
+            stream_cap,
+            active_streams: Vec::new(),
             cmd_tx: None,
             standby_tx: None,
         }
@@ -962,6 +1001,9 @@ fn persist_state_prefs(state_ref: &Arc<Mutex<IpcSnapshotState>>) {
                 preferred_edge: guard.preferred_edge,
                 dpi_scaling_enabled: guard.config.dpi_scaling_enabled,
                 mouse_sensitivity_pct: guard.config.mouse_sensitivity_pct,
+                window_streaming_enabled: guard.config.window_streaming_enabled,
+                drag_to_stream_enabled: guard.config.drag_to_stream_enabled,
+                stream_quality_preset: guard.config.stream_quality_preset.clone(),
             },
         )
     };
@@ -1044,6 +1086,12 @@ fn build_setup_state(state: &IpcSnapshotState, store: &dyn SecretStore) -> Setup
         p2p_active: state.config.p2p_active,
         p2p_connecting: state.p2p_connecting,
         p2p_status_text: state.p2p_status_text.clone(),
+        window_streaming_enabled: state.config.window_streaming_enabled,
+        drag_to_stream_enabled: state.config.drag_to_stream_enabled,
+        stream_quality_preset: state.config.stream_quality_preset.clone(),
+        stream_capability_text: state.stream_cap.summary.clone(),
+        stream_hw_encoder: state.stream_cap.hw_encoder,
+        active_streams: state.active_streams.clone(),
     }
 }
 
@@ -1471,6 +1519,132 @@ fn spawn_local_ipc_server(
                                         .send(&IpcResponse::SetupState(Box::new(snapshot)))
                                         .await;
                                 }
+                                Ok(IpcRequest::SetWindowStreaming {
+                                    enabled,
+                                    drag_to_stream,
+                                    quality_preset,
+                                }) => {
+                                    let canonical_preset =
+                                        StreamQualityPreset::from_str_lossy(&quality_preset)
+                                            .as_str()
+                                            .to_string();
+                                    let (cmd_tx, cfg) = {
+                                        let mut guard =
+                                            state_ref.lock().expect("ipc snapshot mutex");
+                                        guard.config.window_streaming_enabled = enabled;
+                                        guard.config.drag_to_stream_enabled = drag_to_stream;
+                                        guard.config.stream_quality_preset =
+                                            canonical_preset.clone();
+                                        if !enabled {
+                                            guard.active_streams.clear();
+                                        }
+                                        (guard.cmd_tx.clone(), guard.config.clone())
+                                    };
+                                    persist_state_prefs(&state_ref);
+                                    if let Some(tx) = cmd_tx {
+                                        let (reply_tx, reply_rx) = oneshot::channel();
+                                        if tx
+                                            .send(DaemonCommand::SetWindowStreaming {
+                                                enabled,
+                                                drag_to_stream,
+                                                quality_preset: canonical_preset,
+                                                reply: reply_tx,
+                                            })
+                                            .await
+                                            .is_ok()
+                                            && let Ok(updated) = reply_rx.await
+                                        {
+                                            let _ = conn.send(&IpcResponse::Config(updated)).await;
+                                            continue;
+                                        }
+                                    }
+                                    let _ = conn.send(&IpcResponse::Config(cfg)).await;
+                                }
+                                Ok(IpcRequest::StartWindowStream { window_id }) => {
+                                    let (cmd_tx, stream_enabled) = {
+                                        let guard = state_ref.lock().expect("ipc snapshot mutex");
+                                        (
+                                            guard.cmd_tx.clone(),
+                                            guard.config.window_streaming_enabled,
+                                        )
+                                    };
+                                    let resp = if !stream_enabled {
+                                        IpcResponse::Error(
+                                            "Per-window streaming is OFF. Enable it in Settings (or 'yestkvm stream on')."
+                                                .into(),
+                                        )
+                                    } else if let Some(tx) = cmd_tx {
+                                        let (reply_tx, reply_rx) = oneshot::channel();
+                                        if tx
+                                            .send(DaemonCommand::StartWindowStream {
+                                                window_id,
+                                                reply: reply_tx,
+                                            })
+                                            .await
+                                            .is_ok()
+                                        {
+                                            match reply_rx.await {
+                                                Ok(Ok(stream_id)) => IpcResponse::Ok {
+                                                    message: format!(
+                                                        "Started window stream #{stream_id}."
+                                                    ),
+                                                },
+                                                Ok(Err(err)) => IpcResponse::Error(err),
+                                                Err(_) => IpcResponse::Error(
+                                                    "Stream request cancelled.".into(),
+                                                ),
+                                            }
+                                        } else {
+                                            IpcResponse::Error("Active session closed.".into())
+                                        }
+                                    } else {
+                                        IpcResponse::Error(
+                                            "Connect to a peer PC first before streaming a window."
+                                                .into(),
+                                        )
+                                    };
+                                    let _ = conn.send(&resp).await;
+                                }
+                                Ok(IpcRequest::StopWindowStream { stream_id }) => {
+                                    let cmd_tx = {
+                                        state_ref.lock().expect("ipc snapshot mutex").cmd_tx.clone()
+                                    };
+                                    let resp = if let Some(tx) = cmd_tx {
+                                        let (reply_tx, reply_rx) = oneshot::channel();
+                                        if tx
+                                            .send(DaemonCommand::StopWindowStream {
+                                                stream_id,
+                                                reply: reply_tx,
+                                            })
+                                            .await
+                                            .is_ok()
+                                        {
+                                            match reply_rx.await {
+                                                Ok(0) => IpcResponse::Ok {
+                                                    message: "No matching active window streams."
+                                                        .into(),
+                                                },
+                                                Ok(n) => IpcResponse::Ok {
+                                                    message: format!(
+                                                        "Stopped {n} window stream(s)."
+                                                    ),
+                                                },
+                                                Err(_) => IpcResponse::Error(
+                                                    "Stop stream command cancelled.".into(),
+                                                ),
+                                            }
+                                        } else {
+                                            IpcResponse::Ok {
+                                                message: "No active streams.".into(),
+                                            }
+                                        }
+                                    } else {
+                                        IpcResponse::Ok {
+                                            message: "No active streams.".into(),
+                                        }
+                                    };
+                                    let _ = conn.send(&resp).await;
+                                }
                                 Ok(IpcRequest::Shutdown) => {
                                     shutdown_flag_srv.store(true, Ordering::Release);
                                     shutdown_srv.notify_waiters();
@@ -1824,6 +1998,10 @@ async fn async_main(args: DaemonArgs, shutdown_flag: Arc<AtomicBool>, shutdown: 
 
     let local_addresses = detect_local_ipv4_addrs();
     let local_p2p_cap = probe_local_p2p_capability(&args.display_name);
+    let local_stream_cap = probe_local_stream_capabilities();
+    let canonical_stream_preset = StreamQualityPreset::from_str_lossy(&prefs.stream_quality_preset)
+        .as_str()
+        .to_string();
     let daemon_cfg = DaemonConfigSummary {
         display_name: args.display_name.clone(),
         listen_port: args.listen_port,
@@ -1835,6 +2013,9 @@ async fn async_main(args: DaemonArgs, shutdown_flag: Arc<AtomicBool>, shutdown: 
         mouse_sensitivity_pct: prefs.mouse_sensitivity_pct.clamp(25, 400),
         p2p_enabled: false,
         p2p_active: false,
+        window_streaming_enabled: prefs.window_streaming_enabled,
+        drag_to_stream_enabled: prefs.drag_to_stream_enabled,
+        stream_quality_preset: canonical_stream_preset,
     };
     let mut initial_state = IpcSnapshotState::new(
         local_peer_id,
@@ -1843,6 +2024,7 @@ async fn async_main(args: DaemonArgs, shutdown_flag: Arc<AtomicBool>, shutdown: 
         prefs.preferred_edge,
         args.ephemeral,
         local_p2p_cap,
+        local_stream_cap,
     );
     if let Ok(local_mons) =
         create_platform_window_mgr(local_peer_id, &args.display_name).list_monitors()
@@ -1955,6 +2137,7 @@ async fn async_main(args: DaemonArgs, shutdown_flag: Arc<AtomicBool>, shutdown: 
                     local_peer_id,
                     &args,
                     config,
+                    None,
                     &overlay_tx,
                     &ipc_state,
                     &store,
@@ -2251,6 +2434,7 @@ async fn async_main(args: DaemonArgs, shutdown_flag: Arc<AtomicBool>, shutdown: 
                     local_peer_id,
                     &args,
                     config,
+                    Some(&listener),
                     &overlay_tx,
                     &ipc_state,
                     &store,
@@ -2474,6 +2658,7 @@ fn sync_ipc_snapshot(
     local_peer_id: PeerId,
     remote_peer_id: PeerId,
     remote_name: &str,
+    active_streams: Vec<ActiveStreamIpcItem>,
 ) {
     if let Ok(mut guard) = ipc_state.lock() {
         let _ = local_peer_id;
@@ -2481,6 +2666,9 @@ fn sync_ipc_snapshot(
         guard.active_peer = coordinator.is_forwarding_active().then_some(remote_peer_id);
         guard.config.clipboard_enabled = coordinator.is_clipboard_enabled();
         guard.config.unified_alt_tab = coordinator.is_unified_alt_tab();
+        guard.config.window_streaming_enabled = coordinator.is_window_streaming_enabled();
+        guard.config.drag_to_stream_enabled = coordinator.is_drag_to_stream_enabled();
+        guard.active_streams = active_streams;
         guard.windows = coordinator
             .switcher()
             .aggregator()
@@ -2559,12 +2747,671 @@ enum P2pAsyncEvent {
     },
 }
 
+struct PendingOutboundOffer {
+    stream_id: u64,
+    window_id: WindowId,
+    title: String,
+    app_name: String,
+    enc_w: u32,
+    enc_h: u32,
+    preset: StreamQualityPreset,
+    stream_key: [u8; 32],
+    auth_token: [u8; 32],
+    broker_registered: bool,
+    answered: bool,
+    pending_socket: Option<TcpStream>,
+}
+
+struct InboundOfferMeta {
+    stream_id: u64,
+    window_id: WindowId,
+    title: String,
+    app_name: String,
+    width: u32,
+    height: u32,
+    bitrate_kbps: u32,
+    stream_key: [u8; 32],
+}
+
+enum StreamAsyncEvent {
+    OutboundSocketReady {
+        stream_id: u64,
+        result: Result<TcpStream, String>,
+    },
+    InboundSocketReady {
+        offer: Box<InboundOfferMeta>,
+        result: Result<TcpStream, String>,
+    },
+}
+
+async fn connect_video_socket(
+    remote_ip: IpAddr,
+    port: u16,
+    stream_id: u64,
+    auth_token: [u8; 32],
+) -> Result<TcpStream, String> {
+    let addr = SocketAddr::new(remote_ip, port);
+    let mut stream = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(addr))
+        .await
+        .map_err(|_| format!("Timed out connecting video socket to {addr}"))?
+        .map_err(|e| format!("Failed connecting video socket to {addr}: {e}"))?;
+    let _ = stream.set_nodelay(true);
+    let preamble = encode_video_preamble(stream_id, &auth_token);
+    stream
+        .write_all(&preamble)
+        .await
+        .map_err(|e| format!("Failed writing video preamble to {addr}: {e}"))?;
+    Ok(stream)
+}
+
+async fn await_broker_socket(rx: oneshot::Receiver<TcpStream>) -> Result<TcpStream, String> {
+    tokio::time::timeout(Duration::from_secs(6), rx)
+        .await
+        .map_err(|_| "Timed out waiting for peer to open video socket".to_string())?
+        .map_err(|_| "Video stream broker cancelled before peer connected".to_string())
+}
+
+struct ActiveVideoStreams {
+    next_id: u64,
+    is_initiator: bool,
+    remote_tcp_ip: IpAddr,
+    enabled: bool,
+    preset: StreamQualityPreset,
+    broker: Option<VideoStreamBroker>,
+    listener_port: Option<u16>,
+    pending_outbound: HashMap<u64, PendingOutboundOffer>,
+    senders: HashMap<u64, WindowStreamSenderHandle>,
+    receivers: HashMap<u64, WindowStreamReceiverHandle>,
+    async_tx: mpsc::Sender<StreamAsyncEvent>,
+    async_rx: mpsc::Receiver<StreamAsyncEvent>,
+    input_tx: flume::Sender<(u64, StreamInputEvent)>,
+    input_rx: flume::Receiver<(u64, StreamInputEvent)>,
+    kf_tx: flume::Sender<u64>,
+    kf_rx: flume::Receiver<u64>,
+    ended_tx: flume::Sender<(u64, String)>,
+    ended_rx: flume::Receiver<(u64, String)>,
+}
+
+impl ActiveVideoStreams {
+    fn new(
+        is_initiator: bool,
+        remote_tcp_ip: IpAddr,
+        enabled: bool,
+        preset: StreamQualityPreset,
+        video_listener: Option<&HybridListener>,
+    ) -> Self {
+        let (async_tx, async_rx) = mpsc::channel(16);
+        let (input_tx, input_rx) = flume::unbounded();
+        let (kf_tx, kf_rx) = flume::unbounded();
+        let (ended_tx, ended_rx) = flume::unbounded();
+        let seed_hi = u64::from(std::process::id()) << 32;
+        Self {
+            next_id: seed_hi | 1,
+            is_initiator,
+            remote_tcp_ip,
+            enabled,
+            preset,
+            broker: video_listener.map(HybridListener::video_broker),
+            listener_port: video_listener.and_then(|l| l.local_tcp_addr().ok().map(|a| a.port())),
+            pending_outbound: HashMap::new(),
+            senders: HashMap::new(),
+            receivers: HashMap::new(),
+            async_tx,
+            async_rx,
+            input_tx,
+            input_rx,
+            kf_tx,
+            kf_rx,
+            ended_tx,
+            ended_rx,
+        }
+    }
+
+    fn is_window_active(&self, window_id: WindowId) -> bool {
+        self.pending_outbound
+            .values()
+            .any(|p| p.window_id == window_id)
+            || self
+                .senders
+                .values()
+                .any(|s| s.stats().window_id == window_id)
+    }
+
+    fn ipc_items(&self) -> Vec<ActiveStreamIpcItem> {
+        let mut out = Vec::with_capacity(self.senders.len() + self.receivers.len());
+        for s in self.senders.values() {
+            let st = s.stats();
+            out.push(ActiveStreamIpcItem {
+                stream_id: st.stream_id,
+                window_id: st.window_id,
+                title: st.title,
+                app_name: st.app_name,
+                outbound: st.outbound,
+                width: st.width,
+                height: st.height,
+                fps: st.fps,
+                codec_name: st.codec_name,
+                game_mouse_locked: st.game_mouse_locked,
+            });
+        }
+        for r in self.receivers.values() {
+            let st = r.stats();
+            out.push(ActiveStreamIpcItem {
+                stream_id: st.stream_id,
+                window_id: st.window_id,
+                title: st.title,
+                app_name: st.app_name,
+                outbound: st.outbound,
+                width: st.width,
+                height: st.height,
+                fps: st.fps,
+                codec_name: st.codec_name,
+                game_mouse_locked: st.game_mouse_locked,
+            });
+        }
+        out.sort_by_key(|i| i.stream_id);
+        out
+    }
+
+    fn start_outbound(
+        &mut self,
+        window_id: WindowId,
+        coordinator: &mut SessionCoordinator,
+    ) -> Result<u64, String> {
+        if !self.enabled {
+            return Err("Per-window streaming is disabled.".into());
+        }
+        if self.is_window_active(window_id) {
+            return Err("That window is already streaming.".into());
+        }
+        if self.senders.len() + self.pending_outbound.len() >= 4 {
+            return Err("Maximum of 4 simultaneous outbound streams reached.".into());
+        }
+        let info = coordinator
+            .switcher()
+            .find_local_window(window_id)
+            .or_else(|| {
+                let _ = coordinator.switcher_mut().refresh_local_windows();
+                coordinator.switcher().find_local_window(window_id)
+            })
+            .ok_or_else(|| "Selected window was closed or is no longer available.".to_string())?;
+        if info.app_name.eq_ignore_ascii_case("yestkvm") && info.title.contains("Yest KVM") {
+            return Err("Skipping self Yest KVM control window.".into());
+        }
+        let (src_w, src_h) = coordinator
+            .switcher()
+            .window_client_rect(window_id)
+            .map(|(_, _, w, h)| (w.max(64) as u32, h.max(64) as u32))
+            .unwrap_or((1280, 720));
+        let (max_w, max_h) = self.preset.max_dimensions();
+        let (enc_w, enc_h) = align_and_clamp_dimensions(src_w, src_h, max_w, max_h);
+        let stream_key = generate_stream_key()?;
+        let stream_id = self.next_id;
+        self.next_id = self.next_id.saturating_add(1);
+        let auth_token = derive_stream_auth_token(&stream_key, stream_id);
+
+        let (connect_port, broker_registered) = if !self.is_initiator
+            && let (Some(broker), Some(port)) = (&self.broker, self.listener_port)
+        {
+            let rx = broker.register(stream_id, auth_token);
+            let async_tx = self.async_tx.clone();
+            tokio::spawn(async move {
+                let result = await_broker_socket(rx).await;
+                let _ = async_tx
+                    .send(StreamAsyncEvent::OutboundSocketReady { stream_id, result })
+                    .await;
+            });
+            (Some(port), true)
+        } else {
+            (None, false)
+        };
+
+        self.pending_outbound.insert(
+            stream_id,
+            PendingOutboundOffer {
+                stream_id,
+                window_id,
+                title: info.title.clone(),
+                app_name: info.app_name.clone(),
+                enc_w,
+                enc_h,
+                preset: self.preset,
+                stream_key,
+                auth_token,
+                broker_registered,
+                answered: false,
+                pending_socket: None,
+            },
+        );
+
+        if let Err(err) = coordinator.send_control_message(ControlMessage::WindowStreamOffer {
+            stream_id,
+            window_id,
+            title: info.title,
+            app_name: info.app_name,
+            width: enc_w,
+            height: enc_h,
+            fps: self.preset.max_fps(),
+            bitrate_kbps: self.preset.bitrate_kbps(),
+            stream_key,
+            connect_port,
+        }) {
+            if let Some(pending) = self.pending_outbound.remove(&stream_id)
+                && pending.broker_registered
+                && let Some(broker) = &self.broker
+            {
+                broker.cancel(stream_id);
+            }
+            return Err(err);
+        }
+        Ok(stream_id)
+    }
+
+    fn activate_outbound(
+        &mut self,
+        pending: PendingOutboundOffer,
+        tcp_stream: TcpStream,
+        coordinator: &mut SessionCoordinator,
+    ) -> Result<(), String> {
+        let handle = WindowStreamSenderHandle::start(
+            pending.stream_id,
+            pending.window_id,
+            pending.title,
+            pending.app_name,
+            pending.enc_w,
+            pending.enc_h,
+            pending.preset,
+            pending.stream_key,
+            tcp_stream,
+            Some(self.ended_tx.clone()),
+        )?;
+        coordinator.register_outbound_stream(pending.stream_id, pending.window_id);
+        self.senders.insert(pending.stream_id, handle);
+        Ok(())
+    }
+
+    fn handle_control(
+        &mut self,
+        msg: ControlMessage,
+        coordinator: &mut SessionCoordinator,
+        ipc_state: &Arc<Mutex<IpcSnapshotState>>,
+    ) {
+        match msg {
+            ControlMessage::WindowStreamOffer {
+                stream_id,
+                window_id,
+                title,
+                app_name,
+                width,
+                height,
+                fps: _,
+                bitrate_kbps,
+                stream_key,
+                connect_port,
+            } => {
+                if !self.enabled {
+                    let _ = coordinator.send_control_message(ControlMessage::WindowStreamAnswer {
+                        stream_id,
+                        accepted: false,
+                        reason: Some("Per-window streaming is disabled on target PC.".into()),
+                        connect_port: None,
+                    });
+                    return;
+                }
+                if self.receivers.len() >= 4 {
+                    let _ = coordinator.send_control_message(ControlMessage::WindowStreamAnswer {
+                        stream_id,
+                        accepted: false,
+                        reason: Some("Target PC reached maximum active stream viewers.".into()),
+                        connect_port: None,
+                    });
+                    return;
+                }
+                let auth_token = derive_stream_auth_token(&stream_key, stream_id);
+                let meta = Box::new(InboundOfferMeta {
+                    stream_id,
+                    window_id,
+                    title,
+                    app_name,
+                    width,
+                    height,
+                    bitrate_kbps,
+                    stream_key,
+                });
+
+                if let Some(port) = connect_port {
+                    let _ = coordinator.send_control_message(ControlMessage::WindowStreamAnswer {
+                        stream_id,
+                        accepted: true,
+                        reason: None,
+                        connect_port: None,
+                    });
+                    let remote_ip = self.remote_tcp_ip;
+                    let async_tx = self.async_tx.clone();
+                    tokio::spawn(async move {
+                        let result =
+                            connect_video_socket(remote_ip, port, stream_id, auth_token).await;
+                        let _ = async_tx
+                            .send(StreamAsyncEvent::InboundSocketReady {
+                                offer: meta,
+                                result,
+                            })
+                            .await;
+                    });
+                } else if let (Some(broker), Some(port)) = (&self.broker, self.listener_port) {
+                    let rx = broker.register(stream_id, auth_token);
+                    let async_tx = self.async_tx.clone();
+                    tokio::spawn(async move {
+                        let result = await_broker_socket(rx).await;
+                        let _ = async_tx
+                            .send(StreamAsyncEvent::InboundSocketReady {
+                                offer: meta,
+                                result,
+                            })
+                            .await;
+                    });
+                    let _ = coordinator.send_control_message(ControlMessage::WindowStreamAnswer {
+                        stream_id,
+                        accepted: true,
+                        reason: None,
+                        connect_port: Some(port),
+                    });
+                } else {
+                    let _ = coordinator.send_control_message(ControlMessage::WindowStreamAnswer {
+                        stream_id,
+                        accepted: false,
+                        reason: Some(
+                            "Target PC is not listening for multiplexed video sockets.".into(),
+                        ),
+                        connect_port: None,
+                    });
+                }
+            }
+            ControlMessage::WindowStreamAnswer {
+                stream_id,
+                accepted,
+                reason,
+                connect_port,
+            } => {
+                if !accepted {
+                    if let Some(pending) = self.pending_outbound.remove(&stream_id)
+                        && pending.broker_registered
+                        && let Some(broker) = &self.broker
+                    {
+                        broker.cancel(stream_id);
+                    }
+                    let msg = reason.unwrap_or_else(|| "Peer declined window stream offer.".into());
+                    tracing::warn!(stream_id, %msg, "outbound window stream rejected");
+                    if let Ok(mut guard) = ipc_state.lock() {
+                        guard.last_error = Some(msg);
+                    }
+                    return;
+                }
+                let Some(mut pending) = self.pending_outbound.remove(&stream_id) else {
+                    return;
+                };
+                pending.answered = true;
+                if let Some(port) = connect_port {
+                    let remote_ip = self.remote_tcp_ip;
+                    let auth_token = pending.auth_token;
+                    let async_tx = self.async_tx.clone();
+                    self.pending_outbound.insert(stream_id, pending);
+                    tokio::spawn(async move {
+                        let result =
+                            connect_video_socket(remote_ip, port, stream_id, auth_token).await;
+                        let _ = async_tx
+                            .send(StreamAsyncEvent::OutboundSocketReady { stream_id, result })
+                            .await;
+                    });
+                } else if let Some(sock) = pending.pending_socket.take() {
+                    if let Err(err) = self.activate_outbound(pending, sock, coordinator) {
+                        tracing::error!(stream_id, %err, "failed starting outbound window stream");
+                        let _ =
+                            coordinator.send_control_message(ControlMessage::WindowStreamStop {
+                                stream_id,
+                                reason: Some(err.clone()),
+                            });
+                        if let Ok(mut guard) = ipc_state.lock() {
+                            guard.last_error = Some(err);
+                        }
+                    }
+                } else {
+                    self.pending_outbound.insert(stream_id, pending);
+                }
+            }
+            ControlMessage::WindowStreamStop { stream_id, reason } => {
+                if let Some(why) = &reason {
+                    tracing::info!(stream_id, %why, "peer stopped window stream");
+                }
+                if let Some(pending) = self.pending_outbound.remove(&stream_id)
+                    && pending.broker_registered
+                    && let Some(broker) = &self.broker
+                {
+                    broker.cancel(stream_id);
+                }
+                if let Some(mut s) = self.senders.remove(&stream_id) {
+                    s.stop();
+                    coordinator.unregister_outbound_stream(stream_id);
+                }
+                if let Some(mut r) = self.receivers.remove(&stream_id) {
+                    r.stop();
+                }
+            }
+            ControlMessage::WindowStreamKeyframeReq { stream_id } => {
+                if let Some(sender) = self.senders.get(&stream_id) {
+                    sender.request_keyframe();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_async(
+        &mut self,
+        ev: StreamAsyncEvent,
+        coordinator: &mut SessionCoordinator,
+        ipc_state: &Arc<Mutex<IpcSnapshotState>>,
+    ) {
+        match ev {
+            StreamAsyncEvent::OutboundSocketReady { stream_id, result } => {
+                let Some(mut pending) = self.pending_outbound.remove(&stream_id) else {
+                    return;
+                };
+                match result {
+                    Ok(sock) => {
+                        if pending.answered {
+                            if let Err(err) = self.activate_outbound(pending, sock, coordinator) {
+                                tracing::error!(stream_id, %err, "failed starting outbound stream");
+                                let _ = coordinator.send_control_message(
+                                    ControlMessage::WindowStreamStop {
+                                        stream_id,
+                                        reason: Some(err.clone()),
+                                    },
+                                );
+                                if let Ok(mut guard) = ipc_state.lock() {
+                                    guard.last_error = Some(err);
+                                }
+                            }
+                        } else {
+                            pending.pending_socket = Some(sock);
+                            self.pending_outbound.insert(stream_id, pending);
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(stream_id, %err, "outbound video socket failed");
+                        let _ =
+                            coordinator.send_control_message(ControlMessage::WindowStreamStop {
+                                stream_id,
+                                reason: Some(err.clone()),
+                            });
+                        if let Ok(mut guard) = ipc_state.lock() {
+                            guard.last_error = Some(err);
+                        }
+                    }
+                }
+            }
+            StreamAsyncEvent::InboundSocketReady { offer, result } => match result {
+                Ok(sock) => {
+                    let sid = offer.stream_id;
+                    match WindowStreamReceiverHandle::start(
+                        sid,
+                        offer.window_id,
+                        offer.title,
+                        offer.app_name,
+                        offer.width,
+                        offer.height,
+                        offer.bitrate_kbps,
+                        offer.stream_key,
+                        sock,
+                        Some(self.kf_tx.clone()),
+                        Some(self.ended_tx.clone()),
+                    ) {
+                        Ok(receiver) => {
+                            if let Some(rx) = receiver.take_input_receiver() {
+                                let input_tx = self.input_tx.clone();
+                                std::thread::Builder::new()
+                                    .name(format!("yestkvm-stream-inp-{sid}"))
+                                    .spawn(move || {
+                                        while let Ok(ev) = rx.recv() {
+                                            if input_tx.send((sid, ev)).is_err() {
+                                                break;
+                                            }
+                                        }
+                                    })
+                                    .ok();
+                            }
+                            self.receivers.insert(sid, receiver);
+                        }
+                        Err(err) => {
+                            tracing::error!(sid, %err, "failed starting inbound DXGI stream viewer");
+                            let _ = coordinator.send_control_message(
+                                ControlMessage::WindowStreamStop {
+                                    stream_id: sid,
+                                    reason: Some(err.clone()),
+                                },
+                            );
+                            if let Ok(mut guard) = ipc_state.lock() {
+                                guard.last_error = Some(err);
+                            }
+                        }
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(stream_id = offer.stream_id, %err, "inbound video socket failed");
+                    let _ = coordinator.send_control_message(ControlMessage::WindowStreamStop {
+                        stream_id: offer.stream_id,
+                        reason: Some(err.clone()),
+                    });
+                    if let Ok(mut guard) = ipc_state.lock() {
+                        guard.last_error = Some(err);
+                    }
+                }
+            },
+        }
+    }
+
+    fn handle_ended(
+        &mut self,
+        stream_id: u64,
+        reason: String,
+        coordinator: &mut SessionCoordinator,
+    ) {
+        let mut stopped_any = false;
+        if let Some(mut s) = self.senders.remove(&stream_id) {
+            s.stop();
+            coordinator.unregister_outbound_stream(stream_id);
+            stopped_any = true;
+        }
+        if let Some(mut r) = self.receivers.remove(&stream_id) {
+            r.stop();
+            stopped_any = true;
+        }
+        if stopped_any {
+            tracing::info!(stream_id, %reason, "window stream ended; notifying peer");
+            let _ = coordinator.send_control_message(ControlMessage::WindowStreamStop {
+                stream_id,
+                reason: Some(reason),
+            });
+        }
+    }
+
+    fn stop_matching(
+        &mut self,
+        target: Option<u64>,
+        coordinator: &mut SessionCoordinator,
+        notify_peer: bool,
+    ) -> usize {
+        let mut count = 0usize;
+        let pending_ids: Vec<u64> = self
+            .pending_outbound
+            .keys()
+            .copied()
+            .filter(|id| target.is_none_or(|t| t == *id))
+            .collect();
+        for id in pending_ids {
+            if let Some(p) = self.pending_outbound.remove(&id) {
+                if p.broker_registered
+                    && let Some(broker) = &self.broker
+                {
+                    broker.cancel(id);
+                }
+                if notify_peer {
+                    let _ = coordinator.send_control_message(ControlMessage::WindowStreamStop {
+                        stream_id: id,
+                        reason: Some("Stopped by user".into()),
+                    });
+                }
+                count += 1;
+            }
+        }
+        let sender_ids: Vec<u64> = self
+            .senders
+            .keys()
+            .copied()
+            .filter(|id| target.is_none_or(|t| t == *id))
+            .collect();
+        for id in sender_ids {
+            if let Some(mut s) = self.senders.remove(&id) {
+                s.stop();
+                coordinator.unregister_outbound_stream(id);
+                if notify_peer {
+                    let _ = coordinator.send_control_message(ControlMessage::WindowStreamStop {
+                        stream_id: id,
+                        reason: Some("Stopped by user".into()),
+                    });
+                }
+                count += 1;
+            }
+        }
+        let receiver_ids: Vec<u64> = self
+            .receivers
+            .keys()
+            .copied()
+            .filter(|id| target.is_none_or(|t| t == *id))
+            .collect();
+        for id in receiver_ids {
+            if let Some(mut r) = self.receivers.remove(&id) {
+                r.stop();
+                if notify_peer {
+                    let _ = coordinator.send_control_message(ControlMessage::WindowStreamStop {
+                        stream_id: id,
+                        reason: Some("Stopped by viewer".into()),
+                    });
+                }
+                count += 1;
+            }
+        }
+        count
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_active_session(
     session: HybridSession,
     local_peer_id: PeerId,
     args: &DaemonArgs,
     config: HybridConfig,
+    video_listener: Option<&HybridListener>,
     overlay_tx: &flume::Sender<OverlayIpcEvent>,
     ipc_state: &Arc<Mutex<IpcSnapshotState>>,
     store: &Arc<Mutex<Box<dyn SecretStore>>>,
@@ -2596,6 +3443,8 @@ async fn run_active_session(
 
     let remote_ip = session.remote_udp_addr().ip();
     let is_p2p = is_p2p_ip(remote_ip);
+    let session_is_initiator = session.is_initiator();
+    let session_remote_tcp_ip = session.remote_tcp_ip();
 
     let (cmd_tx, mut cmd_rx) = mpsc::channel::<DaemonCommand>(64);
     let (
@@ -2606,6 +3455,9 @@ async fn run_active_session(
         preferred_edge,
         saved_links,
         local_p2p_cap,
+        initial_stream_enabled,
+        initial_drag_to_stream,
+        initial_stream_preset,
     ) = {
         let mut guard = ipc_state.lock().expect("ipc snapshot mutex");
         guard.cmd_tx = Some(cmd_tx);
@@ -2645,6 +3497,9 @@ async fn run_active_session(
             guard.preferred_edge,
             guard.links.clone(),
             guard.p2p_local_cap.clone(),
+            guard.config.window_streaming_enabled,
+            guard.config.drag_to_stream_enabled,
+            guard.config.stream_quality_preset.clone(),
         )
     };
 
@@ -2664,8 +3519,21 @@ async fn run_active_session(
     .expect("start SessionCoordinator");
     let (p2p_ev_tx, p2p_ev_rx) = flume::unbounded::<ControlMessage>();
     coordinator.set_p2p_event_sender(p2p_ev_tx);
+    let (stream_ev_tx, stream_ev_rx) = flume::unbounded::<ControlMessage>();
+    coordinator.set_stream_event_sender(stream_ev_tx);
+    let (drag_stream_tx, drag_stream_rx) = flume::unbounded::<WindowId>();
+    coordinator.set_drag_stream_sender(drag_stream_tx);
     coordinator.set_unified_alt_tab(current_unified);
     coordinator.set_mouse_scale(initial_dpi_scaling, initial_sensitivity);
+    coordinator.set_window_streaming_flags(initial_stream_enabled, initial_drag_to_stream);
+
+    let mut video_streams = ActiveVideoStreams::new(
+        session_is_initiator,
+        session_remote_tcp_ip,
+        initial_stream_enabled,
+        StreamQualityPreset::from_str_lossy(&initial_stream_preset),
+        video_listener,
+    );
 
     let _ = coordinator.send_control_message(ControlMessage::DirectLinkCapabilitySync {
         supported: local_p2p_cap.supported,
@@ -2690,6 +3558,7 @@ async fn run_active_session(
         local_peer_id,
         remote_peer_id,
         &remote_name,
+        video_streams.ipc_items(),
     );
 
     #[cfg(target_os = "windows")]
@@ -2758,6 +3627,13 @@ async fn run_active_session(
                 coordinator.close_session();
                 break;
             }
+            () = async {
+                if let Some(l) = video_listener {
+                    l.pump_video_accepts().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
             step_res = coordinator.step() => {
                 match step_res {
                     Ok(Some(reason)) => {
@@ -3121,6 +3997,37 @@ async fn run_active_session(
                         guard.p2p_connecting = false;
                         guard.refresh_p2p_status();
                     }
+                    DaemonCommand::SetWindowStreaming {
+                        enabled,
+                        drag_to_stream,
+                        quality_preset,
+                        reply,
+                    } => {
+                        let preset = StreamQualityPreset::from_str_lossy(&quality_preset);
+                        video_streams.enabled = enabled;
+                        video_streams.preset = preset;
+                        coordinator.set_window_streaming_flags(enabled, drag_to_stream);
+                        if !enabled {
+                            let _ = video_streams.stop_matching(None, &mut coordinator, true);
+                        }
+                        let cfg = {
+                            let mut guard = ipc_state.lock().expect("ipc snapshot mutex");
+                            guard.config.window_streaming_enabled = enabled;
+                            guard.config.drag_to_stream_enabled = drag_to_stream;
+                            guard.config.stream_quality_preset = preset.as_str().to_string();
+                            guard.active_streams = video_streams.ipc_items();
+                            guard.config.clone()
+                        };
+                        let _ = reply.send(cfg);
+                    }
+                    DaemonCommand::StartWindowStream { window_id, reply } => {
+                        let res = video_streams.start_outbound(window_id, &mut coordinator);
+                        let _ = reply.send(res);
+                    }
+                    DaemonCommand::StopWindowStream { stream_id, reply } => {
+                        let count = video_streams.stop_matching(stream_id, &mut coordinator, true);
+                        let _ = reply.send(count);
+                    }
                     other => handle_daemon_command(other, &mut coordinator, ipc_state),
                 }
                 sync_ipc_snapshot(
@@ -3129,6 +4036,56 @@ async fn run_active_session(
                     local_peer_id,
                     remote_peer_id,
                     &remote_name,
+                    video_streams.ipc_items(),
+                );
+            }
+            Ok(stream_msg) = stream_ev_rx.recv_async() => {
+                video_streams.handle_control(stream_msg, &mut coordinator, ipc_state);
+                sync_ipc_snapshot(
+                    ipc_state,
+                    &coordinator,
+                    local_peer_id,
+                    remote_peer_id,
+                    &remote_name,
+                    video_streams.ipc_items(),
+                );
+            }
+            Ok(drag_wid) = drag_stream_rx.recv_async() => {
+                if let Err(err) = video_streams.start_outbound(drag_wid, &mut coordinator) {
+                    tracing::debug!(%err, ?drag_wid, "drag-to-edge stream trigger skipped");
+                }
+            }
+            Some(stream_ev) = video_streams.async_rx.recv() => {
+                video_streams.handle_async(stream_ev, &mut coordinator, ipc_state);
+                sync_ipc_snapshot(
+                    ipc_state,
+                    &coordinator,
+                    local_peer_id,
+                    remote_peer_id,
+                    &remote_name,
+                    video_streams.ipc_items(),
+                );
+            }
+            Ok((stream_id, inp_ev)) = video_streams.input_rx.recv_async() => {
+                let _ = coordinator.send_control_message(ControlMessage::WindowStreamInput {
+                    stream_id,
+                    event: inp_ev,
+                });
+            }
+            Ok(stream_id) = video_streams.kf_rx.recv_async() => {
+                let _ = coordinator.send_control_message(ControlMessage::WindowStreamKeyframeReq {
+                    stream_id,
+                });
+            }
+            Ok((stream_id, reason)) = video_streams.ended_rx.recv_async() => {
+                video_streams.handle_ended(stream_id, reason, &mut coordinator);
+                sync_ipc_snapshot(
+                    ipc_state,
+                    &coordinator,
+                    local_peer_id,
+                    remote_peer_id,
+                    &remote_name,
+                    video_streams.ipc_items(),
                 );
             }
             Some(captured_thumbs) = thumb_rx.recv() => {
@@ -3185,16 +4142,21 @@ async fn run_active_session(
                     local_peer_id,
                     remote_peer_id,
                     &remote_name,
+                    video_streams.ipc_items(),
                 );
             }
         }
     }
+
+    let _ = video_streams.stop_matching(None, &mut coordinator, true);
+    coordinator.clear_outbound_streams();
 
     if let Ok(mut guard) = ipc_state.lock() {
         guard.cmd_tx = None;
         guard.connected_peer = None;
         guard.connected_peer_name = None;
         guard.active_peer = None;
+        guard.active_streams.clear();
         guard.windows.clear();
         guard.monitors.retain(|m| m.peer_id == local_peer_id);
         guard.diagnostics = DiagnosticsSnapshot::default();
@@ -3271,7 +4233,11 @@ fn handle_daemon_command(
         DaemonCommand::Disconnect => {
             coordinator.close_session();
         }
-        DaemonCommand::ResyncP2pCapability | DaemonCommand::SetDirectP2p { .. } => {}
+        DaemonCommand::ResyncP2pCapability
+        | DaemonCommand::SetDirectP2p { .. }
+        | DaemonCommand::SetWindowStreaming { .. }
+        | DaemonCommand::StartWindowStream { .. }
+        | DaemonCommand::StopWindowStream { .. } => {}
     }
 }
 

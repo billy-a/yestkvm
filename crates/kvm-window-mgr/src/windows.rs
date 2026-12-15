@@ -17,31 +17,35 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleBitmap, CreateCompatibleDC,
-    DIB_RGB_COLORS, DeleteDC, DeleteObject, EnumDisplayMonitors, GetDC, GetDIBits, GetMonitorInfoW,
-    GetObjectW, HALFTONE, HBITMAP, HDC, HGDIOBJ, HMONITOR, MONITORINFOEXW, ReleaseDC, SRCCOPY,
+    BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, ClientToScreen, CreateCompatibleBitmap,
+    CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC, DeleteObject, EnumDisplayMonitors, GetDC,
+    GetDIBits, GetMonitorInfoW, GetObjectW, HALFTONE, HBITMAP, HDC, HGDIOBJ, HMONITOR,
+    MONITOR_DEFAULTTONEAREST, MONITORINFO, MONITORINFOEXW, MonitorFromWindow, ReleaseDC, SRCCOPY,
     SelectObject, SetStretchBltMode, StretchBlt,
 };
 use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
 use windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES;
 use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
 use windows::Win32::System::Threading::{
-    AttachThreadInput, GetCurrentProcess, GetCurrentThreadId, OpenProcess, OpenProcessToken,
-    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    AttachThreadInput, GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId, OpenProcess,
+    OpenProcessToken, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
-use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, SetFocus, VK_LBUTTON};
 use windows::Win32::UI::Shell::{SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGetFileInfoW};
 use windows::Win32::UI::WindowsAndMessaging::{
     ASFW_ANY, AllowSetForegroundWindow, BringWindowToTop, DestroyIcon, DispatchMessageW,
     EnumWindows, GA_ROOTOWNER, GCLP_HICON, GCLP_HICONSM, GWL_EXSTYLE, GetAncestor,
-    GetClassLongPtrW, GetCursorPos, GetForegroundWindow, GetIconInfo, GetLastActivePopup,
-    GetMessageW, GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, HICON,
-    ICON_BIG, ICON_SMALL, ICON_SMALL2, ICONINFO, IsIconic, IsWindow, IsWindowVisible, MSG,
-    PM_NOREMOVE, PW_RENDERFULLCONTENT, PeekMessageW, PostThreadMessageW, SMTO_ABORTIFHUNG,
-    SW_RESTORE, SW_SHOW, SendMessageTimeoutW, SetForegroundWindow, ShowWindow, TranslateMessage,
-    WM_GETICON, WM_QUIT, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    GetClassLongPtrW, GetClientRect, GetCursorPos, GetForegroundWindow, GetIconInfo,
+    GetLastActivePopup, GetMessageW, GetWindowLongPtrW, GetWindowRect, GetWindowTextW,
+    GetWindowThreadProcessId, HICON, ICON_BIG, ICON_SMALL, ICON_SMALL2, ICONINFO, IsIconic,
+    IsWindow, IsWindowVisible, MSG, PM_NOREMOVE, PW_RENDERFULLCONTENT, PeekMessageW,
+    PostThreadMessageW, SMTO_ABORTIFHUNG, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOSIZE,
+    SWP_NOZORDER, SendMessageTimeoutW, SetForegroundWindow, SetWindowPos, ShowWindow,
+    TranslateMessage, WM_CANCELMODE, WM_GETICON, WM_QUIT, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW,
 };
 use windows::core::{BOOL, PCWSTR, PWSTR};
 
@@ -49,6 +53,8 @@ const ICON_TIMEOUT_MS: u32 = 50;
 const ICON_TARGET_SIZE: u32 = 32;
 
 const EVENT_SYSTEM_FOREGROUND: u32 = 0x0003;
+const EVENT_SYSTEM_MOVESIZESTART: u32 = 0x000A;
+const EVENT_SYSTEM_MOVESIZEEND: u32 = 0x000B;
 const EVENT_OBJECT_CREATE: u32 = 0x8000;
 const EVENT_OBJECT_DESTROY: u32 = 0x8001;
 const EVENT_OBJECT_SHOW: u32 = 0x8002;
@@ -578,6 +584,99 @@ impl WindowManager for WindowsWindowManager {
     fn cursor_pos(&self) -> Option<(i32, i32)> {
         cursor_pos()
     }
+
+    fn active_drag_window(&self) -> Option<WindowId> {
+        let raw = DRAGGED_HWND.load(Ordering::Acquire);
+        if raw == 0 {
+            return None;
+        }
+        // Require the primary mouse button to remain physically held so missed END events never stick.
+        // SAFETY: Queries hardware/virtual left button state safely.
+        if (unsafe { GetAsyncKeyState(i32::from(VK_LBUTTON.0)) } & (0x8000u16 as i16)) == 0 {
+            DRAGGED_HWND.store(0, Ordering::Release);
+            return None;
+        }
+        let hwnd = Self::to_hwnd(WindowId(raw));
+        // SAFETY: Validates handle and skips windows owned by this process.
+        unsafe {
+            if !IsWindow(Some(hwnd)).as_bool() || !IsWindowVisible(hwnd).as_bool() {
+                DRAGGED_HWND.store(0, Ordering::Release);
+                return None;
+            }
+            let mut pid = 0u32;
+            let _ = GetWindowThreadProcessId(hwnd, Some(&raw mut pid));
+            if pid == 0 || pid == GetCurrentProcessId() {
+                return None;
+            }
+        }
+        Some(WindowId(raw))
+    }
+
+    fn window_client_rect(&self, window_id: WindowId) -> Option<(i32, i32, i32, i32)> {
+        let hwnd = Self::to_hwnd(window_id);
+        let mut rc = RECT::default();
+        let mut tl = POINT::default();
+        // SAFETY: Queries client dimensions and screen-space top-left origin.
+        unsafe {
+            if !IsWindow(Some(hwnd)).as_bool() {
+                return None;
+            }
+            if GetClientRect(hwnd, &raw mut rc).is_err()
+                || !ClientToScreen(hwnd, &raw mut tl).as_bool()
+            {
+                return None;
+            }
+        }
+        let w = rc.right - rc.left;
+        let h = rc.bottom - rc.top;
+        (w > 0 && h > 0).then_some((tl.x, tl.y, w, h))
+    }
+
+    fn cancel_drag_and_clamp(&self, window_id: WindowId) {
+        DRAGGED_HWND.store(0, Ordering::Release);
+        let hwnd = Self::to_hwnd(window_id);
+        // SAFETY: Cancels active OS move/size modal loop (bounded 50ms timeout) and keeps window titlebar reachable on host display.
+        unsafe {
+            if !IsWindow(Some(hwnd)).as_bool() {
+                return;
+            }
+            let _ = SendMessageTimeoutW(
+                hwnd,
+                WM_CANCELMODE,
+                WPARAM(0),
+                LPARAM(0),
+                SMTO_ABORTIFHUNG,
+                50,
+                None,
+            );
+            let mut wr = RECT::default();
+            if GetWindowRect(hwnd, &raw mut wr).is_ok() {
+                let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                let mut mi = MONITORINFO {
+                    cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                    ..Default::default()
+                };
+                if GetMonitorInfoW(mon, &raw mut mi).as_bool() {
+                    let w = (wr.right - wr.left).max(64);
+                    let max_x = (mi.rcWork.right - w).max(mi.rcWork.left);
+                    let max_y = (mi.rcWork.bottom - 48).max(mi.rcWork.top);
+                    let clamped_x = wr.left.clamp(mi.rcWork.left, max_x);
+                    let clamped_y = wr.top.clamp(mi.rcWork.top, max_y);
+                    if clamped_x != wr.left || clamped_y != wr.top {
+                        let _ = SetWindowPos(
+                            hwnd,
+                            None,
+                            clamped_x,
+                            clamped_y,
+                            0,
+                            0,
+                            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Queries the current cursor position in virtual desktop coordinates.
@@ -998,6 +1097,7 @@ fn epoch_millis_now() -> u64 {
 
 static WATCHER_TX: AtomicPtr<flume::Sender<WindowChangeEvent>> =
     AtomicPtr::new(std::ptr::null_mut());
+static DRAGGED_HWND: AtomicU64 = AtomicU64::new(0);
 
 /// Event-driven Win32 window change watcher (`SetWinEventHook` on a lightweight `GetMessageW` thread).
 pub struct WindowsWindowWatcher {
@@ -1066,25 +1166,32 @@ impl WindowsWindowWatcher {
                         WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
                     )
                 };
+                let drag_hook = unsafe {
+                    SetWinEventHook(
+                        EVENT_SYSTEM_MOVESIZESTART,
+                        EVENT_SYSTEM_MOVESIZEEND,
+                        None,
+                        Some(win_event_proc),
+                        0,
+                        0,
+                        WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+                    )
+                };
 
-                struct WatcherHooks(HWINEVENTHOOK, HWINEVENTHOOK, HWINEVENTHOOK);
+                struct WatcherHooks(HWINEVENTHOOK, HWINEVENTHOOK, HWINEVENTHOOK, HWINEVENTHOOK);
                 impl Drop for WatcherHooks {
                     fn drop(&mut self) {
-                        // SAFETY: Unhooks all three targeted WinEvent hooks on exit.
+                        // SAFETY: Unhooks all targeted WinEvent hooks on exit.
                         unsafe {
-                            if !self.0.is_invalid() {
-                                let _ = UnhookWinEvent(self.0);
-                            }
-                            if !self.1.is_invalid() {
-                                let _ = UnhookWinEvent(self.1);
-                            }
-                            if !self.2.is_invalid() {
-                                let _ = UnhookWinEvent(self.2);
+                            for h in [self.0, self.1, self.2, self.3] {
+                                if !h.is_invalid() {
+                                    let _ = UnhookWinEvent(h);
+                                }
                             }
                         }
                     }
                 }
-                let _hooks = WatcherHooks(fg_hook, obj_hook, name_hook);
+                let _hooks = WatcherHooks(fg_hook, obj_hook, name_hook, drag_hook);
 
                 // SAFETY: Reads current thread ID for `PostThreadMessageW(WM_QUIT)`.
                 let tid = unsafe { GetCurrentThreadId() };
@@ -1106,6 +1213,7 @@ impl WindowsWindowWatcher {
                 }
 
                 drop(_hooks);
+                DRAGGED_HWND.store(0, Ordering::Release);
                 WATCHER_TX.store(std::ptr::null_mut(), Ordering::Release);
                 // SAFETY: Hooks are unhooked and `WATCHER_TX` is null.
                 unsafe { drop(Box::from_raw(ptr)) };
@@ -1168,6 +1276,13 @@ unsafe extern "system" fn win_event_proc(
         return;
     }
     let tx_ptr = WATCHER_TX.load(Ordering::Acquire);
+    if event == EVENT_SYSTEM_MOVESIZESTART {
+        DRAGGED_HWND.store(WindowsWindowManager::from_hwnd(hwnd).0, Ordering::Release);
+        return;
+    } else if event == EVENT_SYSTEM_MOVESIZEEND {
+        DRAGGED_HWND.store(0, Ordering::Release);
+        return;
+    }
     if tx_ptr.is_null() {
         return;
     }

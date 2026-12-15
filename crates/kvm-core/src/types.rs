@@ -128,3 +128,24 @@ pub enum KvmState {
     OverlayActive,
     Pairing(PeerId),
 }
+
+/// Input event forwarded from a remote window-stream viewer back to the streamed host window.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum StreamInputEvent {
+    /// Normalized `0..=65535` cursor position inside the streamed video viewport.
+    MouseMoveAbs { u_norm: u16, v_norm: u16 },
+    /// Relative mouse delta used when FPS Game Mouse Lock (`Ctrl+Alt+G`) is active.
+    MouseDelta { dx: i32, dy: i32 },
+    /// Mouse button press/release (`1=Left, 2=Right, 3=Middle, 4=X1, 5=X2`).
+    MouseButton { button: u8, pressed: bool },
+    /// Horizontal/vertical scroll wheel delta in Win32 wheel units (`120` per detent).
+    MouseWheel { delta_x: i32, delta_y: i32 },
+    /// Keyboard event forwarded with hardware scan code + Win32 virtual key.
+    KeyEvent {
+        scan_code: u32,
+        virtual_key: u32,
+        pressed: bool,
+    },
+    /// Explicit request to focus or restore the streamed host window.
+    FocusRequest,
+}

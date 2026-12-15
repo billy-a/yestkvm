@@ -38,6 +38,13 @@ enum UiCommand {
     },
     SetDirectP2p(bool),
     ScanDirectLink,
+    SetWindowStreaming {
+        enabled: bool,
+        drag_to_stream: bool,
+        quality_preset: String,
+    },
+    StartWindowStream(WindowId),
+    StopWindowStream(Option<u64>),
     ConnectPeer(String),
     DisconnectPeer,
     RespondPairing {
@@ -635,6 +642,33 @@ fn apply_setup_snapshot(
     s.set_p2p_active(snap.p2p_active);
     s.set_p2p_connecting(snap.p2p_connecting);
     s.set_p2p_status_text(snap.p2p_status_text.as_str().into());
+    s.set_window_streaming_enabled(snap.window_streaming_enabled);
+    s.set_drag_to_stream_enabled(snap.drag_to_stream_enabled);
+    let preset_ui = if snap.stream_quality_preset.is_empty() {
+        "balanced"
+    } else {
+        snap.stream_quality_preset.as_str()
+    };
+    s.set_stream_quality_preset(preset_ui.into());
+    s.set_stream_capability_text(snap.stream_capability_text.as_str().into());
+    s.set_stream_hw_encoder(snap.stream_hw_encoder);
+    let stream_rows: Vec<ActiveStreamRow> = snap
+        .active_streams
+        .iter()
+        .map(|st| ActiveStreamRow {
+            stream_id_str: st.stream_id.to_string().into(),
+            title: st.title.as_str().into(),
+            app_name: st.app_name.as_str().into(),
+            direction: if st.outbound { "Sending" } else { "Viewing" }.into(),
+            stats: format!(
+                "{}x{} · {} fps · {}",
+                st.width, st.height, st.fps, st.codec_name
+            )
+            .into(),
+            game_locked: st.game_mouse_locked,
+        })
+        .collect();
+    s.set_active_streams(ModelRc::from(Rc::new(VecModel::from(stream_rows))));
     s.set_has_connected_peer(has_peer);
 
     s.set_diag_rtt_text(rtt_text.into());
@@ -886,6 +920,29 @@ async fn send_ipc_command(
             if let Ok(IpcResponse::SetupState(snap)) =
                 client.request(&IpcRequest::GetSetupState).await
             {
+                let local_windows: Vec<LocalWindowRow> = if snap.window_streaming_enabled
+                    && let Ok(IpcResponse::Windows(wins)) = client
+                        .request(&IpcRequest::ListWindows {
+                            filter: String::new(),
+                        })
+                        .await
+                {
+                    wins.into_iter()
+                        .filter(|w| {
+                            w.peer_id == snap.local_peer_id
+                                && !(w.app_name.eq_ignore_ascii_case("yestkvm")
+                                    && w.title.contains("Yest KVM"))
+                        })
+                        .take(10)
+                        .map(|w| LocalWindowRow {
+                            window_id_str: w.window_id.0.to_string().into(),
+                            app_name: w.app_name.into(),
+                            title: w.title.into(),
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
                 let weak_s = weak_settings.clone();
                 let cache_ref = Arc::clone(cache);
                 let vis_ref = Arc::clone(settings_visible);
@@ -893,6 +950,9 @@ async fn send_ipc_command(
                     let Some(s) = weak_s.upgrade() else { return };
                     let mut guard = cache_ref.lock().expect("ui cache mutex");
                     apply_setup_snapshot(&s, &snap, &mut guard, &vis_ref);
+                    s.set_local_stream_windows(ModelRc::from(Rc::new(VecModel::from(
+                        local_windows,
+                    ))));
                 });
             }
         }
@@ -1068,6 +1128,90 @@ async fn send_ipc_command(
                         !snap.p2p_local_supported,
                     );
                 });
+            }
+        }
+        UiCommand::SetWindowStreaming {
+            enabled,
+            drag_to_stream,
+            quality_preset,
+        } => {
+            if let Ok(mut client) = IpcClient::connect(DEFAULT_IPC_ENDPOINT).await {
+                match client
+                    .request(&IpcRequest::SetWindowStreaming {
+                        enabled,
+                        drag_to_stream,
+                        quality_preset,
+                    })
+                    .await
+                {
+                    Ok(IpcResponse::Config(cfg)) => {
+                        let weak_s = weak_settings.clone();
+                        let cache_ref = Arc::clone(cache);
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Ok(mut guard) = cache_ref.lock() {
+                                guard.banner_expires_at = Some(
+                                    std::time::Instant::now() + std::time::Duration::from_secs(4),
+                                );
+                            }
+                            if let Some(s) = weak_s.upgrade() {
+                                s.set_window_streaming_enabled(cfg.window_streaming_enabled);
+                                s.set_drag_to_stream_enabled(cfg.drag_to_stream_enabled);
+                                s.set_stream_quality_preset(
+                                    cfg.stream_quality_preset.as_str().into(),
+                                );
+                                s.set_banner_is_error(false);
+                                s.set_banner_message(
+                                    if cfg.window_streaming_enabled {
+                                        format!(
+                                            "Per-window streaming ON (preset: {}, drag-to-edge: {}).",
+                                            cfg.stream_quality_preset,
+                                            if cfg.drag_to_stream_enabled { "ON" } else { "OFF" }
+                                        )
+                                    } else {
+                                        "Per-window streaming OFF (saved).".into()
+                                    }
+                                    .into(),
+                                );
+                            }
+                        });
+                    }
+                    Ok(IpcResponse::Error(err)) => {
+                        set_settings_banner(weak_settings, cache, err, true);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        UiCommand::StartWindowStream(window_id) => {
+            if let Ok(mut client) = IpcClient::connect(DEFAULT_IPC_ENDPOINT).await {
+                match client
+                    .request(&IpcRequest::StartWindowStream { window_id })
+                    .await
+                {
+                    Ok(IpcResponse::Ok { message }) => {
+                        set_settings_banner(weak_settings, cache, message, false);
+                    }
+                    Ok(IpcResponse::Error(err)) => {
+                        set_settings_banner(weak_settings, cache, err, true);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        UiCommand::StopWindowStream(stream_id) => {
+            if let Ok(mut client) = IpcClient::connect(DEFAULT_IPC_ENDPOINT).await {
+                match client
+                    .request(&IpcRequest::StopWindowStream { stream_id })
+                    .await
+                {
+                    Ok(IpcResponse::Ok { message }) => {
+                        set_settings_banner(weak_settings, cache, message, false);
+                    }
+                    Ok(IpcResponse::Error(err)) => {
+                        set_settings_banner(weak_settings, cache, err, true);
+                    }
+                    _ => {}
+                }
             }
         }
         UiCommand::ConnectPeer(endpoint) => match IpcClient::connect(DEFAULT_IPC_ENDPOINT).await {
@@ -1897,6 +2041,46 @@ fn main() {
         let tx = cmd_tx.clone();
         move || {
             let _ = tx.send(UiCommand::ScanDirectLink);
+        }
+    });
+
+    settings.on_set_window_streaming({
+        let tx = cmd_tx.clone();
+        move |enabled, drag_to_stream, quality_preset| {
+            let _ = tx.send(UiCommand::SetWindowStreaming {
+                enabled,
+                drag_to_stream,
+                quality_preset: quality_preset.to_string(),
+            });
+            let _ = tx.send(UiCommand::RefreshSetupState);
+        }
+    });
+
+    settings.on_start_window_stream({
+        let tx = cmd_tx.clone();
+        move |wid_str| {
+            if let Ok(raw) = wid_str.parse::<u64>() {
+                let _ = tx.send(UiCommand::StartWindowStream(WindowId(raw)));
+                let _ = tx.send(UiCommand::RefreshSetupState);
+            }
+        }
+    });
+
+    settings.on_stop_window_stream({
+        let tx = cmd_tx.clone();
+        move |sid_str| {
+            if let Ok(sid) = sid_str.parse::<u64>() {
+                let _ = tx.send(UiCommand::StopWindowStream(Some(sid)));
+                let _ = tx.send(UiCommand::RefreshSetupState);
+            }
+        }
+    });
+
+    settings.on_stop_all_window_streams({
+        let tx = cmd_tx.clone();
+        move || {
+            let _ = tx.send(UiCommand::StopWindowStream(None));
+            let _ = tx.send(UiCommand::RefreshSetupState);
         }
     });
 

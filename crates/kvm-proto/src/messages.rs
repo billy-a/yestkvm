@@ -1,4 +1,6 @@
-use kvm_core::{MonitorLink, MonitorRect, PeerId, ScreenEdge, WindowId, WindowInfo};
+use kvm_core::{
+    MonitorLink, MonitorRect, PeerId, ScreenEdge, StreamInputEvent, WindowId, WindowInfo,
+};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -10,6 +12,9 @@ pub const HANDSHAKE_MODE_XX_PAIRING: u8 = 1;
 
 /// Handshake preamble mode byte for fast pinned reconnects (`Noise_IK`).
 pub const HANDSHAKE_MODE_IK_PINNED: u8 = 2;
+
+/// Handshake preamble mode byte for encrypted video streaming sockets on `listen_port`.
+pub const HANDSHAKE_MODE_VIDEO_STREAM: u8 = 3;
 
 /// Noise handshake pattern for initial 6-digit TOFU pairing (`X25519 + ChaChaPoly + BLAKE2s`).
 pub const NOISE_PATTERN_PAIRING: &str = "Noise_XX_25519_ChaChaPoly_BLAKE2s";
@@ -213,6 +218,37 @@ pub enum ControlMessage {
         error: Option<String>,
     },
     DirectLinkTeardown,
+    WindowStreamOffer {
+        stream_id: u64,
+        window_id: WindowId,
+        title: String,
+        app_name: String,
+        width: u32,
+        height: u32,
+        fps: u8,
+        bitrate_kbps: u32,
+        stream_key: [u8; 32],
+        /// When offered by the KVM listener, specifies its TCP `listen_port` for the video socket.
+        /// When offered by the KVM initiator (`None`), the listener replies with `Some(listen_port)`.
+        connect_port: Option<u16>,
+    },
+    WindowStreamAnswer {
+        stream_id: u64,
+        accepted: bool,
+        reason: Option<String>,
+        connect_port: Option<u16>,
+    },
+    WindowStreamStop {
+        stream_id: u64,
+        reason: Option<String>,
+    },
+    WindowStreamKeyframeReq {
+        stream_id: u64,
+    },
+    WindowStreamInput {
+        stream_id: u64,
+        event: StreamInputEvent,
+    },
     Heartbeat {
         timestamp_ms: u64,
     },
@@ -241,6 +277,9 @@ impl ControlMessage {
             | Self::DirectLinkOffer { .. }
             | Self::DirectLinkAnswer { .. }
             | Self::DirectLinkTeardown
+            | Self::WindowStreamStop { .. }
+            | Self::WindowStreamKeyframeReq { .. }
+            | Self::WindowStreamInput { .. }
             | Self::Heartbeat { .. }
             | Self::Ping { .. }
             | Self::Pong { .. } => ControlPriority::Critical,
@@ -249,7 +288,9 @@ impl ControlMessage {
             | Self::IconRequest { .. }
             | Self::MonitorTopologySync { .. }
             | Self::MonitorLinkSync { .. }
-            | Self::DirectLinkCapabilitySync { .. } => ControlPriority::Normal,
+            | Self::DirectLinkCapabilitySync { .. }
+            | Self::WindowStreamOffer { .. }
+            | Self::WindowStreamAnswer { .. } => ControlPriority::Normal,
             Self::IconChunk { .. } | Self::ClipboardOffer { .. } | Self::ClipboardChunk { .. } => {
                 ControlPriority::Bulk
             }

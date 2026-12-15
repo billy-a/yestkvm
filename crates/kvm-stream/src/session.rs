@@ -1,0 +1,717 @@
+//! High-level sender/receiver window-stream session handles and local loopback self-test.
+
+use crate::{
+    ActiveStreamStats, EncodedVideoFrame, FRAME_FLAG_KEYFRAME, LatestFrameSlot, StreamCodec,
+    StreamInputEvent, StreamQualityPreset, VideoFrameCipher, WindowId, align_and_clamp_dimensions,
+    read_encrypted_video_frame, tune_video_tcp_stream, write_encrypted_video_frame,
+};
+use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::net::TcpStream;
+
+#[cfg(target_os = "windows")]
+use crate::win_capture::WgcWindowCapture;
+#[cfg(target_os = "windows")]
+use crate::win_codec::{
+    D3D11VideoColorConverter, MfH264Decoder, MfH264Encoder, create_dxgi_device_manager,
+};
+#[cfg(target_os = "windows")]
+use crate::win_viewer::{DxgiStreamViewer, close_hwnd, spawn_self_test_source_window};
+
+/// Diagnostic report returned by `yestkvm stream self-test`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SelfTestReport {
+    pub encoder_name: String,
+    pub hw_encoder: bool,
+    pub width: u32,
+    pub height: u32,
+    pub frames_encoded: u64,
+    pub frames_decoded: u64,
+    pub avg_fps: u16,
+    pub duration_ms: u64,
+}
+
+#[derive(Clone)]
+struct SharedStats {
+    width: Arc<AtomicU32>,
+    height: Arc<AtomicU32>,
+    fps: Arc<AtomicU32>,
+    frames_processed: Arc<AtomicU64>,
+    frames_dropped: Arc<AtomicU64>,
+    codec_name: Arc<Mutex<String>>,
+}
+
+impl SharedStats {
+    fn new(width: u32, height: u32, codec: &str) -> Self {
+        Self {
+            width: Arc::new(AtomicU32::new(width)),
+            height: Arc::new(AtomicU32::new(height)),
+            fps: Arc::new(AtomicU32::new(0)),
+            frames_processed: Arc::new(AtomicU64::new(0)),
+            frames_dropped: Arc::new(AtomicU64::new(0)),
+            codec_name: Arc::new(Mutex::new(codec.to_string())),
+        }
+    }
+}
+
+/// Active outbound window stream handle (`WGC -> MF H.264 -> ChaCha20-Poly1305 TCP`).
+pub struct WindowStreamSenderHandle {
+    stream_id: u64,
+    window_id: WindowId,
+    title: String,
+    app_name: String,
+    bitrate_kbps: u32,
+    stop: Arc<AtomicBool>,
+    keyframe_requested: Arc<AtomicBool>,
+    slot: Arc<LatestFrameSlot>,
+    stats: SharedStats,
+    capture_thread: Option<std::thread::JoinHandle<()>>,
+    net_task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl WindowStreamSenderHandle {
+    /// Starts capturing & streaming `window_id` over `stream` using `stream_key`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start(
+        stream_id: u64,
+        window_id: WindowId,
+        title: String,
+        app_name: String,
+        src_w: u32,
+        src_h: u32,
+        preset: StreamQualityPreset,
+        stream_key: [u8; 32],
+        tcp_stream: TcpStream,
+        on_ended: Option<flume::Sender<(u64, String)>>,
+    ) -> Result<Self, String> {
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = (
+                stream_id, window_id, title, app_name, src_w, src_h, preset, stream_key,
+                tcp_stream, on_ended,
+            );
+            Err("Per-window capture streaming is only implemented on Windows".into())
+        }
+        #[cfg(target_os = "windows")]
+        {
+            tune_video_tcp_stream(&tcp_stream);
+            let (max_w, max_h) = preset.max_dimensions();
+            let (enc_w, enc_h) = align_and_clamp_dimensions(src_w, src_h, max_w, max_h);
+            let target_fps = u32::from(preset.max_fps());
+            let bitrate_kbps = preset.bitrate_kbps();
+
+            let stop = Arc::new(AtomicBool::new(false));
+            let keyframe_requested = Arc::new(AtomicBool::new(true));
+            let slot = Arc::new(LatestFrameSlot::new());
+            let stats = SharedStats::new(enc_w, enc_h, "H.264");
+
+            let stop_cap = Arc::clone(&stop);
+            let kf_cap = Arc::clone(&keyframe_requested);
+            let slot_cap = Arc::clone(&slot);
+            let stats_cap = stats.clone();
+            let ended_cap = on_ended.clone();
+
+            let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+
+            let capture_thread = std::thread::Builder::new()
+                .name(format!("yestkvm-stream-enc-{stream_id}"))
+                .spawn(move || {
+                    let res = run_windows_capture_encode_loop(
+                        stream_id,
+                        window_id,
+                        enc_w,
+                        enc_h,
+                        target_fps,
+                        bitrate_kbps,
+                        stop_cap.clone(),
+                        kf_cap,
+                        slot_cap.clone(),
+                        stats_cap,
+                        init_tx,
+                    );
+                    slot_cap.close();
+                    if let Err(reason) = res
+                        && !stop_cap.load(Ordering::Acquire)
+                        && let Some(ref tx) = ended_cap
+                    {
+                        let _ = tx.send((stream_id, reason));
+                    }
+                })
+                .map_err(|e| format!("spawn stream capture thread: {e}"))?;
+
+            init_rx.recv().map_err(|_| {
+                "stream capture/encoder thread aborted during startup".to_string()
+            })??;
+
+            let stop_net = Arc::clone(&stop);
+            let slot_net = Arc::clone(&slot);
+            let ended_net = on_ended;
+            let net_task = tokio::spawn(async move {
+                let cipher = VideoFrameCipher::new(&stream_key, stream_id, 1);
+                let mut stream = tcp_stream;
+                let mut reason = "stream finished".to_string();
+                while !stop_net.load(Ordering::Acquire) {
+                    let Some(frame) = slot_net.pop_async().await else {
+                        break;
+                    };
+                    if let Err(err) =
+                        write_encrypted_video_frame(&mut stream, &cipher, &frame).await
+                    {
+                        reason = format!("video transport closed: {err}");
+                        break;
+                    }
+                }
+                stop_net.store(true, Ordering::Release);
+                if let Some(ref tx) = ended_net {
+                    let _ = tx.send((stream_id, reason));
+                }
+            });
+
+            Ok(Self {
+                stream_id,
+                window_id,
+                title,
+                app_name,
+                bitrate_kbps,
+                stop,
+                keyframe_requested,
+                slot,
+                stats,
+                capture_thread: Some(capture_thread),
+                net_task: Some(net_task),
+            })
+        }
+    }
+
+    pub fn request_keyframe(&self) {
+        self.keyframe_requested.store(true, Ordering::Release);
+    }
+
+    pub fn stats(&self) -> ActiveStreamStats {
+        let codec_name = self
+            .stats
+            .codec_name
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| "H.264".into());
+        ActiveStreamStats {
+            stream_id: self.stream_id,
+            window_id: self.window_id,
+            title: self.title.clone(),
+            app_name: self.app_name.clone(),
+            outbound: true,
+            width: self.stats.width.load(Ordering::Acquire),
+            height: self.stats.height.load(Ordering::Acquire),
+            fps: self.stats.fps.load(Ordering::Acquire) as u16,
+            bitrate_kbps: self.bitrate_kbps,
+            frames_processed: self.stats.frames_processed.load(Ordering::Acquire),
+            frames_dropped: self.stats.frames_dropped.load(Ordering::Acquire),
+            codec_name,
+            game_mouse_locked: false,
+        }
+    }
+
+    pub fn stop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        self.slot.close();
+        if let Some(h) = self.net_task.take() {
+            h.abort();
+        }
+        if let Some(t) = self.capture_thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+impl Drop for WindowStreamSenderHandle {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+#[cfg(target_os = "windows")]
+#[allow(clippy::too_many_arguments)]
+fn run_windows_capture_encode_loop(
+    _stream_id: u64,
+    window_id: WindowId,
+    enc_w: u32,
+    enc_h: u32,
+    target_fps: u32,
+    bitrate_kbps: u32,
+    stop: Arc<AtomicBool>,
+    keyframe_requested: Arc<AtomicBool>,
+    slot: Arc<LatestFrameSlot>,
+    stats: SharedStats,
+    init_tx: std::sync::mpsc::SyncSender<Result<(), String>>,
+) -> Result<(), String> {
+    let mut cap = match WgcWindowCapture::open(window_id.0) {
+        Ok(c) => c,
+        Err(err) => {
+            let _ = init_tx.send(Err(err.clone()));
+            return Err(err);
+        }
+    };
+    let mut conv =
+        D3D11VideoColorConverter::new(cap.d3d11_device().clone(), cap.d3d11_context().clone());
+    let d3d_mgr = create_dxgi_device_manager(cap.d3d11_device()).ok();
+    let mut encoder = match MfH264Encoder::new(
+        enc_w,
+        enc_h,
+        target_fps,
+        bitrate_kbps,
+        d3d_mgr.as_ref(),
+        true,
+    ) {
+        Ok(e) => e,
+        Err(err) => {
+            let _ = init_tx.send(Err(err.clone()));
+            return Err(err);
+        }
+    };
+
+    if let Ok(mut g) = stats.codec_name.lock() {
+        *g = if encoder.is_hardware() {
+            format!("H.264 HW ({})", encoder.encoder_name())
+        } else {
+            "H.264 SW".to_string()
+        };
+    }
+    let _ = init_tx.send(Ok(()));
+
+    let interval = Duration::from_micros(1_000_000 / u64::from(target_fps.max(1)));
+    let start = Instant::now();
+    let mut seq = 1u64;
+    let mut fps_window_start = Instant::now();
+    let mut fps_frames = 0u32;
+    let mut last_frame = None;
+    let mut last_encode_at = Instant::now();
+    let mut frames_encoded = 0u64;
+
+    while !stop.load(Ordering::Acquire) {
+        let iter_start = Instant::now();
+        let acquired = cap.wait_and_acquire_frame(interval)?;
+        let (bgra_tex, src_w, src_h) = if let Some(frame) = acquired {
+            last_frame = Some(frame.clone());
+            frame
+        } else {
+            if cap.is_closed() {
+                return Err("target window closed".into());
+            }
+            // Keep static windows responsive on connect (prime decoder DPB + low-rate keepalive).
+            let should_repeat = last_frame.is_some()
+                && ((frames_encoded < 4 && last_encode_at.elapsed() >= interval)
+                    || last_encode_at.elapsed() >= Duration::from_millis(250));
+            if should_repeat && let Some(prev) = last_frame.clone() {
+                prev
+            } else {
+                continue;
+            }
+        };
+        last_encode_at = Instant::now();
+
+        let need_cpu = !encoder.uses_d3d_samples();
+        let (nv12_tex, nv12_cpu) =
+            conv.convert_bgra_to_nv12(&bgra_tex, src_w, src_h, enc_w, enc_h, need_cpu)?;
+
+        if keyframe_requested.swap(false, Ordering::AcqRel) {
+            encoder.force_keyframe();
+        }
+        let elapsed_us = start.elapsed().as_micros() as u64;
+        let pts_hns = (elapsed_us as i64).saturating_mul(10);
+
+        let packets = match encoder.encode(Some(&nv12_tex), nv12_cpu.as_deref(), pts_hns) {
+            Ok(p) => p,
+            Err(err) if encoder.is_hardware() => {
+                tracing::warn!(%err, "Hardware H.264 encode error; failing over to built-in SW MFT");
+                encoder = MfH264Encoder::new(enc_w, enc_h, target_fps, bitrate_kbps, None, false)?;
+                encoder.force_keyframe();
+                if let Ok(mut g) = stats.codec_name.lock() {
+                    *g = "H.264 SW (fallback)".to_string();
+                }
+                let (_, cpu_fallback) =
+                    conv.convert_bgra_to_nv12(&bgra_tex, src_w, src_h, enc_w, enc_h, true)?;
+                encoder.encode(None, cpu_fallback.as_deref(), pts_hns)?
+            }
+            Err(err) => return Err(err),
+        };
+
+        for (payload, is_idr) in packets {
+            let flags = if is_idr { FRAME_FLAG_KEYFRAME } else { 0 };
+            let frame = EncodedVideoFrame {
+                seq,
+                pts_us: elapsed_us,
+                width: enc_w,
+                height: enc_h,
+                flags,
+                codec: StreamCodec::H264AnnexB,
+                payload,
+            };
+            seq = seq.saturating_add(1);
+            frames_encoded += 1;
+            stats.frames_processed.fetch_add(1, Ordering::Relaxed);
+            fps_frames += 1;
+            if slot.push(frame) {
+                stats.frames_dropped.fetch_add(1, Ordering::Relaxed);
+                keyframe_requested.store(true, Ordering::Release);
+            }
+        }
+
+        if fps_window_start.elapsed() >= Duration::from_secs(1) {
+            stats.fps.store(fps_frames, Ordering::Release);
+            fps_frames = 0;
+            fps_window_start = Instant::now();
+        }
+
+        let spent = iter_start.elapsed();
+        if spent < interval {
+            std::thread::sleep(interval - spent);
+        }
+    }
+    Ok(())
+}
+
+/// Active inbound window stream handle (`ChaCha20-Poly1305 TCP -> MF H.264 Decoder -> DXGI Viewer`).
+pub struct WindowStreamReceiverHandle {
+    stream_id: u64,
+    window_id: WindowId,
+    title: String,
+    app_name: String,
+    bitrate_kbps: u32,
+    stop: Arc<AtomicBool>,
+    game_locked: Arc<AtomicBool>,
+    stats: SharedStats,
+    input_rx: Mutex<Option<flume::Receiver<StreamInputEvent>>>,
+    decode_thread: Option<std::thread::JoinHandle<()>>,
+    net_task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl WindowStreamReceiverHandle {
+    #[allow(clippy::too_many_arguments)]
+    pub fn start(
+        stream_id: u64,
+        window_id: WindowId,
+        title: String,
+        app_name: String,
+        width: u32,
+        height: u32,
+        bitrate_kbps: u32,
+        stream_key: [u8; 32],
+        tcp_stream: TcpStream,
+        keyframe_req_tx: Option<flume::Sender<u64>>,
+        on_ended: Option<flume::Sender<(u64, String)>>,
+    ) -> Result<Self, String> {
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = (
+                stream_id,
+                window_id,
+                title,
+                app_name,
+                width,
+                height,
+                bitrate_kbps,
+                stream_key,
+                tcp_stream,
+                keyframe_req_tx,
+                on_ended,
+            );
+            Err("Per-window DXGI stream viewer is only implemented on Windows".into())
+        }
+        #[cfg(target_os = "windows")]
+        {
+            tune_video_tcp_stream(&tcp_stream);
+            let viewer_title = format!("{title} ({app_name}) — Yest KVM Stream [Ctrl+Alt+G: Lock]");
+            let viewer = DxgiStreamViewer::open(viewer_title, width, height)?;
+            let viewer_closed = viewer.closed_flag();
+            let input_rx = viewer.take_input_receiver();
+            let d3d_mgr = viewer.d3d_manager().clone();
+
+            let stop = Arc::new(AtomicBool::new(false));
+            let game_locked = Arc::new(AtomicBool::new(false));
+            let stats = SharedStats::new(width, height, "H.264 DXVA");
+            let (decode_tx, decode_rx) = flume::bounded::<EncodedVideoFrame>(16);
+
+            let stop_dec = Arc::clone(&stop);
+            let locked_dec = Arc::clone(&game_locked);
+            let stats_dec = stats.clone();
+            let title_base = format!("{title} ({app_name})");
+            let ended_dec = on_ended.clone();
+            let kf_tx_dec = keyframe_req_tx;
+
+            let (dec_init_tx, dec_init_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+
+            let decode_thread = std::thread::Builder::new()
+                .name(format!("yestkvm-stream-dec-{stream_id}"))
+                .spawn(move || {
+                    let mut dec = match MfH264Decoder::new(width, height, Some(d3d_mgr.as_ref()))
+                        .or_else(|_| MfH264Decoder::new(width, height, None))
+                    {
+                        Ok(d) => {
+                            let _ = dec_init_tx.send(Ok(()));
+                            d
+                        }
+                        Err(err) => {
+                            let _ = dec_init_tx.send(Err(err));
+                            return;
+                        }
+                    };
+
+                    let mut fps_start = Instant::now();
+                    let mut fps_count = 0u32;
+                    let mut err_streak = 0u32;
+                    while !stop_dec.load(Ordering::Acquire) && !viewer.is_closed() {
+                        locked_dec.store(viewer.is_game_locked(), Ordering::Release);
+                        let pkt = match decode_rx.recv_timeout(Duration::from_millis(40)) {
+                            Ok(p) => p,
+                            Err(flume::RecvTimeoutError::Timeout) => continue,
+                            Err(flume::RecvTimeoutError::Disconnected) => break,
+                        };
+                        stats_dec.width.store(pkt.width, Ordering::Release);
+                        stats_dec.height.store(pkt.height, Ordering::Release);
+                        match dec.decode(&pkt.payload, (pkt.pts_us as i64).saturating_mul(10)) {
+                            Ok(frames) => {
+                                err_streak = 0;
+                                for f in frames {
+                                    if viewer.present_frame(&f).is_err() {
+                                        stop_dec.store(true, Ordering::Release);
+                                        break;
+                                    }
+                                    stats_dec.frames_processed.fetch_add(1, Ordering::Relaxed);
+                                    fps_count += 1;
+                                }
+                            }
+                            Err(_) => {
+                                err_streak += 1;
+                                if err_streak == 1 || err_streak.is_multiple_of(15) {
+                                    dec.flush();
+                                    if let Some(ref tx) = kf_tx_dec {
+                                        let _ = tx.send(stream_id);
+                                    }
+                                }
+                            }
+                        }
+
+                        if fps_start.elapsed() >= Duration::from_secs(1) {
+                            stats_dec.fps.store(fps_count, Ordering::Release);
+                            let lock_hint = if viewer.is_game_locked() {
+                                "MOUSE LOCKED [Ctrl+Alt+G]"
+                            } else {
+                                "Ctrl+Alt+G: Mouse Lock · F11: Fullscreen"
+                            };
+                            viewer.set_title(format!(
+                                "{title_base} — {fps_count} fps · H.264 · {lock_hint}"
+                            ));
+                            fps_count = 0;
+                            fps_start = Instant::now();
+                        }
+                    }
+
+                    stop_dec.store(true, Ordering::Release);
+                    if let Some(ref tx) = ended_dec {
+                        let _ = tx.send((stream_id, "viewer closed".into()));
+                    }
+                })
+                .map_err(|e| format!("spawn stream decoder thread: {e}"))?;
+
+            dec_init_rx
+                .recv()
+                .map_err(|_| "decoder thread exited during startup".to_string())??;
+
+            let stop_net = Arc::clone(&stop);
+            let ended_net = on_ended;
+            let net_task = tokio::spawn(async move {
+                let cipher = VideoFrameCipher::new(&stream_key, stream_id, 1);
+                let mut stream = tcp_stream;
+                let mut reason = "stream closed".to_string();
+                while !stop_net.load(Ordering::Acquire) && !viewer_closed.load(Ordering::Acquire) {
+                    match read_encrypted_video_frame(&mut stream, &cipher).await {
+                        Ok(Some(pkt)) => {
+                            if decode_tx.send_async(pkt).await.is_err() {
+                                break;
+                            }
+                        }
+                        Ok(None) => break,
+                        Err(err) => {
+                            reason = format!("video read error: {err}");
+                            break;
+                        }
+                    }
+                }
+                stop_net.store(true, Ordering::Release);
+                if let Some(ref tx) = ended_net {
+                    let _ = tx.send((stream_id, reason));
+                }
+            });
+
+            Ok(Self {
+                stream_id,
+                window_id,
+                title,
+                app_name,
+                bitrate_kbps,
+                stop,
+                game_locked,
+                stats,
+                input_rx: Mutex::new(input_rx),
+                decode_thread: Some(decode_thread),
+                net_task: Some(net_task),
+            })
+        }
+    }
+
+    pub fn take_input_receiver(&self) -> Option<flume::Receiver<StreamInputEvent>> {
+        self.input_rx.lock().ok().and_then(|mut g| g.take())
+    }
+
+    pub fn stats(&self) -> ActiveStreamStats {
+        let codec_name = self
+            .stats
+            .codec_name
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| "H.264".into());
+        ActiveStreamStats {
+            stream_id: self.stream_id,
+            window_id: self.window_id,
+            title: self.title.clone(),
+            app_name: self.app_name.clone(),
+            outbound: false,
+            width: self.stats.width.load(Ordering::Acquire),
+            height: self.stats.height.load(Ordering::Acquire),
+            fps: self.stats.fps.load(Ordering::Acquire) as u16,
+            bitrate_kbps: self.bitrate_kbps,
+            frames_processed: self.stats.frames_processed.load(Ordering::Acquire),
+            frames_dropped: self.stats.frames_dropped.load(Ordering::Acquire),
+            codec_name,
+            game_mouse_locked: self.game_locked.load(Ordering::Acquire),
+        }
+    }
+
+    pub fn stop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(h) = self.net_task.take() {
+            h.abort();
+        }
+        if let Some(t) = self.decode_thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+impl Drop for WindowStreamReceiverHandle {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Runs a real end-to-end local WGC -> MF H.264 -> encrypted TCP loopback -> MF Decode -> DXGI
+/// SwapChain self-test on Windows.
+pub fn run_local_loopback_self_test(
+    target_hwnd: Option<u64>,
+    duration_ms: u64,
+) -> Result<SelfTestReport, String> {
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (target_hwnd, duration_ms);
+        Err("Window streaming self-test is Windows-only".into())
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| format!("create self-test runtime: {e}"))?;
+
+        rt.block_on(async move {
+            let mut own_test_src = None;
+            let hwnd_id = if let Some(h) = target_hwnd {
+                h
+            } else {
+                let (h, handle) = spawn_self_test_source_window()?;
+                own_test_src = Some((h, handle));
+                h
+            };
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .map_err(|e| format!("bind loopback tcp: {e}"))?;
+            let addr = listener
+                .local_addr()
+                .map_err(|e| format!("local_addr: {e}"))?;
+
+            let stream_id = 77_001u64;
+            let mut key = [0u8; 32];
+            getrandom::fill(&mut key).map_err(|e| format!("getrandom key: {e}"))?;
+
+            let (tx_sock, rx_sock) = tokio::join!(TcpStream::connect(addr), listener.accept(),);
+            let tx_sock = tx_sock.map_err(|e| format!("connect loopback: {e}"))?;
+            let (rx_sock, _) = rx_sock.map_err(|e| format!("accept loopback: {e}"))?;
+
+            let (kf_tx, kf_rx) = flume::unbounded();
+            let mut receiver = WindowStreamReceiverHandle::start(
+                stream_id,
+                WindowId(hwnd_id),
+                "Self-Test Window".into(),
+                "yestkvm".into(),
+                640,
+                380,
+                6_000,
+                key,
+                rx_sock,
+                Some(kf_tx),
+                None,
+            )?;
+
+            let mut sender = WindowStreamSenderHandle::start(
+                stream_id,
+                WindowId(hwnd_id),
+                "Self-Test Window".into(),
+                "yestkvm".into(),
+                640,
+                380,
+                StreamQualityPreset::Balanced,
+                key,
+                tx_sock,
+                None,
+            )?;
+
+            let end_at = Instant::now() + Duration::from_millis(duration_ms.max(800));
+            while Instant::now() < end_at {
+                while kf_rx.try_recv().is_ok() {
+                    sender.request_keyframe();
+                }
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+
+            let tx_stats = sender.stats();
+            let rx_stats = receiver.stats();
+            sender.stop();
+            receiver.stop();
+            if let Some((h, handle)) = own_test_src {
+                close_hwnd(h);
+                let _ = handle.join();
+            }
+
+            let caps = crate::probe_local_stream_capabilities();
+            let report = SelfTestReport {
+                encoder_name: caps.encoder_name,
+                hw_encoder: tx_stats.codec_name.contains("HW"),
+                width: tx_stats.width,
+                height: tx_stats.height,
+                frames_encoded: tx_stats.frames_processed,
+                frames_decoded: rx_stats.frames_processed,
+                avg_fps: ((rx_stats.frames_processed * 1000) / duration_ms.max(800)) as u16,
+                duration_ms: duration_ms.max(800),
+            };
+            if report.frames_decoded == 0 {
+                return Err(format!(
+                    "loopback produced {} encoded frames but 0 decoded frames",
+                    report.frames_encoded
+                ));
+            }
+            Ok(report)
+        })
+    }
+}

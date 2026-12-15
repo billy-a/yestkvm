@@ -8,6 +8,7 @@ members = [
     "crates/kvm-input-emulation",
     "crates/kvm-window-mgr",
     "crates/kvm-ipc",
+    "crates/kvm-stream",
     "crates/kvm-daemon",
     "crates/kvm-ui",
     "crates/kvm-cli",
@@ -30,6 +31,7 @@ kvm-input-capture = { path = "crates/kvm-input-capture" }
 kvm-input-emulation = { path = "crates/kvm-input-emulation" }
 kvm-window-mgr = { path = "crates/kvm-window-mgr" }
 kvm-ipc = { path = "crates/kvm-ipc" }
+kvm-stream = { path = "crates/kvm-stream" }
 kvm-daemon = { path = "crates/kvm-daemon" }
 kvm-cli = { path = "crates/kvm-cli" }
 

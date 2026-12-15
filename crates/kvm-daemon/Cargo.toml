@@ -23,6 +23,7 @@ kvm-input-capture = { workspace = true }
 kvm-input-emulation = { workspace = true }
 kvm-ipc = { workspace = true }
 kvm-proto = { workspace = true }
+kvm-stream = { workspace = true }
 kvm-window-mgr = { workspace = true }
 png = { workspace = true }
 serde = { workspace = true }

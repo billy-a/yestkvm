@@ -1,4 +1,6 @@
+use kvm_core::WindowId;
 use kvm_ipc::{DEFAULT_IPC_ENDPOINT, IpcClient, IpcRequest, IpcResponse, PeerId};
+use kvm_stream::StreamQualityPreset;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -17,6 +19,7 @@ pub fn is_cli_subcommand(arg: &str) -> bool {
             | "disconnect"
             | "unpair"
             | "p2p"
+            | "stream"
             | "diag"
             | "help"
             | "--help"
@@ -46,6 +49,9 @@ pub fn print_help() {
     println!("    disconnect          Close the active remote peer session cleanly");
     println!("    unpair <hex-id>     Remove a pinned peer from OS keystore");
     println!("    p2p <scan|on|off>   Scan or toggle Direct Wi-Fi P2P (\"net-merge\") transport");
+    println!(
+        "    stream <subcmd>     Control per-window streaming (status|on|off|drag|list|start|stop|self-test)"
+    );
     println!("    diag                Probe live RTT/jitter, UDP/TCP stats & mouse scaling");
     println!("    --check             Verify self-check diagnostics");
     println!("    --version           Print application version");
@@ -175,6 +181,12 @@ where
                     println!("clipboard_enabled: {}", cfg.clipboard_enabled);
                     println!("unified_alt_tab: {}", cfg.unified_alt_tab);
                     println!("network_profile: {}", cfg.network_profile);
+                    println!(
+                        "window_streaming: enabled={} drag_to_stream={} preset={}",
+                        cfg.window_streaming_enabled,
+                        cfg.drag_to_stream_enabled,
+                        cfg.stream_quality_preset
+                    );
                     0
                 }
                 Ok(other) => {
@@ -409,6 +421,15 @@ where
                         snap.p2p_active,
                         snap.p2p_status_text
                     );
+                    println!(
+                        "stream: enabled={} drag_to_stream={} preset={} hw_enc={} active={} ({})",
+                        snap.window_streaming_enabled,
+                        snap.drag_to_stream_enabled,
+                        snap.stream_quality_preset,
+                        snap.stream_hw_encoder,
+                        snap.active_streams.len(),
+                        snap.stream_capability_text
+                    );
                     0
                 }
                 Ok(IpcResponse::Config(cfg)) => {
@@ -437,6 +458,7 @@ where
                 }
             }
         }
+        Some("stream") => handle_stream_cli(args),
         Some("diag") => {
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -496,6 +518,15 @@ where
                         snap.p2p_active,
                         snap.p2p_status_text
                     );
+                    println!(
+                        "stream: enabled={} drag_to_stream={} preset={} hw_enc={} active={} ({})",
+                        snap.window_streaming_enabled,
+                        snap.drag_to_stream_enabled,
+                        snap.stream_quality_preset,
+                        snap.stream_hw_encoder,
+                        snap.active_streams.len(),
+                        snap.stream_capability_text
+                    );
                     0
                 }
                 Ok(other) => {
@@ -537,6 +568,300 @@ fn parse_full_peer_hex(raw: &str) -> Option<PeerId> {
     Some(PeerId::from_bytes(bytes))
 }
 
+fn handle_stream_cli(mut args: std::vec::IntoIter<String>) -> i32 {
+    let sub = args.next();
+    match sub.as_deref() {
+        Some("self-test") => {
+            let duration_ms = args
+                .next()
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(1500)
+                .clamp(300, 10_000);
+            match kvm_stream::run_local_loopback_self_test(None, duration_ms) {
+                Ok(report) => {
+                    println!("yestkvm stream self-test: PASSED");
+                    println!("encoder: {}", report.encoder_name);
+                    println!("hw_encoder: {}", report.hw_encoder);
+                    println!("resolution: {}x{}", report.width, report.height);
+                    println!("frames_encoded: {}", report.frames_encoded);
+                    println!("frames_decoded: {}", report.frames_decoded);
+                    println!("avg_fps: {}", report.avg_fps);
+                    println!("duration_ms: {}", report.duration_ms);
+                    0
+                }
+                Err(err) => {
+                    eprintln!("yestkvm stream self-test FAILED: {err}");
+                    1
+                }
+            }
+        }
+        Some("status") | None => {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("build CLI runtime");
+            match rt.block_on(query_daemon(IpcRequest::GetSetupState)) {
+                Ok(IpcResponse::SetupState(snap)) => {
+                    println!(
+                        "window_streaming: enabled={} drag_to_stream={} preset={}",
+                        snap.window_streaming_enabled,
+                        snap.drag_to_stream_enabled,
+                        snap.stream_quality_preset
+                    );
+                    println!(
+                        "capability: hw_encoder={} ({})",
+                        snap.stream_hw_encoder, snap.stream_capability_text
+                    );
+                    if snap.active_streams.is_empty() {
+                        println!("active_streams: none");
+                    } else {
+                        for st in snap.active_streams {
+                            let dir = if st.outbound { "outbound" } else { "inbound" };
+                            println!(
+                                "stream #{}: [{}] {} ({}) {}x{} {}fps {}{}",
+                                st.stream_id,
+                                dir,
+                                st.title,
+                                st.app_name,
+                                st.width,
+                                st.height,
+                                st.fps,
+                                st.codec_name,
+                                if st.game_mouse_locked {
+                                    " [GAME_LOCK]"
+                                } else {
+                                    ""
+                                }
+                            );
+                        }
+                    }
+                    0
+                }
+                Ok(other) => {
+                    println!("daemon_response: {other:?}");
+                    0
+                }
+                Err(msg) => {
+                    let cap = kvm_stream::probe_local_stream_capabilities();
+                    println!("daemon: offline ({msg})");
+                    println!(
+                        "capability: supported={} hw_encoder={} ({})",
+                        cap.supported, cap.hw_encoder, cap.summary
+                    );
+                    1
+                }
+            }
+        }
+        Some("on" | "off") => {
+            let enable = sub.as_deref() == Some("on");
+            let requested_preset = args.next();
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("build CLI runtime");
+            let (drag_to_stream, current_preset) =
+                match rt.block_on(query_daemon(IpcRequest::GetConfig)) {
+                    Ok(IpcResponse::Config(cfg)) => {
+                        (cfg.drag_to_stream_enabled, cfg.stream_quality_preset)
+                    }
+                    _ => (true, "balanced".into()),
+                };
+            let preset = requested_preset
+                .as_deref()
+                .map(|s| StreamQualityPreset::from_str_lossy(s).as_str().to_string())
+                .unwrap_or(current_preset);
+            match rt.block_on(query_daemon(IpcRequest::SetWindowStreaming {
+                enabled: enable,
+                drag_to_stream,
+                quality_preset: preset,
+            })) {
+                Ok(IpcResponse::Config(cfg)) => {
+                    println!(
+                        "window_streaming: enabled={} drag_to_stream={} preset={}",
+                        cfg.window_streaming_enabled,
+                        cfg.drag_to_stream_enabled,
+                        cfg.stream_quality_preset
+                    );
+                    0
+                }
+                Ok(IpcResponse::Error(err)) => {
+                    eprintln!("Error: {err}");
+                    1
+                }
+                Ok(other) => {
+                    println!("daemon_response: {other:?}");
+                    0
+                }
+                Err(msg) => {
+                    eprintln!("daemon: offline ({msg})");
+                    1
+                }
+            }
+        }
+        Some("drag") => {
+            let drag = match args.next().as_deref() {
+                Some("on" | "true" | "1") => true,
+                Some("off" | "false" | "0") => false,
+                _ => {
+                    eprintln!("Usage: yestkvm stream drag <on|off>");
+                    return 2;
+                }
+            };
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("build CLI runtime");
+            let (enabled, preset) = match rt.block_on(query_daemon(IpcRequest::GetConfig)) {
+                Ok(IpcResponse::Config(cfg)) => {
+                    (cfg.window_streaming_enabled, cfg.stream_quality_preset)
+                }
+                _ => (false, "balanced".into()),
+            };
+            match rt.block_on(query_daemon(IpcRequest::SetWindowStreaming {
+                enabled,
+                drag_to_stream: drag,
+                quality_preset: preset,
+            })) {
+                Ok(IpcResponse::Config(cfg)) => {
+                    println!(
+                        "window_streaming: enabled={} drag_to_stream={} preset={}",
+                        cfg.window_streaming_enabled,
+                        cfg.drag_to_stream_enabled,
+                        cfg.stream_quality_preset
+                    );
+                    0
+                }
+                Err(msg) => {
+                    eprintln!("daemon: offline ({msg})");
+                    1
+                }
+                Ok(other) => {
+                    println!("daemon_response: {other:?}");
+                    0
+                }
+            }
+        }
+        Some("list") => {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("build CLI runtime");
+            let Ok(IpcResponse::SetupState(snap)) =
+                rt.block_on(query_daemon(IpcRequest::GetSetupState))
+            else {
+                eprintln!("daemon offline");
+                return 1;
+            };
+            match rt.block_on(query_daemon(IpcRequest::ListWindows {
+                filter: String::new(),
+            })) {
+                Ok(IpcResponse::Windows(wins)) => {
+                    for w in wins.into_iter().filter(|w| w.peer_id == snap.local_peer_id) {
+                        println!("{:<12} [{}] {}", w.window_id.0, w.app_name, w.title);
+                    }
+                    0
+                }
+                Ok(other) => {
+                    println!("daemon_response: {other:?}");
+                    0
+                }
+                Err(msg) => {
+                    eprintln!("daemon: offline ({msg})");
+                    1
+                }
+            }
+        }
+        Some("start") => {
+            let Some(query) = args.next() else {
+                eprintln!("Usage: yestkvm stream start <hwnd_id_or_title>");
+                return 2;
+            };
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("build CLI runtime");
+            let window_id = if let Ok(raw_id) = query.parse::<u64>() {
+                WindowId(raw_id)
+            } else {
+                let Ok(IpcResponse::SetupState(snap)) =
+                    rt.block_on(query_daemon(IpcRequest::GetSetupState))
+                else {
+                    eprintln!("daemon offline");
+                    return 1;
+                };
+                let needle = query.to_ascii_lowercase();
+                let Ok(IpcResponse::Windows(wins)) =
+                    rt.block_on(query_daemon(IpcRequest::ListWindows {
+                        filter: String::new(),
+                    }))
+                else {
+                    eprintln!("failed querying windows from daemon");
+                    return 1;
+                };
+                let Some(found) = wins.into_iter().find(|w| {
+                    w.peer_id == snap.local_peer_id
+                        && (w.title.to_ascii_lowercase().contains(&needle)
+                            || w.app_name.to_ascii_lowercase().contains(&needle))
+                }) else {
+                    eprintln!("No local window matching '{query}'");
+                    return 2;
+                };
+                found.window_id
+            };
+            match rt.block_on(query_daemon(IpcRequest::StartWindowStream { window_id })) {
+                Ok(IpcResponse::Ok { message }) => {
+                    println!("{message}");
+                    0
+                }
+                Ok(IpcResponse::Error(err)) => {
+                    eprintln!("Error: {err}");
+                    1
+                }
+                Ok(other) => {
+                    println!("daemon_response: {other:?}");
+                    0
+                }
+                Err(msg) => {
+                    eprintln!("daemon: offline ({msg})");
+                    1
+                }
+            }
+        }
+        Some("stop") => {
+            let stream_id = args.next().and_then(|s| s.parse::<u64>().ok());
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("build CLI runtime");
+            match rt.block_on(query_daemon(IpcRequest::StopWindowStream { stream_id })) {
+                Ok(IpcResponse::Ok { message }) => {
+                    println!("{message}");
+                    0
+                }
+                Ok(IpcResponse::Error(err)) => {
+                    eprintln!("Error: {err}");
+                    1
+                }
+                Ok(other) => {
+                    println!("daemon_response: {other:?}");
+                    0
+                }
+                Err(msg) => {
+                    eprintln!("daemon: offline ({msg})");
+                    1
+                }
+            }
+        }
+        Some(other) => {
+            eprintln!("Unknown stream subcommand '{other}'.");
+            eprintln!(
+                "Usage: yestkvm stream <status|on [preset]|off|drag <on|off>|list|start <id_or_title>|stop [id]|self-test [ms]>"
+            );
+            2
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -544,6 +869,7 @@ mod tests {
     #[test]
     fn recognizes_p2p_cli_subcommand() {
         assert!(is_cli_subcommand("p2p"));
+        assert!(is_cli_subcommand("stream"));
         assert!(is_cli_subcommand("diag"));
         assert!(!is_cli_subcommand("unknown-cmd"));
     }

@@ -400,6 +400,9 @@ async fn local_ipc_serves_config_monitors_clipboard_and_manual_peer_roundtrip() 
                     mouse_sensitivity_pct: 100,
                     p2p_enabled: false,
                     p2p_active: false,
+                    window_streaming_enabled: false,
+                    drag_to_stream_enabled: true,
+                    stream_quality_preset: "balanced".into(),
                 }),
                 IpcRequest::SetClipboardEnabled { enabled } => {
                     clipboard_enabled = enabled;
@@ -414,6 +417,9 @@ async fn local_ipc_serves_config_monitors_clipboard_and_manual_peer_roundtrip() 
                         mouse_sensitivity_pct: 100,
                         p2p_enabled: false,
                         p2p_active: false,
+                        window_streaming_enabled: false,
+                        drag_to_stream_enabled: true,
+                        stream_quality_preset: "balanced".into(),
                     })
                 }
                 IpcRequest::ListMonitors => IpcResponse::Monitors {
@@ -644,6 +650,12 @@ async fn setup_center_ipc_roundtrips_state_connect_pairing_and_disconnect() {
                         p2p_active: false,
                         p2p_connecting: false,
                         p2p_status_text: String::new(),
+                        window_streaming_enabled: false,
+                        drag_to_stream_enabled: true,
+                        stream_quality_preset: "balanced".into(),
+                        stream_capability_text: String::new(),
+                        stream_hw_encoder: false,
+                        active_streams: vec![],
                     }))
                 }
                 IpcRequest::ConnectPeer { endpoint } => {

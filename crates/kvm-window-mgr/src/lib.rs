@@ -159,6 +159,19 @@ pub trait WindowManager: Send + Sync {
     fn cursor_pos(&self) -> Option<(i32, i32)> {
         None
     }
+
+    /// Returns the window handle currently undergoing an OS move/size drag, if any.
+    fn active_drag_window(&self) -> Option<WindowId> {
+        None
+    }
+
+    /// Queries the screen-space `(x, y, width, height)` of `window_id`'s client area.
+    fn window_client_rect(&self, _window_id: WindowId) -> Option<(i32, i32, i32, i32)> {
+        None
+    }
+
+    /// Aborts any active OS drag loop on `window_id` and clamps its frame back inside its monitor work area.
+    fn cancel_drag_and_clamp(&self, _window_id: WindowId) {}
 }
 
 #[cfg(test)]

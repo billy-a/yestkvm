@@ -515,6 +515,25 @@ impl UnifiedSwitcherEngine {
     pub fn cancel_overlay(&mut self) {
         self.overlay.cancel();
     }
+
+    pub fn active_drag_window(&self) -> Option<WindowId> {
+        self.window_mgr.active_drag_window()
+    }
+
+    pub fn window_client_rect(&self, window_id: WindowId) -> Option<(i32, i32, i32, i32)> {
+        self.window_mgr.window_client_rect(window_id)
+    }
+
+    pub fn cancel_drag_and_clamp(&self, window_id: WindowId) {
+        self.window_mgr.cancel_drag_and_clamp(window_id);
+    }
+
+    pub fn find_local_window(&self, window_id: WindowId) -> Option<WindowInfo> {
+        self.aggregator
+            .peer_windows(self.local_peer_id)
+            .into_iter()
+            .find(|w| w.window_id == window_id)
+    }
 }
 
 /// Encodes `[width: 4B BE][height: 4B BE][rgba...]` so SHA-256 matches [`IconBitmap::sha256`].
