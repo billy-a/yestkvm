@@ -656,6 +656,9 @@ async fn setup_center_ipc_roundtrips_state_connect_pairing_and_disconnect() {
                         stream_capability_text: String::new(),
                         stream_hw_encoder: false,
                         active_streams: vec![],
+                        vdd_installed: false,
+                        vdd_status_text: String::new(),
+                        display_outputs: vec![],
                     }))
                 }
                 IpcRequest::ConnectPeer { endpoint } => {

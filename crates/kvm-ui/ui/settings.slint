@@ -42,6 +42,14 @@ export struct ActiveStreamRow {
     game-locked: bool,
 }
 
+export struct DisplayOutputRow {
+    monitor-id: string,
+    title: string,
+    detail: string,
+    is-virtual: bool,
+    is-primary: bool,
+}
+
 component WinButton inherits Rectangle {
     in property <string> label;
     in property <string> icon-kind: "";
@@ -397,6 +405,9 @@ export component SettingsWindow inherits Window {
     in property <bool> stream-hw-encoder: false;
     in property <[LocalWindowRow]> local-stream-windows: [];
     in property <[ActiveStreamRow]> active-streams: [];
+    in property <bool> vdd-installed: false;
+    in property <string> vdd-status-text: "Checking virtual displays...";
+    in property <[DisplayOutputRow]> display-outputs: [];
     in-out property <int> active-tab: 0;
     in-out property <string> device-filter: "";
 
@@ -439,8 +450,12 @@ export component SettingsWindow inherits Window {
     callback scan-direct-link();
     callback set-window-streaming(bool, bool, string);
     callback start-window-stream(string);
+    callback start-display-stream(string);
     callback stop-window-stream(string);
     callback stop-all-window-streams();
+    callback install-vdd();
+    callback open-display-settings();
+    callback refresh-displays();
     callback connect-peer(string);
     callback disconnect-peer();
     callback approve-pairing(bool);
@@ -1125,22 +1140,22 @@ export component SettingsWindow inherits Window {
                         }
                     }
 
-                    // Section 4: Opt-In Window Streaming (Only rendered when enabled in Settings)
+                    // Section 4: Opt-In Window & Display Streaming (Only rendered when enabled in Settings)
                     if root.window-streaming-enabled: VerticalLayout {
                         spacing: 10px;
 
                         HorizontalLayout {
                             alignment: space-between;
                             SectionHeading {
-                                text: "WINDOW STREAMING";
+                                text: "WINDOW & DISPLAY STREAMING";
                                 vertical-alignment: center;
                             }
                             HorizontalLayout {
                                 spacing: 8px;
                                 Text {
                                     text: root.active-streams.length > 0
-                                        ? root.active-streams.length + " active · Ctrl+Alt+G mouse lock · F11 fullscreen"
-                                        : (root.has-connected-peer ? "Pick a window or hold dragged titlebar on linked edge" : "Connect to a peer PC to start streaming");
+                                        ? root.active-streams.length + " active · F11 fullscreen · Ctrl+Alt+D exit display · Ctrl+Alt+G lock"
+                                        : (root.has-connected-peer ? "Extend a virtual display or drag a window to linked edge" : "Connect to a peer PC to start streaming");
                                     color: root.active-streams.length > 0 ? Theme.accent : Theme.ink-muted;
                                     font-size: 11px;
                                     vertical-alignment: center;
@@ -1161,6 +1176,60 @@ export component SettingsWindow inherits Window {
                             border-color: Theme.border-subtle;
 
                             VerticalLayout {
+                                for disp[didx] in root.display-outputs: VerticalLayout {
+                                    if didx > 0: Rectangle {
+                                        height: 1px;
+                                        background: Theme.border-subtle;
+                                    }
+                                    Rectangle {
+                                        height: 44px;
+                                        HorizontalLayout {
+                                            padding-left: 14px;
+                                            padding-right: 14px;
+                                            spacing: 10px;
+
+                                            IconDevices {
+                                                y: (parent.height - self.height) / 2;
+                                                size: 14px;
+                                                color: disp.is-virtual ? Theme.accent : Theme.ink-secondary;
+                                            }
+
+                                            VerticalLayout {
+                                                alignment: center;
+                                                horizontal-stretch: 1;
+                                                spacing: 1px;
+                                                Text {
+                                                    text: disp.title;
+                                                    color: Theme.ink-primary;
+                                                    font-size: 12px;
+                                                    font-weight: disp.is-virtual ? 600 : 500;
+                                                    overflow: elide;
+                                                }
+                                                Text {
+                                                    text: disp.detail;
+                                                    color: disp.is-virtual ? Theme.accent : Theme.ink-secondary;
+                                                    font-family: "Consolas";
+                                                    font-size: 11px;
+                                                    overflow: elide;
+                                                }
+                                            }
+
+                                            WinButton {
+                                                y: (parent.height - self.height) / 2;
+                                                label: "Extend";
+                                                variant: disp.is-virtual ? "primary" : "secondary";
+                                                disabled: !root.has-connected-peer;
+                                                clicked => { root.start-display-stream(disp.monitor-id); }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                if root.display-outputs.length > 0 && (root.active-streams.length > 0 || root.local-stream-windows.length > 0): Rectangle {
+                                    height: 1px;
+                                    background: Theme.border-subtle;
+                                }
+
                                 for st[idx] in root.active-streams: VerticalLayout {
                                     if idx > 0: Rectangle {
                                         height: 1px;
@@ -1266,7 +1335,7 @@ export component SettingsWindow inherits Window {
                                     }
                                 }
 
-                                if root.active-streams.length == 0 && root.local-stream-windows.length == 0: Rectangle {
+                                if root.display-outputs.length == 0 && root.active-streams.length == 0 && root.local-stream-windows.length == 0: Rectangle {
                                     height: 44px;
                                     HorizontalLayout {
                                         padding-left: 14px;
@@ -1916,8 +1985,8 @@ export component SettingsWindow inherits Window {
                         }
                     }
 
-                    // Section 4: Opt-In Window Streaming (OFF by default, hardware-first)
-                    SectionHeading { text: "WINDOW STREAMING"; }
+                    // Section 4: Opt-In Window & Display Streaming (OFF by default, hardware-first)
+                    SectionHeading { text: "WINDOW & DISPLAY STREAMING"; }
 
                     Rectangle {
                         border-radius: 6px;
@@ -1944,7 +2013,7 @@ export component SettingsWindow inherits Window {
                                     horizontal-stretch: 1;
                                     spacing: 1px;
                                     Text {
-                                        text: "Enable per-window streaming (beta)";
+                                        text: "Enable window & extended display streaming (beta)";
                                         color: Theme.ink-primary;
                                         font-size: 13px;
                                         font-weight: 500;
@@ -1996,7 +2065,7 @@ export component SettingsWindow inherits Window {
                                         font-weight: 500;
                                     }
                                     Text {
-                                        text: "Hold any dragged window against a linked screen edge (180 ms) to cast it onto the remote PC";
+                                        text: "Drag any window onto a linked screen edge (50 ms) to attach and drop it on the peer PC";
                                         color: Theme.ink-secondary;
                                         font-size: 11px;
                                         overflow: elide;
@@ -2042,7 +2111,7 @@ export component SettingsWindow inherits Window {
                                         font-weight: 500;
                                     }
                                     Text {
-                                        text: "Ctrl+Alt+G toggles FPS relative mouse lock · F11 or Alt+Enter toggles borderless fullscreen";
+                                        text: "Ctrl+Alt+G toggles FPS mouse lock · F11 toggles fullscreen · Ctrl+Alt+D exits extended display";
                                         color: Theme.ink-secondary;
                                         font-size: 11px;
                                         overflow: elide;
@@ -2094,6 +2163,60 @@ export component SettingsWindow inherits Window {
                                                 vertical-alignment: center;
                                             }
                                         }
+                                    }
+                                }
+                            }
+
+                            Rectangle {
+                                height: 1px;
+                                background: Theme.border-subtle;
+                            }
+
+                            // Row 4: Virtual Display Driver (IddCx) Setup for True 1-PC 2-Monitor Extended Mode
+                            HorizontalLayout {
+                                padding-left: 14px;
+                                padding-right: 14px;
+                                padding-top: 10px;
+                                padding-bottom: 10px;
+                                spacing: 10px;
+
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    alignment: center;
+                                    spacing: 1px;
+                                    Text {
+                                        text: "Virtual Display Driver (IddCx)";
+                                        color: Theme.ink-primary;
+                                        font-size: 13px;
+                                        font-weight: 500;
+                                    }
+                                    Text {
+                                        text: root.vdd-status-text;
+                                        color: root.vdd-installed ? Theme.success : Theme.ink-secondary;
+                                        font-size: 11px;
+                                        overflow: elide;
+                                    }
+                                }
+
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    WinButton {
+                                        y: (parent.height - self.height) / 2;
+                                        label: "Display Settings";
+                                        variant: "secondary";
+                                        clicked => { root.open-display-settings(); }
+                                    }
+                                    WinButton {
+                                        y: (parent.height - self.height) / 2;
+                                        label: root.vdd-installed ? "Reinstall" : "Install VDD";
+                                        variant: "secondary";
+                                        clicked => { root.install-vdd(); }
+                                    }
+                                    WinButton {
+                                        y: (parent.height - self.height) / 2;
+                                        label: "Refresh";
+                                        variant: "secondary";
+                                        clicked => { root.refresh-displays(); }
                                     }
                                 }
                             }

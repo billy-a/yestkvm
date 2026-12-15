@@ -509,6 +509,9 @@ unsafe extern "system" fn message_wnd_proc(
                     if raw.header.dwType == RIM_TYPEMOUSE.0 {
                         // SAFETY: `raw.data.mouse` is active when `dwType == RIM_TYPEMOUSE`.
                         let mouse = unsafe { raw.data.mouse };
+                        if mouse.ulExtraInformation == (YESTKVM_INJECT_TAG as u32) {
+                            return LRESULT(0);
+                        }
                         if (mouse.usFlags.0 & MOUSE_MOVE_ABSOLUTE.0) == 0
                             && (mouse.lLastX != 0 || mouse.lLastY != 0)
                         {

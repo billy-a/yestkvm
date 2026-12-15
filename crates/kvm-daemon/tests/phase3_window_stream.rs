@@ -1,6 +1,6 @@
 use kvm_core::{
     DpiScale, MonitorLink, MonitorRect, NetworkQuality, PeerId, ScreenEdge, StreamInputEvent,
-    WindowId,
+    StreamSpawnMode, StreamTarget, WindowId, WindowInfo,
 };
 use kvm_daemon::{MockClipboardProvider, SessionCoordinator};
 use kvm_discovery::{DeviceIdentity, InMemorySecretStore};
@@ -147,8 +147,19 @@ async fn coordinator_routes_stream_control_and_maps_viewer_input_to_emulation() 
     let (id_a, sess_a, id_b, sess_b, _listener) = make_paired_sessions().await;
     let emitted = Arc::new(Mutex::new(Vec::<EmulatedInputEvent>::new()));
 
-    let win_mgr = MockWindowManager::default();
+    let win_mgr = MockWindowManager::new(vec![WindowInfo {
+        peer_id: id_b,
+        peer_name: "Target".into(),
+        window_id: WindowId(77),
+        app_name: "game.exe".into(),
+        title: "Game".into(),
+        icon_hash: None,
+        thumbnail_hash: None,
+        is_elevated: false,
+        last_active_ms: 100,
+    }]);
     win_mgr.set_window_client_rect(WindowId(77), (100, 200, 1000, 500));
+    win_mgr.set_capture_rect(WindowId(77), (90, 160, 1020, 560));
 
     let mut coord_b = SessionCoordinator::start_full(
         Arc::clone(&sess_b),
@@ -166,7 +177,7 @@ async fn coordinator_routes_stream_control_and_maps_viewer_input_to_emulation() 
     assert_eq!(id_a, sess_b.peer_id());
     let (stream_ev_tx, stream_ev_rx) = flume::unbounded();
     coord_b.set_stream_event_sender(stream_ev_tx);
-    coord_b.register_outbound_stream(99, WindowId(77));
+    coord_b.register_outbound_stream(99, StreamTarget::Window(WindowId(77)));
 
     // Send a WindowStreamOffer + 4 WindowStreamInput events + 1 unregistered stream ID.
     let stream_key = [0x42u8; 32];
@@ -174,6 +185,8 @@ async fn coordinator_routes_stream_control_and_maps_viewer_input_to_emulation() 
         .send_control(ControlMessage::WindowStreamOffer {
             stream_id: 99,
             window_id: WindowId(77),
+            target: StreamTarget::Window(WindowId(77)),
+            spawn_mode: StreamSpawnMode::NormalWindow,
             title: "Game".into(),
             app_name: "game.exe".into(),
             width: 1280,
@@ -248,7 +261,11 @@ async fn coordinator_routes_stream_control_and_maps_viewer_input_to_emulation() 
     );
     assert_eq!(
         events[0],
-        EmulatedInputEvent::MouseMoveAbs { x: 1099, y: 450 }
+        EmulatedInputEvent::MouseMoveAbs { x: 1109, y: 440 }
+    );
+    assert!(
+        coord_b.switcher().is_foreground_window(WindowId(77)),
+        "active mouse click on streamed window must auto-focus host window"
     );
     assert_eq!(
         events[1],
@@ -340,7 +357,7 @@ async fn drag_to_edge_is_opt_in_and_clamps_window_after_hold() {
     assert!(drag_rx.try_recv().is_err());
 
     // Opt-in enabled + drag-to-stream enabled: reset forwarding first (in case test edge crossed),
-    // re-enable streaming, hold cursor on linked edge >= 180ms while dragging WindowId(55).
+    // re-enable streaming, hold cursor on linked edge >= 50ms while dragging WindowId(55).
     coord.set_forwarding_active(false);
     coord.set_window_streaming_flags(true, true);
     assert!(coord.process_local_cursor_pos(1919, 500).is_none());
@@ -349,8 +366,115 @@ async fn drag_to_edge_is_opt_in_and_clamps_window_after_hold() {
         "must not trigger immediately before dwell"
     );
 
-    tokio::time::sleep(Duration::from_millis(210)).await;
-    assert!(coord.process_local_cursor_pos(1919, 500).is_none());
-    assert_eq!(drag_rx.try_recv().ok(), Some(WindowId(55)));
+    tokio::time::sleep(Duration::from_millis(75)).await;
+    let transitioned = coord.process_local_cursor_pos(1919, 500);
+    assert!(
+        transitioned.is_some(),
+        "drag-to-edge trigger must immediately transition KVM cursor onto peer"
+    );
+    assert!(coord.is_forwarding_active());
+    assert_eq!(drag_rx.try_recv().ok(), Some((WindowId(55), 1, 500)));
     assert_eq!(coord.switcher().active_drag_window(), None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn extended_display_pauses_edge_stealing_and_routes_display_input() {
+    let (id_a, sess_a, id_b, sess_b, _listener) = make_paired_sessions().await;
+    let emitted = Arc::new(Mutex::new(Vec::<EmulatedInputEvent>::new()));
+
+    let mut coord_a = SessionCoordinator::start_full(
+        Arc::clone(&sess_a),
+        id_a,
+        Box::new(MockInputCapture::new()),
+        Box::new(SharedEmu(Arc::clone(&emitted))),
+        Box::new(MockWindowManager::default()),
+        Box::new(MockClipboardProvider::default()),
+        None,
+        NetworkQuality::Ethernet,
+        false,
+        true,
+    )
+    .unwrap();
+    coord_a.topology_mut().set_peer_monitors(
+        id_a,
+        vec![MonitorRect {
+            id: "MON1".into(),
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            dpi_scale: DpiScale::STANDARD,
+        }],
+    );
+    coord_a.topology_mut().set_peer_monitors(
+        id_b,
+        vec![MonitorRect {
+            id: "MON2".into(),
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            dpi_scale: DpiScale::STANDARD,
+        }],
+    );
+    coord_a.add_monitor_link(MonitorLink {
+        source_peer: id_a,
+        source_monitor_id: "MON1".into(),
+        source_edge: ScreenEdge::Right,
+        target_peer: id_b,
+        target_monitor_id: "MON2".into(),
+    });
+
+    // While Extended Display is active, edge crossing must be paused so Windows handles dual monitors natively.
+    coord_a.set_extended_display_active(true);
+    assert!(coord_a.process_local_cursor_pos(1919, 500).is_none());
+    assert!(!coord_a.is_forwarding_active());
+    assert!(!coord_a.is_forwarding_active());
+
+    // Stopping Extended Display restores normal KVM edge crossing immediately.
+    coord_a.set_extended_display_active(false);
+    assert!(coord_a.process_local_cursor_pos(1919, 500).is_some());
+    assert!(coord_a.is_forwarding_active());
+
+    // Display stream input maps across display coordinates, and MouseButton release triggers drag_release_tx.
+    coord_a.register_outbound_stream(
+        101,
+        StreamTarget::Display {
+            monitor_id: r"\\.\DISPLAY2".into(),
+            rect_x: 1920,
+            rect_y: 0,
+            rect_w: 1920,
+            rect_h: 1080,
+        },
+    );
+    let (rel_tx, rel_rx) = flume::unbounded();
+    coord_a.set_drag_release_tx(rel_tx);
+
+    sess_b
+        .send_control(ControlMessage::WindowStreamInput {
+            stream_id: 101,
+            event: StreamInputEvent::MouseMoveAbs {
+                u_norm: 65535,
+                v_norm: 65535,
+            },
+        })
+        .unwrap();
+    sess_b
+        .send_control(ControlMessage::MouseButton {
+            button: 1,
+            pressed: false,
+        })
+        .unwrap();
+
+    for _ in 0..4 {
+        let _ = tokio::time::timeout(Duration::from_secs(2), coord_a.step())
+            .await
+            .expect("step timeout");
+        if !rel_rx.is_empty() && !emitted.lock().unwrap().is_empty() {
+            break;
+        }
+    }
+    assert!(rel_rx.try_recv().is_ok());
+    let events = emitted.lock().unwrap().clone();
+    assert!(events.contains(&EmulatedInputEvent::MouseMoveAbs { x: 3839, y: 1079 }));
 }

@@ -149,3 +149,42 @@ pub enum StreamInputEvent {
     /// Explicit request to focus or restore the streamed host window.
     FocusRequest,
 }
+
+/// Identifies whether a stream captures a single window or an entire local/virtual monitor.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum StreamTarget {
+    Window(WindowId),
+    Display {
+        monitor_id: String,
+        rect_x: i32,
+        rect_y: i32,
+        rect_w: i32,
+        rect_h: i32,
+    },
+}
+
+/// Initial presentation/positioning behavior requested when the remote DXGI viewer opens.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub enum StreamSpawnMode {
+    #[default]
+    NormalWindow,
+    DragAtCursor {
+        cursor_x: i32,
+        cursor_y: i32,
+    },
+    BorderlessFullscreen,
+}
+
+/// Metadata for a local physical or virtual (`IddCx` VDD) display output.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DisplayOutputInfo {
+    pub monitor_id: String,
+    pub adapter_name: String,
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+    pub dpi_scale: u32,
+    pub is_primary: bool,
+    pub is_virtual: bool,
+}

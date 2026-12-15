@@ -44,6 +44,8 @@ enum UiCommand {
         quality_preset: String,
     },
     StartWindowStream(WindowId),
+    StartDisplayStream(String),
+    RefreshDisplayOutputs,
     StopWindowStream(Option<u64>),
     ConnectPeer(String),
     DisconnectPeer,
@@ -436,6 +438,43 @@ fn open_system_network_settings() {
     }
 }
 
+fn open_system_display_settings() {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let _ = Command::new("cmd")
+            .args(["/C", "start", "", "ms-settings:display"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn();
+    }
+}
+
+fn launch_vdd_installer() -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        let ps_cmd = "Start-Process powershell -Verb RunAs -ArgumentList @('-NoExit','-Command','winget install --id=VirtualDrivers.Virtual-Display-Driver -e --accept-package-agreements --accept-source-agreements; Write-Host \"\"; Write-Host \"Done. Enable Extend in Windows Display Settings, then click Refresh in Yest KVM.\"')";
+        Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+                ps_cmd,
+            ])
+            .spawn()
+            .map_err(|e| format!("launch VDD installer: {e}"))?;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        Err("Virtual Display Driver installation is Windows-only.".into())
+    }
+}
+
 fn rgba_to_slint_image(width: u32, height: u32, rgba: &[u8]) -> Option<Image> {
     let expected = (width as usize)
         .checked_mul(height as usize)?
@@ -652,6 +691,33 @@ fn apply_setup_snapshot(
     s.set_stream_quality_preset(preset_ui.into());
     s.set_stream_capability_text(snap.stream_capability_text.as_str().into());
     s.set_stream_hw_encoder(snap.stream_hw_encoder);
+    s.set_vdd_installed(snap.vdd_installed);
+    s.set_vdd_status_text(snap.vdd_status_text.as_str().into());
+    let disp_rows: Vec<DisplayOutputRow> = snap
+        .display_outputs
+        .iter()
+        .map(|d| {
+            let role = if d.is_virtual {
+                "Virtual Extended Display"
+            } else if d.is_primary {
+                "Primary Display"
+            } else {
+                "Secondary Display"
+            };
+            DisplayOutputRow {
+                monitor_id: d.monitor_id.as_str().into(),
+                title: format!("{} — {} ({})", d.monitor_id, d.adapter_name, role).into(),
+                detail: format!(
+                    "{}x{} @ {},{} · {}% DPI",
+                    d.width, d.height, d.x, d.y, d.dpi_scale
+                )
+                .into(),
+                is_virtual: d.is_virtual,
+                is_primary: d.is_primary,
+            }
+        })
+        .collect();
+    s.set_display_outputs(ModelRc::from(Rc::new(VecModel::from(disp_rows))));
     let stream_rows: Vec<ActiveStreamRow> = snap
         .active_streams
         .iter()
@@ -659,7 +725,13 @@ fn apply_setup_snapshot(
             stream_id_str: st.stream_id.to_string().into(),
             title: st.title.as_str().into(),
             app_name: st.app_name.as_str().into(),
-            direction: if st.outbound { "Sending" } else { "Viewing" }.into(),
+            direction: match (st.outbound, st.is_display) {
+                (true, true) => "Extending Display",
+                (false, true) => "Viewing Display",
+                (true, false) => "Sending",
+                (false, false) => "Viewing",
+            }
+            .into(),
             stats: format!(
                 "{}x{} · {} fps · {}",
                 st.width, st.height, st.fps, st.codec_name
@@ -1188,6 +1260,35 @@ async fn send_ipc_command(
                     .request(&IpcRequest::StartWindowStream { window_id })
                     .await
                 {
+                    Ok(IpcResponse::Ok { message }) => {
+                        set_settings_banner(weak_settings, cache, message, false);
+                    }
+                    Ok(IpcResponse::Error(err)) => {
+                        set_settings_banner(weak_settings, cache, err, true);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        UiCommand::StartDisplayStream(monitor_id) => {
+            if let Ok(mut client) = IpcClient::connect(DEFAULT_IPC_ENDPOINT).await {
+                match client
+                    .request(&IpcRequest::StartDisplayStream { monitor_id })
+                    .await
+                {
+                    Ok(IpcResponse::Ok { message }) => {
+                        set_settings_banner(weak_settings, cache, message, false);
+                    }
+                    Ok(IpcResponse::Error(err)) => {
+                        set_settings_banner(weak_settings, cache, err, true);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        UiCommand::RefreshDisplayOutputs => {
+            if let Ok(mut client) = IpcClient::connect(DEFAULT_IPC_ENDPOINT).await {
+                match client.request(&IpcRequest::RefreshDisplayOutputs).await {
                     Ok(IpcResponse::Ok { message }) => {
                         set_settings_banner(weak_settings, cache, message, false);
                     }
@@ -2063,6 +2164,40 @@ fn main() {
                 let _ = tx.send(UiCommand::StartWindowStream(WindowId(raw)));
                 let _ = tx.send(UiCommand::RefreshSetupState);
             }
+        }
+    });
+
+    settings.on_start_display_stream({
+        let tx = cmd_tx.clone();
+        move |mon_id| {
+            let _ = tx.send(UiCommand::StartDisplayStream(mon_id.to_string()));
+            let _ = tx.send(UiCommand::RefreshSetupState);
+        }
+    });
+
+    settings.on_refresh_displays({
+        let tx = cmd_tx.clone();
+        move || {
+            let _ = tx.send(UiCommand::RefreshDisplayOutputs);
+            let _ = tx.send(UiCommand::RefreshSetupState);
+        }
+    });
+
+    settings.on_open_display_settings(|| {
+        open_system_display_settings();
+    });
+
+    settings.on_install_vdd({
+        let weak_s = settings.as_weak();
+        let cache_ref = Arc::clone(&cache);
+        move || match launch_vdd_installer() {
+            Ok(()) => set_settings_banner(
+                &weak_s,
+                &cache_ref,
+                "Opened elevated PowerShell running official winget install VirtualDrivers.Virtual-Display-Driver.".into(),
+                false,
+            ),
+            Err(err) => set_settings_banner(&weak_s, &cache_ref, err, true),
         }
     });
 

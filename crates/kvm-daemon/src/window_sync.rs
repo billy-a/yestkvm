@@ -524,6 +524,14 @@ impl UnifiedSwitcherEngine {
         self.window_mgr.window_client_rect(window_id)
     }
 
+    pub fn window_capture_rect(&self, window_id: WindowId) -> Option<(i32, i32, i32, i32)> {
+        self.window_mgr.window_capture_rect(window_id)
+    }
+
+    pub fn is_foreground_window(&self, window_id: WindowId) -> bool {
+        self.window_mgr.is_foreground_window(window_id)
+    }
+
     pub fn cancel_drag_and_clamp(&self, window_id: WindowId) {
         self.window_mgr.cancel_drag_and_clamp(window_id);
     }

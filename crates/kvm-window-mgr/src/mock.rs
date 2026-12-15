@@ -11,6 +11,8 @@ pub struct MockWindowManager {
     thumbnails: Mutex<HashMap<WindowId, IconBitmap>>,
     centers: Mutex<HashMap<WindowId, (i32, i32)>>,
     client_rects: Mutex<HashMap<WindowId, (i32, i32, i32, i32)>>,
+    capture_rects: Mutex<HashMap<WindowId, (i32, i32, i32, i32)>>,
+    foreground_window: Mutex<Option<WindowId>>,
     dragged_window: Mutex<Option<WindowId>>,
     monitors: Mutex<Vec<MonitorRect>>,
     cursor: Mutex<Option<(i32, i32)>>,
@@ -24,6 +26,8 @@ impl MockWindowManager {
             thumbnails: Mutex::new(HashMap::new()),
             centers: Mutex::new(HashMap::new()),
             client_rects: Mutex::new(HashMap::new()),
+            capture_rects: Mutex::new(HashMap::new()),
+            foreground_window: Mutex::new(None),
             dragged_window: Mutex::new(None),
             monitors: Mutex::new(Vec::new()),
             cursor: Mutex::new(None),
@@ -76,6 +80,20 @@ impl MockWindowManager {
             .expect("mock rect mutex poisoned")
             .insert(window_id, rect);
     }
+
+    pub fn set_capture_rect(&self, window_id: WindowId, rect: (i32, i32, i32, i32)) {
+        self.capture_rects
+            .lock()
+            .expect("mock capture rect mutex poisoned")
+            .insert(window_id, rect);
+    }
+
+    pub fn set_foreground_window(&self, window_id: Option<WindowId>) {
+        *self
+            .foreground_window
+            .lock()
+            .expect("mock foreground mutex poisoned") = window_id;
+    }
 }
 
 impl WindowManager for MockWindowManager {
@@ -104,6 +122,10 @@ impl WindowManager for MockWindowManager {
         if win.is_elevated {
             Ok(FocusResult::ElevatedDenied)
         } else {
+            *self
+                .foreground_window
+                .lock()
+                .expect("mock foreground mutex poisoned") = Some(window_id);
             Ok(FocusResult::Focused)
         }
     }
@@ -160,6 +182,23 @@ impl WindowManager for MockWindowManager {
             .expect("mock rect mutex poisoned")
             .get(&window_id)
             .copied()
+    }
+
+    fn window_capture_rect(&self, window_id: WindowId) -> Option<(i32, i32, i32, i32)> {
+        self.capture_rects
+            .lock()
+            .expect("mock capture rect mutex poisoned")
+            .get(&window_id)
+            .copied()
+            .or_else(|| self.window_client_rect(window_id))
+    }
+
+    fn is_foreground_window(&self, window_id: WindowId) -> bool {
+        *self
+            .foreground_window
+            .lock()
+            .expect("mock foreground mutex poisoned")
+            == Some(window_id)
     }
 
     fn cancel_drag_and_clamp(&self, window_id: WindowId) {

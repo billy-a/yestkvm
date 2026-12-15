@@ -1,5 +1,6 @@
 use kvm_core::{
-    MonitorLink, MonitorRect, PeerId, ScreenEdge, StreamInputEvent, WindowId, WindowInfo,
+    MonitorLink, MonitorRect, PeerId, ScreenEdge, StreamInputEvent, StreamSpawnMode, StreamTarget,
+    WindowId, WindowInfo,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -221,6 +222,8 @@ pub enum ControlMessage {
     WindowStreamOffer {
         stream_id: u64,
         window_id: WindowId,
+        target: StreamTarget,
+        spawn_mode: StreamSpawnMode,
         title: String,
         app_name: String,
         width: u32,

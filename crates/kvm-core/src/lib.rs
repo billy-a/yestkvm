@@ -12,7 +12,8 @@ pub use topology::{
     map_edge_coordinates,
 };
 pub use types::{
-    DpiScale, KvmState, MonitorRect, PeerId, ScreenEdge, StreamInputEvent, WindowId, WindowInfo,
+    DisplayOutputInfo, DpiScale, KvmState, MonitorRect, PeerId, ScreenEdge, StreamInputEvent,
+    StreamSpawnMode, StreamTarget, WindowId, WindowInfo,
 };
 
 #[cfg(test)]

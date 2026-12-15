@@ -15,7 +15,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_ACCESS_DENIED, HANDLE, HWND, LPARAM, POINT, RECT, WPARAM,
 };
-use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+use windows::Win32::Graphics::Dwm::{
+    DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
+};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, ClientToScreen, CreateCompatibleBitmap,
     CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC, DeleteObject, EnumDisplayMonitors, GetDC,
@@ -41,7 +43,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetClassLongPtrW, GetClientRect, GetCursorPos, GetForegroundWindow, GetIconInfo,
     GetLastActivePopup, GetMessageW, GetWindowLongPtrW, GetWindowRect, GetWindowTextW,
     GetWindowThreadProcessId, HICON, ICON_BIG, ICON_SMALL, ICON_SMALL2, ICONINFO, IsIconic,
-    IsWindow, IsWindowVisible, MSG, PM_NOREMOVE, PW_RENDERFULLCONTENT, PeekMessageW,
+    IsWindow, IsWindowVisible, IsZoomed, MSG, PM_NOREMOVE, PW_RENDERFULLCONTENT, PeekMessageW,
     PostThreadMessageW, SMTO_ABORTIFHUNG, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOSIZE,
     SWP_NOZORDER, SendMessageTimeoutW, SetForegroundWindow, SetWindowPos, ShowWindow,
     TranslateMessage, WM_CANCELMODE, WM_GETICON, WM_QUIT, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
@@ -586,30 +588,86 @@ impl WindowManager for WindowsWindowManager {
     }
 
     fn active_drag_window(&self) -> Option<WindowId> {
-        let raw = DRAGGED_HWND.load(Ordering::Acquire);
-        if raw == 0 {
-            return None;
-        }
         // Require the primary mouse button to remain physically held so missed END events never stick.
         // SAFETY: Queries hardware/virtual left button state safely.
         if (unsafe { GetAsyncKeyState(i32::from(VK_LBUTTON.0)) } & (0x8000u16 as i16)) == 0 {
             DRAGGED_HWND.store(0, Ordering::Release);
+            if let Ok(mut fb) = FALLBACK_DRAG.lock() {
+                *fb = None;
+            }
             return None;
         }
-        let hwnd = Self::to_hwnd(WindowId(raw));
-        // SAFETY: Validates handle and skips windows owned by this process.
-        unsafe {
-            if !IsWindow(Some(hwnd)).as_bool() || !IsWindowVisible(hwnd).as_bool() {
-                DRAGGED_HWND.store(0, Ordering::Release);
-                return None;
+
+        let raw = DRAGGED_HWND.load(Ordering::Acquire);
+        if raw != 0 {
+            let hwnd = Self::to_hwnd(WindowId(raw));
+            // SAFETY: Validates handle and skips windows owned by this process.
+            let valid = unsafe {
+                if !IsWindow(Some(hwnd)).as_bool() || !IsWindowVisible(hwnd).as_bool() {
+                    DRAGGED_HWND.store(0, Ordering::Release);
+                    false
+                } else {
+                    let mut pid = 0u32;
+                    let _ = GetWindowThreadProcessId(hwnd, Some(&raw mut pid));
+                    pid != 0 && pid != GetCurrentProcessId()
+                }
+            };
+            if valid {
+                return Some(WindowId(raw));
             }
-            let mut pid = 0u32;
-            let _ = GetWindowThreadProcessId(hwnd, Some(&raw mut pid));
+            return None;
+        }
+
+        // Fallback for Chromium/Electron/Windows 11 custom titlebars that move via SetWindowPos
+        // without emitting `EVENT_SYSTEM_MOVESIZESTART`.
+        // SAFETY: Queries current foreground window handle and rect safely.
+        let fg = unsafe { GetForegroundWindow() };
+        if fg.is_invalid()
+            || unsafe { !IsWindow(Some(fg)).as_bool() }
+            || unsafe { !IsWindowVisible(fg).as_bool() }
+            || unsafe { IsIconic(fg).as_bool() }
+            || unsafe { IsZoomed(fg).as_bool() }
+        {
+            if let Ok(mut fb) = FALLBACK_DRAG.lock() {
+                *fb = None;
+            }
+            return None;
+        }
+        let mut pid = 0u32;
+        // SAFETY: Reads owning PID of foreground window.
+        unsafe {
+            let _ = GetWindowThreadProcessId(fg, Some(&raw mut pid));
             if pid == 0 || pid == GetCurrentProcessId() {
                 return None;
             }
         }
-        Some(WindowId(raw))
+        let mut wr = RECT::default();
+        // SAFETY: Reads outer window bounds safely.
+        if unsafe { GetWindowRect(fg, &raw mut wr) }.is_err() {
+            return None;
+        }
+        let w = wr.right - wr.left;
+        let h = wr.bottom - wr.top;
+        if w <= 0 || h <= 0 {
+            return None;
+        }
+
+        let hwnd_raw = Self::from_hwnd(fg).0 as usize;
+        let mut fb = FALLBACK_DRAG.lock().ok()?;
+        match *fb {
+            Some((prev_hwnd, prev_l, prev_t, prev_w, prev_h, confirmed))
+                if prev_hwnd == hwnd_raw && prev_w == w && prev_h == h =>
+            {
+                let moved = (wr.left - prev_l).abs() >= 2 || (wr.top - prev_t).abs() >= 2;
+                let now_confirmed = confirmed || moved;
+                *fb = Some((hwnd_raw, wr.left, wr.top, w, h, now_confirmed));
+                now_confirmed.then_some(WindowId(hwnd_raw as u64))
+            }
+            _ => {
+                *fb = Some((hwnd_raw, wr.left, wr.top, w, h, false));
+                None
+            }
+        }
     }
 
     fn window_client_rect(&self, window_id: WindowId) -> Option<(i32, i32, i32, i32)> {
@@ -632,8 +690,45 @@ impl WindowManager for WindowsWindowManager {
         (w > 0 && h > 0).then_some((tl.x, tl.y, w, h))
     }
 
+    fn window_capture_rect(&self, window_id: WindowId) -> Option<(i32, i32, i32, i32)> {
+        let hwnd = Self::to_hwnd(window_id);
+        // SAFETY: Validates handle before querying DWM extended frame bounds.
+        if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+            return None;
+        }
+        let mut rect = RECT::default();
+        // SAFETY: Writes `RECT` from `DwmGetWindowAttribute(DWMWA_EXTENDED_FRAME_BOUNDS)`.
+        let dwm_ok = unsafe {
+            DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_EXTENDED_FRAME_BOUNDS,
+                (&raw mut rect).cast(),
+                std::mem::size_of::<RECT>() as u32,
+            )
+            .is_ok()
+        };
+        if !dwm_ok || rect.right <= rect.left || rect.bottom <= rect.top {
+            // SAFETY: Fallback to `GetWindowRect` when DWM bounds are unavailable.
+            if unsafe { GetWindowRect(hwnd, &raw mut rect) }.is_err() {
+                return None;
+            }
+        }
+        let w = rect.right - rect.left;
+        let h = rect.bottom - rect.top;
+        (w > 0 && h > 0).then_some((rect.left, rect.top, w, h))
+    }
+
+    fn is_foreground_window(&self, window_id: WindowId) -> bool {
+        let hwnd = Self::to_hwnd(window_id);
+        // SAFETY: Compares active foreground handle with target `HWND`.
+        unsafe { GetForegroundWindow() == hwnd }
+    }
+
     fn cancel_drag_and_clamp(&self, window_id: WindowId) {
         DRAGGED_HWND.store(0, Ordering::Release);
+        if let Ok(mut fb) = FALLBACK_DRAG.lock() {
+            *fb = None;
+        }
         let hwnd = Self::to_hwnd(window_id);
         // SAFETY: Cancels active OS move/size modal loop (bounded 50ms timeout) and keeps window titlebar reachable on host display.
         unsafe {
@@ -1095,9 +1190,12 @@ fn epoch_millis_now() -> u64 {
         .map_or(0, |d| d.as_millis() as u64)
 }
 
+type FallbackDragState = (usize, i32, i32, i32, i32, bool);
+
 static WATCHER_TX: AtomicPtr<flume::Sender<WindowChangeEvent>> =
     AtomicPtr::new(std::ptr::null_mut());
 static DRAGGED_HWND: AtomicU64 = AtomicU64::new(0);
+static FALLBACK_DRAG: Mutex<Option<FallbackDragState>> = Mutex::new(None);
 
 /// Event-driven Win32 window change watcher (`SetWinEventHook` on a lightweight `GetMessageW` thread).
 pub struct WindowsWindowWatcher {
@@ -1271,11 +1369,9 @@ unsafe extern "system" fn win_event_proc(
     _event_thread: u32,
     _event_time: u32,
 ) {
-    // `OBJID_WINDOW == 0`: ignore child/caret/scrollbar sub-object noise.
-    if id_object != 0 || hwnd.is_invalid() {
+    if hwnd.is_invalid() {
         return;
     }
-    let tx_ptr = WATCHER_TX.load(Ordering::Acquire);
     if event == EVENT_SYSTEM_MOVESIZESTART {
         DRAGGED_HWND.store(WindowsWindowManager::from_hwnd(hwnd).0, Ordering::Release);
         return;
@@ -1283,6 +1379,11 @@ unsafe extern "system" fn win_event_proc(
         DRAGGED_HWND.store(0, Ordering::Release);
         return;
     }
+    // `OBJID_WINDOW == 0`: ignore child/caret/scrollbar sub-object noise.
+    if id_object != 0 {
+        return;
+    }
+    let tx_ptr = WATCHER_TX.load(Ordering::Acquire);
     if tx_ptr.is_null() {
         return;
     }

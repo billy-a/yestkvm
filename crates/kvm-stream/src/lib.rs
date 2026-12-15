@@ -11,10 +11,12 @@ mod win_codec;
 #[cfg(target_os = "windows")]
 mod win_viewer;
 
-pub use kvm_core::{PeerId, StreamInputEvent, WindowId};
+pub use kvm_core::{
+    DisplayOutputInfo, PeerId, StreamInputEvent, StreamSpawnMode, StreamTarget, WindowId,
+};
 pub use session::{
     SelfTestReport, WindowStreamReceiverHandle, WindowStreamSenderHandle,
-    run_local_loopback_self_test,
+    run_display_loopback_self_test, run_local_loopback_self_test,
 };
 pub use transport::{
     HANDSHAKE_MODE_VIDEO_STREAM, LatestFrameSlot, VIDEO_PREAMBLE_LEN, VIDEO_PROTOCOL_VERSION,
@@ -149,6 +151,32 @@ pub struct ActiveStreamStats {
     pub frames_dropped: u64,
     pub codec_name: String,
     pub game_mouse_locked: bool,
+    pub is_display: bool,
+}
+
+/// Enumerates attached local displays (physical + virtual `IddCx` VDD outputs) on Windows.
+pub fn probe_display_outputs() -> Vec<DisplayOutputInfo> {
+    #[cfg(target_os = "windows")]
+    {
+        win_capture::probe_display_outputs()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Vec::new()
+    }
+}
+
+/// Reports whether a Virtual Display Driver (`IddCx`) is active or installed on this PC.
+pub fn detect_vdd_status(outputs: &[DisplayOutputInfo]) -> (bool, String) {
+    #[cfg(target_os = "windows")]
+    {
+        win_capture::detect_vdd_status(outputs)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = outputs;
+        (false, "Virtual Display Driver is Windows-only".into())
+    }
 }
 
 /// Probes available Windows Media Foundation / WGC streaming capabilities on this PC.

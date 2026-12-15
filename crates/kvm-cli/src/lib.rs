@@ -50,7 +50,7 @@ pub fn print_help() {
     println!("    unpair <hex-id>     Remove a pinned peer from OS keystore");
     println!("    p2p <scan|on|off>   Scan or toggle Direct Wi-Fi P2P (\"net-merge\") transport");
     println!(
-        "    stream <subcmd>     Control per-window streaming (status|on|off|drag|list|start|stop|self-test)"
+        "    stream <subcmd>     Control window & extended display streaming (status|on|off|drag|list|start|stop|self-test|display|vdd)"
     );
     println!("    diag                Probe live RTT/jitter, UDP/TCP stats & mouse scaling");
     println!("    --check             Verify self-check diagnostics");
@@ -852,11 +852,157 @@ fn handle_stream_cli(mut args: std::vec::IntoIter<String>) -> i32 {
                 }
             }
         }
+        Some("display") => handle_stream_display_cli(args),
+        Some("vdd") => handle_stream_vdd_cli(args),
         Some(other) => {
             eprintln!("Unknown stream subcommand '{other}'.");
             eprintln!(
-                "Usage: yestkvm stream <status|on [preset]|off|drag <on|off>|list|start <id_or_title>|stop [id]|self-test [ms]>"
+                "Usage: yestkvm stream <status|on [preset]|off|drag <on|off>|list|start <id_or_title>|stop [id]|self-test [ms]|display <list|start [id]|self-test [ms]>|vdd <status|install>>"
             );
+            2
+        }
+    }
+}
+
+fn handle_stream_display_cli(mut args: std::vec::IntoIter<String>) -> i32 {
+    match args.next().as_deref() {
+        Some("list") | None => {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("build CLI runtime");
+            let (outputs, vdd_installed, vdd_status) =
+                match rt.block_on(query_daemon(IpcRequest::GetSetupState)) {
+                    Ok(IpcResponse::SetupState(snap)) => (
+                        snap.display_outputs,
+                        snap.vdd_installed,
+                        snap.vdd_status_text,
+                    ),
+                    _ => {
+                        let outs = kvm_stream::probe_display_outputs();
+                        let (ok, txt) = kvm_stream::detect_vdd_status(&outs);
+                        (outs, ok, txt)
+                    }
+                };
+            println!("vdd_installed: {vdd_installed} ({vdd_status})");
+            for d in outputs {
+                println!(
+                    "{:<14} {}x{} @ {},{} DPI={}% primary={} virtual={} [{}]",
+                    d.monitor_id,
+                    d.width,
+                    d.height,
+                    d.x,
+                    d.y,
+                    d.dpi_scale,
+                    d.is_primary,
+                    d.is_virtual,
+                    d.adapter_name
+                );
+            }
+            0
+        }
+        Some("start") => {
+            let monitor_id = args.next().unwrap_or_default();
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("build CLI runtime");
+            match rt.block_on(query_daemon(IpcRequest::StartDisplayStream { monitor_id })) {
+                Ok(IpcResponse::Ok { message }) => {
+                    println!("{message}");
+                    0
+                }
+                Ok(IpcResponse::Error(err)) => {
+                    eprintln!("Error: {err}");
+                    1
+                }
+                Ok(other) => {
+                    println!("daemon_response: {other:?}");
+                    0
+                }
+                Err(msg) => {
+                    eprintln!("daemon: offline ({msg})");
+                    1
+                }
+            }
+        }
+        Some("self-test") => {
+            let duration_ms = args
+                .next()
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(1500)
+                .clamp(300, 10_000);
+            match kvm_stream::run_display_loopback_self_test(None, duration_ms) {
+                Ok(report) => {
+                    println!("yestkvm stream display self-test: PASSED");
+                    println!("encoder: {}", report.encoder_name);
+                    println!("hw_encoder: {}", report.hw_encoder);
+                    println!("resolution: {}x{}", report.width, report.height);
+                    println!("frames_encoded: {}", report.frames_encoded);
+                    println!("frames_decoded: {}", report.frames_decoded);
+                    println!("avg_fps: {}", report.avg_fps);
+                    println!("duration_ms: {}", report.duration_ms);
+                    0
+                }
+                Err(err) => {
+                    eprintln!("yestkvm stream display self-test FAILED: {err}");
+                    1
+                }
+            }
+        }
+        Some(other) => {
+            eprintln!("Unknown 'stream display' subcommand '{other}'.");
+            eprintln!("Usage: yestkvm stream display <list|start [monitor_id]|self-test [ms]>");
+            2
+        }
+    }
+}
+
+fn handle_stream_vdd_cli(mut args: std::vec::IntoIter<String>) -> i32 {
+    match args.next().as_deref() {
+        Some("status") | None => {
+            let outputs = kvm_stream::probe_display_outputs();
+            let (installed, summary) = kvm_stream::detect_vdd_status(&outputs);
+            println!("vdd_installed: {installed}");
+            println!("status: {summary}");
+            println!("displays: {}", outputs.len());
+            println!("install_cmd: winget install --id=VirtualDrivers.Virtual-Display-Driver -e");
+            0
+        }
+        Some("install") => {
+            println!("Launching elevated Virtual Display Driver installer via official winget:");
+            println!(
+                "  winget install --id=VirtualDrivers.Virtual-Display-Driver -e --accept-package-agreements --accept-source-agreements"
+            );
+            #[cfg(windows)]
+            {
+                let ps_cmd = "Start-Process powershell -Verb RunAs -ArgumentList @('-NoExit','-Command','winget install --id=VirtualDrivers.Virtual-Display-Driver -e --accept-package-agreements --accept-source-agreements')";
+                match std::process::Command::new("powershell")
+                    .args([
+                        "-NoProfile",
+                        "-ExecutionPolicy",
+                        "Bypass",
+                        "-Command",
+                        ps_cmd,
+                    ])
+                    .spawn()
+                {
+                    Ok(_) => 0,
+                    Err(e) => {
+                        eprintln!("Failed to launch elevated installer: {e}");
+                        1
+                    }
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                eprintln!("Virtual Display Driver install is Windows-only.");
+                1
+            }
+        }
+        Some(other) => {
+            eprintln!("Unknown 'stream vdd' subcommand '{other}'.");
+            eprintln!("Usage: yestkvm stream vdd <status|install>");
             2
         }
     }

@@ -3,7 +3,7 @@ use crate::window_sync::UnifiedSwitcherEngine;
 use kvm_core::{
     DpiDeltaScaler, DpiScale, EdgeDetector, EdgeTransition, LockFreeDeltaCoalescer, ModifierKey,
     ModifierState, MonitorLink, MonitorRect, MonitorTopology, NetworkQuality, PeerId, ScreenEdge,
-    StreamInputEvent, WindowId,
+    StreamInputEvent, StreamTarget, WindowId,
 };
 use kvm_input_capture::logic::vk_to_modifier;
 use kvm_input_capture::{CaptureConfig, CapturedInputEvent, InputCapture};
@@ -49,11 +49,13 @@ pub struct SessionCoordinator {
     unified_alt_tab: bool,
     p2p_ev_tx: Option<flume::Sender<ControlMessage>>,
     stream_ev_tx: Option<flume::Sender<ControlMessage>>,
-    drag_stream_tx: Option<flume::Sender<WindowId>>,
+    drag_stream_tx: Option<flume::Sender<(WindowId, i32, i32)>>,
+    drag_release_tx: Option<flume::Sender<()>>,
     window_streaming_enabled: bool,
     drag_to_stream_enabled: bool,
+    extended_display_active: bool,
     drag_edge_since: Option<(WindowId, Instant)>,
-    outbound_stream_windows: HashMap<u64, WindowId>,
+    outbound_streams: HashMap<u64, StreamTarget>,
 }
 
 impl SessionCoordinator {
@@ -152,10 +154,12 @@ impl SessionCoordinator {
             p2p_ev_tx: None,
             stream_ev_tx: None,
             drag_stream_tx: None,
+            drag_release_tx: None,
             window_streaming_enabled: false,
             drag_to_stream_enabled: true,
+            extended_display_active: false,
             drag_edge_since: None,
-            outbound_stream_windows: HashMap::new(),
+            outbound_streams: HashMap::new(),
         })
     }
 
@@ -167,8 +171,23 @@ impl SessionCoordinator {
         self.stream_ev_tx = Some(tx);
     }
 
-    pub fn set_drag_stream_sender(&mut self, tx: flume::Sender<WindowId>) {
+    pub fn set_drag_stream_sender(&mut self, tx: flume::Sender<(WindowId, i32, i32)>) {
         self.drag_stream_tx = Some(tx);
+    }
+
+    pub fn set_drag_release_tx(&mut self, tx: flume::Sender<()>) {
+        self.drag_release_tx = Some(tx);
+    }
+
+    pub fn set_extended_display_active(&mut self, active: bool) {
+        self.extended_display_active = active;
+        if active {
+            self.drag_edge_since = None;
+        }
+    }
+
+    pub const fn is_extended_display_active(&self) -> bool {
+        self.extended_display_active
     }
 
     pub fn set_window_streaming_flags(&mut self, enabled: bool, drag_to_stream: bool) {
@@ -187,16 +206,17 @@ impl SessionCoordinator {
         self.drag_to_stream_enabled
     }
 
-    pub fn register_outbound_stream(&mut self, stream_id: u64, window_id: WindowId) {
-        self.outbound_stream_windows.insert(stream_id, window_id);
+    pub fn register_outbound_stream(&mut self, stream_id: u64, target: StreamTarget) {
+        self.outbound_streams.insert(stream_id, target);
     }
 
     pub fn unregister_outbound_stream(&mut self, stream_id: u64) {
-        self.outbound_stream_windows.remove(&stream_id);
+        self.outbound_streams.remove(&stream_id);
     }
 
     pub fn clear_outbound_streams(&mut self) {
-        self.outbound_stream_windows.clear();
+        self.outbound_streams.clear();
+        self.extended_display_active = false;
     }
 
     pub fn send_control_message(&self, msg: ControlMessage) -> Result<(), String> {
@@ -457,7 +477,7 @@ impl SessionCoordinator {
         cursor_x: i32,
         cursor_y: i32,
     ) -> Option<(ScreenEdge, EdgeTransition)> {
-        if self.forwarding_active {
+        if self.forwarding_active || self.extended_display_active {
             self.drag_edge_since = None;
             return None;
         }
@@ -466,26 +486,43 @@ impl SessionCoordinator {
             && self.drag_to_stream_enabled
             && let Some(drag_wid) = self.switcher.active_drag_window()
         {
-            if let Some((_, transition)) = self
+            if let Some((edge, transition)) = self
                 .topology
                 .detect_edge_crossing_at(local_peer, cursor_x, cursor_y, 3)
                 && transition.target_peer == self.session.peer_id()
             {
-                let now = Instant::now();
-                let triggered = match self.drag_edge_since {
-                    Some((prev_wid, since)) if prev_wid == drag_wid => {
-                        now.saturating_duration_since(since) >= Duration::from_millis(180)
-                    }
-                    _ => {
-                        self.drag_edge_since = Some((drag_wid, now));
-                        false
-                    }
-                };
-                if triggered {
-                    self.drag_edge_since = None;
-                    self.switcher.cancel_drag_and_clamp(drag_wid);
-                    if let Some(tx) = &self.drag_stream_tx {
-                        let _ = tx.try_send(drag_wid);
+                let already_streaming = self
+                    .outbound_streams
+                    .values()
+                    .any(|t| *t == StreamTarget::Window(drag_wid));
+                if !already_streaming {
+                    let now = Instant::now();
+                    let triggered = match self.drag_edge_since {
+                        Some((prev_wid, since)) if prev_wid == drag_wid => {
+                            now.saturating_duration_since(since) >= Duration::from_millis(50)
+                        }
+                        _ => {
+                            self.drag_edge_since = Some((drag_wid, now));
+                            false
+                        }
+                    };
+                    if triggered {
+                        self.drag_edge_since = None;
+                        self.switcher.cancel_drag_and_clamp(drag_wid);
+                        if let Some(tx) = &self.drag_stream_tx {
+                            let _ = tx.try_send((drag_wid, transition.x, transition.y));
+                        }
+                        self.edge_detector.mark_returned();
+                        let _ = self.pump.flush_now();
+                        let _ = self.session.send_control(ControlMessage::ScreenEdgeEnter {
+                            x: transition.x,
+                            y: transition.y,
+                        });
+                        self.remote_controlling_us = false;
+                        self.entered_at = None;
+                        self.set_forwarding_active(true);
+                        self.park_local_cursor();
+                        return Some((edge, transition));
                     }
                 }
                 return None;
@@ -843,6 +880,12 @@ impl SessionCoordinator {
             }
             ControlMessage::MouseButton { button, pressed } => {
                 self.last_input_activity = Instant::now();
+                if button == 1
+                    && !pressed
+                    && let Some(tx) = &self.drag_release_tx
+                {
+                    let _ = tx.try_send(());
+                }
                 if let Err(err) = self
                     .emulation
                     .emit(EmulatedInputEvent::MouseButton { button, pressed })
@@ -1016,8 +1059,8 @@ impl SessionCoordinator {
                 }
             }
             ControlMessage::WindowStreamInput { stream_id, event } => {
-                if let Some(&win_id) = self.outbound_stream_windows.get(&stream_id) {
-                    self.handle_window_stream_input(win_id, event);
+                if let Some(target) = self.outbound_streams.get(&stream_id).cloned() {
+                    self.handle_window_stream_input(&target, event);
                 }
             }
             ControlMessage::WindowDelta { .. }
@@ -1028,14 +1071,41 @@ impl SessionCoordinator {
         Ok(())
     }
 
-    fn handle_window_stream_input(&mut self, window_id: WindowId, event: StreamInputEvent) {
+    fn handle_window_stream_input(&mut self, target: &StreamTarget, event: StreamInputEvent) {
         self.last_input_activity = Instant::now();
+        let needs_focus = matches!(
+            event,
+            StreamInputEvent::FocusRequest
+                | StreamInputEvent::MouseButton { pressed: true, .. }
+                | StreamInputEvent::MouseWheel { .. }
+                | StreamInputEvent::KeyEvent { pressed: true, .. }
+        );
+        if needs_focus
+            && let StreamTarget::Window(win_id) = target
+            && !self.switcher.is_foreground_window(*win_id)
+        {
+            let _ = self.switcher.focus_local(*win_id, false);
+        }
+
         match event {
-            StreamInputEvent::FocusRequest => {
-                let _ = self.switcher.focus_local(window_id, false);
-            }
+            StreamInputEvent::FocusRequest => {}
             StreamInputEvent::MouseMoveAbs { u_norm, v_norm } => {
-                if let Some((cx, cy, cw, ch)) = self.switcher.window_client_rect(window_id) {
+                let rect = match target {
+                    StreamTarget::Window(win_id) => self
+                        .switcher
+                        .window_capture_rect(*win_id)
+                        .or_else(|| self.switcher.window_client_rect(*win_id)),
+                    StreamTarget::Display {
+                        rect_x,
+                        rect_y,
+                        rect_w,
+                        rect_h,
+                        ..
+                    } => {
+                        (*rect_w > 0 && *rect_h > 0).then_some((*rect_x, *rect_y, *rect_w, *rect_h))
+                    }
+                };
+                if let Some((cx, cy, cw, ch)) = rect {
                     let span_x = f64::from((cw - 1).max(0));
                     let span_y = f64::from((ch - 1).max(0));
                     let x = cx + ((f64::from(u_norm) / 65535.0) * span_x).round() as i32;

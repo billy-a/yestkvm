@@ -1,5 +1,6 @@
-//! Per-window GPU capture via `Windows.Graphics.Capture` (`WGC`) with `PrintWindow` fallback.
+//! Per-window & per-monitor GPU capture via `Windows.Graphics.Capture` (`WGC`) with GDI fallback.
 
+use kvm_core::{DisplayOutputInfo, DpiScale};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
@@ -10,7 +11,7 @@ use windows::Graphics::Capture::{
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Graphics::SizeInt32;
-use windows::Win32::Foundation::{HMODULE, HWND, RECT};
+use windows::Win32::Foundation::{HMODULE, HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
 };
@@ -22,8 +23,10 @@ use windows::Win32::Graphics::Direct3D11::{
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS,
-    DeleteDC, DeleteObject, SelectObject,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleDC, CreateDIBSection,
+    DIB_RGB_COLORS, DISPLAY_DEVICEW, DeleteDC, DeleteObject, EnumDisplayDevicesW,
+    EnumDisplayMonitors, GetDC, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW, ReleaseDC, SRCCOPY,
+    SelectObject,
 };
 use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
 use windows::Win32::System::WinRT::Direct3D11::{
@@ -31,10 +34,206 @@ use windows::Win32::System::WinRT::Direct3D11::{
 };
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, GetWindowRect, IsIconic, IsWindow};
-use windows::core::{IInspectable, Interface};
+use windows::core::{BOOL, IInspectable, Interface, PCWSTR};
 
 const PW_RENDERFULLCONTENT: PRINT_WINDOW_FLAGS = PRINT_WINDOW_FLAGS(2);
+const MONITOR_PRIMARY_FLAG: u32 = 1;
+
+fn utf16_slice_to_string(buf: &[u16]) -> String {
+    let nul = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    String::from_utf16_lossy(&buf[..nul]).trim().to_string()
+}
+
+fn is_virtual_adapter_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    [
+        "virtual display",
+        "mttvdd",
+        "iddsample",
+        "sudomaker",
+        "parsec",
+        "spacedesk",
+        "virtual monitor",
+        "indirect display",
+        "vdd",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+}
+
+struct EnumMonitorEntry {
+    hmonitor: HMONITOR,
+    info: DisplayOutputInfo,
+    rect: RECT,
+}
+
+unsafe extern "system" fn enum_display_outputs_proc(
+    hmonitor: HMONITOR,
+    _hdc: HDC,
+    _clip: *mut RECT,
+    lparam: LPARAM,
+) -> BOOL {
+    let vec_ptr = lparam.0 as *mut Vec<EnumMonitorEntry>;
+    if vec_ptr.is_null() {
+        return BOOL(1);
+    }
+
+    let mut mi = MONITORINFOEXW::default();
+    mi.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+    // SAFETY: `mi` has valid `cbSize` for `GetMonitorInfoW`.
+    if !unsafe { GetMonitorInfoW(hmonitor, (&raw mut mi.monitorInfo).cast()) }.as_bool() {
+        return BOOL(1);
+    }
+
+    let mut dpi_x = 96u32;
+    let mut dpi_y = 96u32;
+    // SAFETY: Queries per-monitor effective DPI; falls back to 96 DPI.
+    let dpi =
+        if unsafe { GetDpiForMonitor(hmonitor, MDT_EFFECTIVE_DPI, &raw mut dpi_x, &raw mut dpi_y) }
+            .is_ok()
+            && dpi_x > 0
+        {
+            dpi_x
+        } else {
+            96
+        };
+
+    let list = unsafe { &mut *vec_ptr };
+    let decoded_id = utf16_slice_to_string(&mi.szDevice);
+    let monitor_id = if decoded_id.is_empty() {
+        format!("monitor-{}", list.len() + 1)
+    } else {
+        decoded_id
+    };
+
+    let mut adapter_name = String::new();
+    let mut is_virtual = false;
+    let mut dev_idx = 0u32;
+    loop {
+        let mut dd = DISPLAY_DEVICEW {
+            cb: std::mem::size_of::<DISPLAY_DEVICEW>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: Enumerates Windows GDI display adapters safely.
+        if !unsafe { EnumDisplayDevicesW(PCWSTR::null(), dev_idx, &raw mut dd, 0) }.as_bool() {
+            break;
+        }
+        dev_idx += 1;
+        if utf16_slice_to_string(&dd.DeviceName).eq_ignore_ascii_case(&monitor_id) {
+            adapter_name = utf16_slice_to_string(&dd.DeviceString);
+            is_virtual = is_virtual_adapter_name(&adapter_name);
+
+            let mut dev_name_w: Vec<u16> = monitor_id.encode_utf16().chain(Some(0)).collect();
+            let mut mon_dev = DISPLAY_DEVICEW {
+                cb: std::mem::size_of::<DISPLAY_DEVICEW>() as u32,
+                ..Default::default()
+            };
+            // SAFETY: Queries attached monitor descriptor string for this GDI device.
+            if unsafe { EnumDisplayDevicesW(PCWSTR(dev_name_w.as_ptr()), 0, &raw mut mon_dev, 0) }
+                .as_bool()
+            {
+                let mon_str = utf16_slice_to_string(&mon_dev.DeviceString);
+                if is_virtual_adapter_name(&mon_str) {
+                    is_virtual = true;
+                }
+                if !mon_str.is_empty()
+                    && !mon_str.eq_ignore_ascii_case("Generic PnP Monitor")
+                    && !mon_str.eq_ignore_ascii_case(&adapter_name)
+                {
+                    if adapter_name.is_empty() {
+                        adapter_name = mon_str;
+                    } else {
+                        adapter_name = format!("{adapter_name} ({mon_str})");
+                    }
+                }
+            }
+            let _ = &mut dev_name_w;
+            break;
+        }
+    }
+    if adapter_name.is_empty() {
+        adapter_name = monitor_id.clone();
+    }
+
+    let rc = mi.monitorInfo.rcMonitor;
+    list.push(EnumMonitorEntry {
+        hmonitor,
+        info: DisplayOutputInfo {
+            monitor_id,
+            adapter_name,
+            x: rc.left,
+            y: rc.top,
+            width: (rc.right - rc.left).max(1),
+            height: (rc.bottom - rc.top).max(1),
+            dpi_scale: DpiScale::from_dpi(dpi).0,
+            is_primary: (mi.monitorInfo.dwFlags & MONITOR_PRIMARY_FLAG) != 0,
+            is_virtual,
+        },
+        rect: rc,
+    });
+    BOOL(1)
+}
+
+fn enumerate_monitors_with_handles() -> Vec<EnumMonitorEntry> {
+    let mut entries = Vec::<EnumMonitorEntry>::new();
+    let ptr: *mut Vec<EnumMonitorEntry> = &raw mut entries;
+    // SAFETY: `ptr` lives for the synchronous duration of `EnumDisplayMonitors`.
+    unsafe {
+        let _ = EnumDisplayMonitors(
+            None,
+            None,
+            Some(enum_display_outputs_proc),
+            LPARAM(ptr as isize),
+        );
+    }
+    entries
+}
+
+/// Enumerates all attached physical and virtual (`IddCx` VDD) display outputs on Windows.
+pub fn probe_display_outputs() -> Vec<DisplayOutputInfo> {
+    enumerate_monitors_with_handles()
+        .into_iter()
+        .map(|e| e.info)
+        .collect()
+}
+
+/// Reports whether a Virtual Display Driver (`IddCx` / `VirtualDrivers/Virtual-Display-Driver`) is active or installed.
+pub fn detect_vdd_status(outputs: &[DisplayOutputInfo]) -> (bool, String) {
+    if let Some(v) = outputs.iter().find(|o| o.is_virtual) {
+        return (
+            true,
+            format!("Active: {} ({}x{})", v.adapter_name, v.width, v.height),
+        );
+    }
+    let known_dirs = [
+        r"C:\VirtualDisplayDriver",
+        r"C:\IddSampleDriver",
+        r"C:\Program Files\Virtual Display Driver",
+        r"C:\ProgramData\VirtualDisplayDriver",
+    ];
+    if known_dirs.iter().any(|p| std::path::Path::new(p).exists()) {
+        return (
+            true,
+            "Installed — enable Extend in Windows Display Settings".into(),
+        );
+    }
+    if outputs.len() > 1 {
+        (
+            false,
+            format!(
+                "{} displays detected (install VDD to add a virtual monitor)",
+                outputs.len()
+            ),
+        )
+    } else {
+        (
+            false,
+            "Not installed — click Install VDD for true 1-PC 2-monitor mode".into(),
+        )
+    }
+}
 
 /// Initializes WinRT multithreaded apartment on the current thread safely.
 pub fn ensure_winrt_mta() {
@@ -134,11 +333,17 @@ fn create_bgra_texture(
     tex.ok_or_else(|| "CreateTexture2D BGRA returned None".into())
 }
 
-/// Captures frames from a single target `HWND` via `Windows.Graphics.Capture` or `PrintWindow`.
+#[derive(Clone, Copy)]
+enum CaptureSource {
+    Window(HWND),
+    Monitor { rect: RECT },
+}
+
+/// Captures frames from a single target `HWND` or `HMONITOR` via `Windows.Graphics.Capture` or GDI fallback.
 pub struct WgcWindowCapture {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
-    target_hwnd: HWND,
+    source: CaptureSource,
     frame_pool: Option<Direct3D11CaptureFramePool>,
     session: Option<GraphicsCaptureSession>,
     winrt_device: Option<IDirect3DDevice>,
@@ -162,11 +367,16 @@ impl WgcWindowCapture {
         let closed = Arc::new(AtomicBool::new(false));
         let frame_ready = Arc::new((Mutex::new(false), Condvar::new()));
 
-        match Self::try_init_wgc(&device, hwnd, Arc::clone(&closed), Arc::clone(&frame_ready)) {
+        match Self::try_init_wgc_window(
+            &device,
+            hwnd,
+            Arc::clone(&closed),
+            Arc::clone(&frame_ready),
+        ) {
             Ok((winrt_device, frame_pool, session, pool_size)) => Ok(Self {
                 device,
                 context,
-                target_hwnd: hwnd,
+                source: CaptureSource::Window(hwnd),
                 frame_pool: Some(frame_pool),
                 session: Some(session),
                 winrt_device: Some(winrt_device),
@@ -180,7 +390,7 @@ impl WgcWindowCapture {
                 Ok(Self {
                     device,
                     context,
-                    target_hwnd: hwnd,
+                    source: CaptureSource::Window(hwnd),
                     frame_pool: None,
                     session: None,
                     winrt_device: None,
@@ -196,7 +406,69 @@ impl WgcWindowCapture {
         }
     }
 
-    fn try_init_wgc(
+    /// Opens a per-monitor GPU capture session (`CreateForMonitor`) with hardware cursor composited.
+    pub fn open_monitor(monitor_id: &str) -> Result<Self, String> {
+        ensure_winrt_mta();
+        let entries = enumerate_monitors_with_handles();
+        let chosen = if monitor_id.trim().is_empty() {
+            entries
+                .iter()
+                .find(|e| e.info.is_virtual)
+                .or_else(|| entries.iter().find(|e| !e.info.is_primary))
+                .or_else(|| entries.first())
+        } else {
+            entries
+                .iter()
+                .find(|e| e.info.monitor_id.eq_ignore_ascii_case(monitor_id.trim()))
+        }
+        .ok_or_else(|| format!("display output '{monitor_id}' not found"))?;
+
+        let hmonitor = chosen.hmonitor;
+        let mon_rect = chosen.rect;
+        let (device, context) = create_d3d11_device()?;
+        let closed = Arc::new(AtomicBool::new(false));
+        let frame_ready = Arc::new((Mutex::new(false), Condvar::new()));
+
+        match Self::try_init_wgc_monitor(
+            &device,
+            hmonitor,
+            Arc::clone(&closed),
+            Arc::clone(&frame_ready),
+        ) {
+            Ok((winrt_device, frame_pool, session, pool_size)) => Ok(Self {
+                device,
+                context,
+                source: CaptureSource::Monitor { rect: mon_rect },
+                frame_pool: Some(frame_pool),
+                session: Some(session),
+                winrt_device: Some(winrt_device),
+                pool_size,
+                closed,
+                frame_ready,
+                reusable_tex: None,
+            }),
+            Err(err) => {
+                tracing::warn!(%err, monitor = %chosen.info.monitor_id, "WGC CreateForMonitor unavailable; using BitBlt desktop fallback");
+                Ok(Self {
+                    device,
+                    context,
+                    source: CaptureSource::Monitor { rect: mon_rect },
+                    frame_pool: None,
+                    session: None,
+                    winrt_device: None,
+                    pool_size: SizeInt32 {
+                        Width: 0,
+                        Height: 0,
+                    },
+                    closed,
+                    frame_ready,
+                    reusable_tex: None,
+                })
+            }
+        }
+    }
+
+    fn try_init_wgc_window(
         device: &ID3D11Device,
         hwnd: HWND,
         closed: Arc<AtomicBool>,
@@ -215,7 +487,46 @@ impl WgcWindowCapture {
         // SAFETY: Creates a WinRT `GraphicsCaptureItem` scoped exclusively to `hwnd`.
         let item: GraphicsCaptureItem = unsafe { interop.CreateForWindow(hwnd) }
             .map_err(|e| format!("CreateForWindow: {e}"))?;
+        Self::try_init_wgc_item(device, item, false, closed, frame_ready)
+    }
 
+    fn try_init_wgc_monitor(
+        device: &ID3D11Device,
+        hmonitor: HMONITOR,
+        closed: Arc<AtomicBool>,
+        frame_ready: Arc<(Mutex<bool>, Condvar)>,
+    ) -> Result<
+        (
+            IDirect3DDevice,
+            Direct3D11CaptureFramePool,
+            GraphicsCaptureSession,
+            SizeInt32,
+        ),
+        String,
+    > {
+        let interop = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
+            .map_err(|e| format!("IGraphicsCaptureItemInterop factory: {e}"))?;
+        // SAFETY: Creates a WinRT `GraphicsCaptureItem` scoped to `hmonitor`.
+        let item: GraphicsCaptureItem = unsafe { interop.CreateForMonitor(hmonitor) }
+            .map_err(|e| format!("CreateForMonitor: {e}"))?;
+        Self::try_init_wgc_item(device, item, true, closed, frame_ready)
+    }
+
+    fn try_init_wgc_item(
+        device: &ID3D11Device,
+        item: GraphicsCaptureItem,
+        capture_cursor: bool,
+        closed: Arc<AtomicBool>,
+        frame_ready: Arc<(Mutex<bool>, Condvar)>,
+    ) -> Result<
+        (
+            IDirect3DDevice,
+            Direct3D11CaptureFramePool,
+            GraphicsCaptureSession,
+            SizeInt32,
+        ),
+        String,
+    > {
         let mut size = item
             .Size()
             .map_err(|e| format!("GraphicsCaptureItem::Size: {e}"))?;
@@ -268,7 +579,7 @@ impl WgcWindowCapture {
             .map_err(|e| format!("CreateCaptureSession: {e}"))?;
         // Suppress yellow capture border on Windows 11 Build 22000+ (best effort).
         let _ = session.SetIsBorderRequired(false);
-        let _ = session.SetIsCursorCaptureEnabled(true);
+        let _ = session.SetIsCursorCaptureEnabled(capture_cursor);
         session
             .StartCapture()
             .map_err(|e| format!("GraphicsCaptureSession::StartCapture: {e}"))?;
@@ -285,9 +596,14 @@ impl WgcWindowCapture {
     }
 
     pub fn is_closed(&self) -> bool {
-        // SAFETY: Validates target HWND existence cleanly.
-        self.closed.load(Ordering::Acquire)
-            || !unsafe { IsWindow(Some(self.target_hwnd)) }.as_bool()
+        if self.closed.load(Ordering::Acquire) {
+            return true;
+        }
+        match self.source {
+            // SAFETY: Validates target HWND existence cleanly.
+            CaptureSource::Window(hwnd) => !unsafe { IsWindow(Some(hwnd)) }.as_bool(),
+            CaptureSource::Monitor { .. } => false,
+        }
     }
 
     /// Acquires the newest available frame (`Ok(None)` on timeout or minimized window).
@@ -296,12 +612,14 @@ impl WgcWindowCapture {
         timeout: Duration,
     ) -> Result<Option<(ID3D11Texture2D, u32, u32)>, String> {
         if self.is_closed() {
-            return Err("streamed target window was closed".into());
+            return Err("streamed target closed".into());
         }
-        // SAFETY: Queries iconic state of target HWND.
-        if unsafe { IsIconic(self.target_hwnd) }.as_bool() {
-            std::thread::sleep(timeout.min(Duration::from_millis(25)));
-            return Ok(None);
+        if let CaptureSource::Window(hwnd) = self.source {
+            // SAFETY: Queries iconic state of target HWND.
+            if unsafe { IsIconic(hwnd) }.as_bool() {
+                std::thread::sleep(timeout.min(Duration::from_millis(25)));
+                return Ok(None);
+            }
         }
 
         if let Some(pool) = self.frame_pool.clone() {
@@ -371,9 +689,12 @@ impl WgcWindowCapture {
             return Ok(Some((out_tex, w, h)));
         }
 
-        // `PrintWindow` software/GDI fallback for legacy HWNDs unsupported by WGC.
+        // GDI fallback (`PrintWindow` for windows, `BitBlt` for monitor rects) when WGC is unavailable.
         std::thread::sleep(Duration::from_millis(16));
-        self.capture_via_print_window()
+        match self.source {
+            CaptureSource::Window(hwnd) => self.capture_via_print_window(hwnd),
+            CaptureSource::Monitor { rect } => self.capture_monitor_bitblt(rect),
+        }
     }
 
     fn ensure_reusable_texture(
@@ -392,21 +713,19 @@ impl WgcWindowCapture {
         Ok(tex)
     }
 
-    fn capture_via_print_window(&mut self) -> Result<Option<(ID3D11Texture2D, u32, u32)>, String> {
-        let mut rect = RECT::default();
-        // SAFETY: Queries target window bounding rect.
-        let got_rect = unsafe { GetClientRect(self.target_hwnd, &raw mut rect).is_ok() }
-            || unsafe { GetWindowRect(self.target_hwnd, &raw mut rect).is_ok() };
-        if !got_rect {
-            return Ok(None);
-        }
-        let w = (rect.right - rect.left).max(0) as u32;
-        let h = (rect.bottom - rect.top).max(0) as u32;
+    fn capture_dib_via_gdi<F>(
+        &mut self,
+        w: u32,
+        h: u32,
+        draw_fn: F,
+    ) -> Result<Option<(ID3D11Texture2D, u32, u32)>, String>
+    where
+        F: FnOnce(HDC) -> bool,
+    {
         if w < 8 || h < 8 {
             return Ok(None);
         }
-
-        // SAFETY: Offscreen 32bpp DIB capturing target window contents.
+        // SAFETY: Offscreen 32bpp DIB capturing target source contents.
         let mem_dc = unsafe { CreateCompatibleDC(None) };
         if mem_dc.is_invalid() {
             return Ok(None);
@@ -450,11 +769,11 @@ impl WgcWindowCapture {
             return Ok(None);
         }
 
-        // SAFETY: Selects DIB into DC, invokes `PrintWindow`, uploads pixels to GPU texture, cleans up.
+        // SAFETY: Selects DIB into DC, executes GDI capture callback, uploads pixels to GPU texture, cleans up.
         let ok = unsafe {
             let old = SelectObject(mem_dc, dib.into());
-            let printed = PrintWindow(self.target_hwnd, mem_dc, PW_RENDERFULLCONTENT).as_bool();
-            let tex = if printed {
+            let captured = draw_fn(mem_dc);
+            let tex = if captured {
                 let out_tex = self.ensure_reusable_texture(w, h)?;
                 self.context
                     .UpdateSubresource(&out_tex, 0, None, bits_ptr, w * 4, w * h * 4);
@@ -468,6 +787,56 @@ impl WgcWindowCapture {
             tex
         };
         Ok(ok)
+    }
+
+    fn capture_via_print_window(
+        &mut self,
+        hwnd: HWND,
+    ) -> Result<Option<(ID3D11Texture2D, u32, u32)>, String> {
+        let mut rect = RECT::default();
+        // SAFETY: Queries target window bounding rect.
+        let got_rect = unsafe { GetClientRect(hwnd, &raw mut rect).is_ok() }
+            || unsafe { GetWindowRect(hwnd, &raw mut rect).is_ok() };
+        if !got_rect {
+            return Ok(None);
+        }
+        let w = (rect.right - rect.left).max(0) as u32;
+        let h = (rect.bottom - rect.top).max(0) as u32;
+        self.capture_dib_via_gdi(w, h, |mem_dc| {
+            // SAFETY: Captures window contents via `PrintWindow`.
+            unsafe { PrintWindow(hwnd, mem_dc, PW_RENDERFULLCONTENT).as_bool() }
+        })
+    }
+
+    fn capture_monitor_bitblt(
+        &mut self,
+        rect: RECT,
+    ) -> Result<Option<(ID3D11Texture2D, u32, u32)>, String> {
+        let w = (rect.right - rect.left).max(0) as u32;
+        let h = (rect.bottom - rect.top).max(0) as u32;
+        self.capture_dib_via_gdi(w, h, |mem_dc| {
+            // SAFETY: Acquires screen DC, copies monitor rectangle, and releases screen DC cleanly.
+            unsafe {
+                let screen_dc = GetDC(None);
+                if screen_dc.is_invalid() {
+                    return false;
+                }
+                let ok = BitBlt(
+                    mem_dc,
+                    0,
+                    0,
+                    w as i32,
+                    h as i32,
+                    Some(screen_dc),
+                    rect.left,
+                    rect.top,
+                    SRCCOPY,
+                )
+                .is_ok();
+                let _ = ReleaseDC(None, screen_dc);
+                ok
+            }
+        })
     }
 }
 

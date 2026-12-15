@@ -1,9 +1,10 @@
 //! High-level sender/receiver window-stream session handles and local loopback self-test.
 
 use crate::{
-    ActiveStreamStats, EncodedVideoFrame, FRAME_FLAG_KEYFRAME, LatestFrameSlot, StreamCodec,
-    StreamInputEvent, StreamQualityPreset, VideoFrameCipher, WindowId, align_and_clamp_dimensions,
-    read_encrypted_video_frame, tune_video_tcp_stream, write_encrypted_video_frame,
+    ActiveStreamStats, DisplayOutputInfo, EncodedVideoFrame, FRAME_FLAG_KEYFRAME, LatestFrameSlot,
+    StreamCodec, StreamInputEvent, StreamQualityPreset, StreamSpawnMode, StreamTarget,
+    VideoFrameCipher, WindowId, align_and_clamp_dimensions, read_encrypted_video_frame,
+    tune_video_tcp_stream, write_encrypted_video_frame,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -12,13 +13,15 @@ use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
 
 #[cfg(target_os = "windows")]
-use crate::win_capture::WgcWindowCapture;
+use crate::win_capture::{WgcWindowCapture, probe_display_outputs as win_probe_display_outputs};
 #[cfg(target_os = "windows")]
 use crate::win_codec::{
     D3D11VideoColorConverter, MfH264Decoder, MfH264Encoder, create_dxgi_device_manager,
 };
 #[cfg(target_os = "windows")]
-use crate::win_viewer::{DxgiStreamViewer, close_hwnd, spawn_self_test_source_window};
+use crate::win_viewer::{
+    DxgiStreamViewer, ViewerControlHandle, close_hwnd, spawn_self_test_source_window,
+};
 
 /// Diagnostic report returned by `yestkvm stream self-test`.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -56,10 +59,11 @@ impl SharedStats {
     }
 }
 
-/// Active outbound window stream handle (`WGC -> MF H.264 -> ChaCha20-Poly1305 TCP`).
+/// Active outbound window or monitor stream handle (`WGC -> MF H.264 -> ChaCha20-Poly1305 TCP`).
 pub struct WindowStreamSenderHandle {
     stream_id: u64,
     window_id: WindowId,
+    is_display: bool,
     title: String,
     app_name: String,
     bitrate_kbps: u32,
@@ -72,11 +76,11 @@ pub struct WindowStreamSenderHandle {
 }
 
 impl WindowStreamSenderHandle {
-    /// Starts capturing & streaming `window_id` over `stream` using `stream_key`.
+    /// Starts capturing & streaming `target` (window or monitor) over `tcp_stream` using `stream_key`.
     #[allow(clippy::too_many_arguments)]
     pub fn start(
         stream_id: u64,
-        window_id: WindowId,
+        target: StreamTarget,
         title: String,
         app_name: String,
         src_w: u32,
@@ -89,14 +93,19 @@ impl WindowStreamSenderHandle {
         #[cfg(not(target_os = "windows"))]
         {
             let _ = (
-                stream_id, window_id, title, app_name, src_w, src_h, preset, stream_key,
-                tcp_stream, on_ended,
+                stream_id, target, title, app_name, src_w, src_h, preset, stream_key, tcp_stream,
+                on_ended,
             );
-            Err("Per-window capture streaming is only implemented on Windows".into())
+            Err("Per-window/display capture streaming is only implemented on Windows".into())
         }
         #[cfg(target_os = "windows")]
         {
             tune_video_tcp_stream(&tcp_stream);
+            let window_id = match &target {
+                StreamTarget::Window(w) => *w,
+                StreamTarget::Display { .. } => WindowId(0),
+            };
+            let is_display = matches!(target, StreamTarget::Display { .. });
             let (max_w, max_h) = preset.max_dimensions();
             let (enc_w, enc_h) = align_and_clamp_dimensions(src_w, src_h, max_w, max_h);
             let target_fps = u32::from(preset.max_fps());
@@ -120,7 +129,7 @@ impl WindowStreamSenderHandle {
                 .spawn(move || {
                     let res = run_windows_capture_encode_loop(
                         stream_id,
-                        window_id,
+                        target,
                         enc_w,
                         enc_h,
                         target_fps,
@@ -172,6 +181,7 @@ impl WindowStreamSenderHandle {
             Ok(Self {
                 stream_id,
                 window_id,
+                is_display,
                 title,
                 app_name,
                 bitrate_kbps,
@@ -210,6 +220,7 @@ impl WindowStreamSenderHandle {
             frames_dropped: self.stats.frames_dropped.load(Ordering::Acquire),
             codec_name,
             game_mouse_locked: false,
+            is_display: self.is_display,
         }
     }
 
@@ -235,7 +246,7 @@ impl Drop for WindowStreamSenderHandle {
 #[allow(clippy::too_many_arguments)]
 fn run_windows_capture_encode_loop(
     _stream_id: u64,
-    window_id: WindowId,
+    target: StreamTarget,
     enc_w: u32,
     enc_h: u32,
     target_fps: u32,
@@ -246,7 +257,11 @@ fn run_windows_capture_encode_loop(
     stats: SharedStats,
     init_tx: std::sync::mpsc::SyncSender<Result<(), String>>,
 ) -> Result<(), String> {
-    let mut cap = match WgcWindowCapture::open(window_id.0) {
+    let cap_res = match &target {
+        StreamTarget::Window(wid) => WgcWindowCapture::open(wid.0),
+        StreamTarget::Display { monitor_id, .. } => WgcWindowCapture::open_monitor(monitor_id),
+    };
+    let mut cap = match cap_res {
         Ok(c) => c,
         Err(err) => {
             let _ = init_tx.send(Err(err.clone()));
@@ -372,15 +387,18 @@ fn run_windows_capture_encode_loop(
     Ok(())
 }
 
-/// Active inbound window stream handle (`ChaCha20-Poly1305 TCP -> MF H.264 Decoder -> DXGI Viewer`).
+/// Active inbound window or monitor stream handle (`ChaCha20-Poly1305 TCP -> MF H.264 Decoder -> DXGI Viewer`).
 pub struct WindowStreamReceiverHandle {
     stream_id: u64,
     window_id: WindowId,
+    is_display: bool,
     title: String,
     app_name: String,
     bitrate_kbps: u32,
     stop: Arc<AtomicBool>,
     game_locked: Arc<AtomicBool>,
+    #[cfg(target_os = "windows")]
+    viewer_control: ViewerControlHandle,
     stats: SharedStats,
     input_rx: Mutex<Option<flume::Receiver<StreamInputEvent>>>,
     decode_thread: Option<std::thread::JoinHandle<()>>,
@@ -392,6 +410,8 @@ impl WindowStreamReceiverHandle {
     pub fn start(
         stream_id: u64,
         window_id: WindowId,
+        is_display: bool,
+        spawn_mode: StreamSpawnMode,
         title: String,
         app_name: String,
         width: u32,
@@ -407,6 +427,8 @@ impl WindowStreamReceiverHandle {
             let _ = (
                 stream_id,
                 window_id,
+                is_display,
+                spawn_mode,
                 title,
                 app_name,
                 width,
@@ -417,13 +439,18 @@ impl WindowStreamReceiverHandle {
                 keyframe_req_tx,
                 on_ended,
             );
-            Err("Per-window DXGI stream viewer is only implemented on Windows".into())
+            Err("Per-window/display DXGI stream viewer is only implemented on Windows".into())
         }
         #[cfg(target_os = "windows")]
         {
             tune_video_tcp_stream(&tcp_stream);
-            let viewer_title = format!("{title} ({app_name}) — Yest KVM Stream [Ctrl+Alt+G: Lock]");
-            let viewer = DxgiStreamViewer::open(viewer_title, width, height)?;
+            let viewer_title = if is_display {
+                format!("{title} — Yest KVM Extended Display [F11: Windowed | Ctrl+Alt+D: Exit]")
+            } else {
+                format!("{title} ({app_name}) — Yest KVM Stream [Ctrl+Alt+G: Lock]")
+            };
+            let viewer = DxgiStreamViewer::open(viewer_title, width, height, spawn_mode)?;
+            let viewer_control = viewer.control_handle();
             let viewer_closed = viewer.closed_flag();
             let input_rx = viewer.take_input_receiver();
             let d3d_mgr = viewer.d3d_manager().clone();
@@ -436,7 +463,11 @@ impl WindowStreamReceiverHandle {
             let stop_dec = Arc::clone(&stop);
             let locked_dec = Arc::clone(&game_locked);
             let stats_dec = stats.clone();
-            let title_base = format!("{title} ({app_name})");
+            let title_base = if is_display {
+                title.clone()
+            } else {
+                format!("{title} ({app_name})")
+            };
             let ended_dec = on_ended.clone();
             let kf_tx_dec = keyframe_req_tx;
 
@@ -495,7 +526,9 @@ impl WindowStreamReceiverHandle {
 
                         if fps_start.elapsed() >= Duration::from_secs(1) {
                             stats_dec.fps.store(fps_count, Ordering::Release);
-                            let lock_hint = if viewer.is_game_locked() {
+                            let lock_hint = if is_display {
+                                "F11: Windowed · Ctrl+Alt+D: Exit"
+                            } else if viewer.is_game_locked() {
                                 "MOUSE LOCKED [Ctrl+Alt+G]"
                             } else {
                                 "Ctrl+Alt+G: Mouse Lock · F11: Fullscreen"
@@ -548,17 +581,24 @@ impl WindowStreamReceiverHandle {
             Ok(Self {
                 stream_id,
                 window_id,
+                is_display,
                 title,
                 app_name,
                 bitrate_kbps,
                 stop,
                 game_locked,
+                viewer_control,
                 stats,
                 input_rx: Mutex::new(input_rx),
                 decode_thread: Some(decode_thread),
                 net_task: Some(net_task),
             })
         }
+    }
+
+    pub fn finish_drag_follow(&self) {
+        #[cfg(target_os = "windows")]
+        self.viewer_control.finish_drag_follow();
     }
 
     pub fn take_input_receiver(&self) -> Option<flume::Receiver<StreamInputEvent>> {
@@ -586,6 +626,7 @@ impl WindowStreamReceiverHandle {
             frames_dropped: self.stats.frames_dropped.load(Ordering::Acquire),
             codec_name,
             game_mouse_locked: self.game_locked.load(Ordering::Acquire),
+            is_display: self.is_display,
         }
     }
 
@@ -653,6 +694,8 @@ pub fn run_local_loopback_self_test(
             let mut receiver = WindowStreamReceiverHandle::start(
                 stream_id,
                 WindowId(hwnd_id),
+                false,
+                StreamSpawnMode::NormalWindow,
                 "Self-Test Window".into(),
                 "yestkvm".into(),
                 640,
@@ -666,7 +709,7 @@ pub fn run_local_loopback_self_test(
 
             let mut sender = WindowStreamSenderHandle::start(
                 stream_id,
-                WindowId(hwnd_id),
+                StreamTarget::Window(WindowId(hwnd_id)),
                 "Self-Test Window".into(),
                 "yestkvm".into(),
                 640,
@@ -708,6 +751,141 @@ pub fn run_local_loopback_self_test(
             if report.frames_decoded == 0 {
                 return Err(format!(
                     "loopback produced {} encoded frames but 0 decoded frames",
+                    report.frames_encoded
+                ));
+            }
+            Ok(report)
+        })
+    }
+}
+
+/// Runs an end-to-end local `WGC CreateForMonitor` -> MF H.264 -> encrypted TCP loopback ->
+/// MF Decode -> DXGI SwapChain self-test on Windows.
+pub fn run_display_loopback_self_test(
+    monitor_id: Option<String>,
+    duration_ms: u64,
+) -> Result<SelfTestReport, String> {
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (monitor_id, duration_ms);
+        Err("Display streaming self-test is Windows-only".into())
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let outputs: Vec<DisplayOutputInfo> = win_probe_display_outputs();
+        let chosen = if let Some(req_id) = monitor_id.as_deref() {
+            outputs
+                .iter()
+                .find(|o| o.monitor_id.eq_ignore_ascii_case(req_id))
+                .cloned()
+        } else {
+            outputs
+                .iter()
+                .find(|o| o.is_virtual)
+                .or_else(|| outputs.iter().find(|o| !o.is_primary))
+                .or_else(|| outputs.first())
+                .cloned()
+        }
+        .ok_or_else(|| "no active Windows display outputs found".to_string())?;
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| format!("create display self-test runtime: {e}"))?;
+
+        rt.block_on(async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .map_err(|e| format!("bind loopback tcp: {e}"))?;
+            let addr = listener
+                .local_addr()
+                .map_err(|e| format!("local_addr: {e}"))?;
+
+            let stream_id = 77_002u64;
+            let mut key = [0u8; 32];
+            getrandom::fill(&mut key).map_err(|e| format!("getrandom key: {e}"))?;
+
+            let (tx_sock, rx_sock) = tokio::join!(TcpStream::connect(addr), listener.accept());
+            let tx_sock = tx_sock.map_err(|e| format!("connect loopback: {e}"))?;
+            let (rx_sock, _) = rx_sock.map_err(|e| format!("accept loopback: {e}"))?;
+
+            let (kf_tx, kf_rx) = flume::unbounded();
+            let target = StreamTarget::Display {
+                monitor_id: chosen.monitor_id.clone(),
+                rect_x: chosen.x,
+                rect_y: chosen.y,
+                rect_w: chosen.width,
+                rect_h: chosen.height,
+            };
+            let (mut anim_hwnd, mut anim_handle) = (0u64, None);
+            if let Ok((h, handle)) = spawn_self_test_source_window() {
+                anim_hwnd = h;
+                anim_handle = Some(handle);
+            }
+            let src_w = chosen.width.max(64) as u32;
+            let src_h = chosen.height.max(64) as u32;
+            let mut receiver = WindowStreamReceiverHandle::start(
+                stream_id,
+                WindowId(0),
+                true,
+                StreamSpawnMode::NormalWindow,
+                format!("Display {}", chosen.monitor_id),
+                chosen.adapter_name.clone(),
+                src_w,
+                src_h,
+                StreamQualityPreset::Balanced.bitrate_kbps(),
+                key,
+                rx_sock,
+                Some(kf_tx),
+                None,
+            )?;
+
+            let mut sender = WindowStreamSenderHandle::start(
+                stream_id,
+                target,
+                format!("Display {}", chosen.monitor_id),
+                chosen.adapter_name,
+                src_w,
+                src_h,
+                StreamQualityPreset::Balanced,
+                key,
+                tx_sock,
+                None,
+            )?;
+
+            let end_at = Instant::now() + Duration::from_millis(duration_ms.max(800));
+            while Instant::now() < end_at {
+                while kf_rx.try_recv().is_ok() {
+                    sender.request_keyframe();
+                }
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+
+            let tx_stats = sender.stats();
+            let rx_stats = receiver.stats();
+            sender.stop();
+            receiver.stop();
+            if anim_hwnd != 0 {
+                close_hwnd(anim_hwnd);
+            }
+            if let Some(h) = anim_handle.take() {
+                let _ = h.join();
+            }
+
+            let caps = crate::probe_local_stream_capabilities();
+            let report = SelfTestReport {
+                encoder_name: caps.encoder_name,
+                hw_encoder: tx_stats.codec_name.contains("HW"),
+                width: tx_stats.width,
+                height: tx_stats.height,
+                frames_encoded: tx_stats.frames_processed,
+                frames_decoded: rx_stats.frames_processed,
+                avg_fps: ((rx_stats.frames_processed * 1000) / duration_ms.max(800)) as u16,
+                duration_ms: duration_ms.max(800),
+            };
+            if report.frames_decoded == 0 {
+                return Err(format!(
+                    "display loopback produced {} encoded frames but 0 decoded frames",
                     report.frames_encoded
                 ));
             }

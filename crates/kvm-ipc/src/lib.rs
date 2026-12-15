@@ -1,6 +1,6 @@
 pub mod transport;
 
-use kvm_core::{MonitorLink, MonitorRect, WindowId, WindowInfo};
+use kvm_core::{DisplayOutputInfo, MonitorLink, MonitorRect, WindowId, WindowInfo};
 pub use kvm_core::{PeerId, ScreenEdge};
 use kvm_proto::FocusOutcome;
 use serde::{Deserialize, Serialize};
@@ -123,6 +123,8 @@ pub struct ActiveStreamIpcItem {
     pub fps: u16,
     pub codec_name: String,
     pub game_mouse_locked: bool,
+    #[serde(default)]
+    pub is_display: bool,
 }
 
 /// Monitor rectangle owned by a specific peer.
@@ -222,6 +224,12 @@ pub struct SetupStateSnapshot {
     pub stream_hw_encoder: bool,
     #[serde(default)]
     pub active_streams: Vec<ActiveStreamIpcItem>,
+    #[serde(default)]
+    pub vdd_installed: bool,
+    #[serde(default)]
+    pub vdd_status_text: String,
+    #[serde(default)]
+    pub display_outputs: Vec<DisplayOutputInfo>,
 }
 
 /// Commands issued by `yestkvm-ui` or `yestkvm-cli` to `yestkvm-daemon`.
@@ -256,6 +264,10 @@ pub enum IpcRequest {
     StartWindowStream {
         window_id: WindowId,
     },
+    StartDisplayStream {
+        monitor_id: String,
+    },
+    RefreshDisplayOutputs,
     StopWindowStream {
         stream_id: Option<u64>,
     },
@@ -419,6 +431,10 @@ mod tests {
             IpcRequest::StartWindowStream {
                 window_id: WindowId(7),
             },
+            IpcRequest::StartDisplayStream {
+                monitor_id: r"\\.\DISPLAY2".into(),
+            },
+            IpcRequest::RefreshDisplayOutputs,
             IpcRequest::StopWindowStream { stream_id: Some(1) },
             IpcRequest::Shutdown,
             IpcRequest::ConnectPeer {
@@ -476,6 +492,19 @@ mod tests {
             stream_capability_text: String::new(),
             stream_hw_encoder: false,
             active_streams: vec![],
+            vdd_installed: false,
+            vdd_status_text: String::new(),
+            display_outputs: vec![DisplayOutputInfo {
+                monitor_id: r"\\.\DISPLAY1".into(),
+                adapter_name: "AMD Radeon".into(),
+                x: 0,
+                y: 0,
+                width: 2560,
+                height: 1600,
+                dpi_scale: 150,
+                is_primary: true,
+                is_virtual: false,
+            }],
         }));
         assert_eq!(
             serde_json::from_str::<IpcResponse>(&serde_json::to_string(&setup_resp).unwrap())

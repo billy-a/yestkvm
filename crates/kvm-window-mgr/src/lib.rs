@@ -170,6 +170,17 @@ pub trait WindowManager: Send + Sync {
         None
     }
 
+    /// Returns the full WGC-captured window frame rectangle (`DWMWA_EXTENDED_FRAME_BOUNDS`
+    /// on Windows, falling back to `GetWindowRect` / `window_client_rect`).
+    fn window_capture_rect(&self, window_id: WindowId) -> Option<(i32, i32, i32, i32)> {
+        self.window_client_rect(window_id)
+    }
+
+    /// Returns `true` when `window_id` is currently the active OS foreground window.
+    fn is_foreground_window(&self, _window_id: WindowId) -> bool {
+        false
+    }
+
     /// Aborts any active OS drag loop on `window_id` and clamps its frame back inside its monitor work area.
     fn cancel_drag_and_clamp(&self, _window_id: WindowId) {}
 }
