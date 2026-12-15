@@ -29,7 +29,7 @@ pub fn is_cli_subcommand(arg: &str) -> bool {
 
 pub fn print_help() {
     println!("yestkvm {VERSION}");
-    println!("100% Free, Open-Source, Local-First Rust Software KVM (GPL-3.0-or-later)\n");
+    println!("Free, open-source local-LAN software KVM (GPL-3.0-or-later)\n");
     println!("USAGE:");
     println!("    yestkvm                  Launch GUI Control Center + background KVM engine");
     println!("    yestkvm --tray           Start minimized directly to the taskbar tray");
@@ -122,7 +122,7 @@ where
                     } else {
                         for w in wins {
                             let badge = if w.is_elevated { " [UIPI/ADMIN]" } else { "" };
-                            println!("[{}] {} — {}{}", w.peer_name, w.app_name, w.title, badge);
+                            println!("[{}] {}: {}{}", w.peer_name, w.app_name, w.title, badge);
                         }
                     }
                     0

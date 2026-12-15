@@ -954,7 +954,7 @@ impl IpcSnapshotState {
         Self {
             local_peer_id,
             local_addresses,
-            connection_status: "Initializing listener...".into(),
+            connection_status: "Starting up...".into(),
             connected_peer: None,
             connected_peer_name: None,
             active_peer: None,
@@ -1185,12 +1185,11 @@ fn spawn_local_ipc_server(
                                     let resp = if let Some(tx) = cmd_tx {
                                         let _ = tx.send(DaemonCommand::ProbeLatency).await;
                                         IpcResponse::Ok {
-                                            message: "Sent live ping probe to peer.".into(),
+                                            message: "Sent ping to peer.".into(),
                                         }
                                     } else {
                                         IpcResponse::Error(
-                                            "Connect to a peer first to measure ping/latency."
-                                                .into(),
+                                            "Connect to a PC first to test latency.".into(),
                                         )
                                     };
                                     let _ = conn.send(&resp).await;
@@ -1204,8 +1203,7 @@ fn spawn_local_ipc_server(
                                     }
                                     let _ = conn
                                         .send(&IpcResponse::Ok {
-                                            message: "Reclaimed mouse & keyboard focus on This PC."
-                                                .into(),
+                                            message: "Control returned to this PC.".into(),
                                         })
                                         .await;
                                 }
@@ -1236,7 +1234,7 @@ fn spawn_local_ipc_server(
                                     };
                                     let resp = if active {
                                         IpcResponse::Error(
-                                            "Already connected to a peer; disconnect first.".into(),
+                                            "Already connected. Disconnect first.".into(),
                                         )
                                     } else {
                                         match parse_peer_endpoint(&endpoint, default_port) {
@@ -1310,7 +1308,7 @@ fn spawn_local_ipc_server(
                                             let tx = pending.decision_tx.take();
                                             if approve {
                                                 guard.connection_status =
-                                                    "Pairing approved — completing Noise session..."
+                                                    "Pairing approved, finishing connection..."
                                                         .into();
                                             } else {
                                                 guard.connection_status =
@@ -1586,7 +1584,7 @@ fn spawn_local_ipc_server(
                                     };
                                     let resp = if !stream_enabled {
                                         IpcResponse::Error(
-                                            "Window & display streaming is OFF. Enable it in Settings (or 'yestkvm stream on')."
+                                            "Streaming is off. Turn it on in Settings first."
                                                 .into(),
                                         )
                                     } else if let Some(tx) = cmd_tx {
@@ -1615,7 +1613,7 @@ fn spawn_local_ipc_server(
                                         }
                                     } else {
                                         IpcResponse::Error(
-                                            "Connect to a peer PC first before streaming a window."
+                                            "Connect to another PC first before streaming a window."
                                                 .into(),
                                         )
                                     };
@@ -1631,7 +1629,7 @@ fn spawn_local_ipc_server(
                                     };
                                     let resp = if !stream_enabled {
                                         IpcResponse::Error(
-                                            "Window & display streaming is OFF. Enable it in Settings (or 'yestkvm stream on')."
+                                            "Streaming is off. Turn it on in Settings first."
                                                 .into(),
                                         )
                                     } else if let Some(tx) = cmd_tx {
@@ -1660,7 +1658,7 @@ fn spawn_local_ipc_server(
                                         }
                                     } else {
                                         IpcResponse::Error(
-                                            "Connect to a peer PC first before extending a display."
+                                            "Connect to another PC first before extending a display."
                                                 .into(),
                                         )
                                     };
@@ -2265,7 +2263,7 @@ async fn async_main(args: DaemonArgs, shutdown_flag: Arc<AtomicBool>, shutdown: 
                         args.listen_port, args.udp_port
                     ));
                     guard.connection_status =
-                        "Port busy — another yestkvm instance may be running".into();
+                        "Port is busy. Another copy of Yest KVM may already be running.".into();
                 }
                 if !shutdown_flag.load(Ordering::Acquire) {
                     shutdown.notified().await;
@@ -2279,8 +2277,7 @@ async fn async_main(args: DaemonArgs, shutdown_flag: Arc<AtomicBool>, shutdown: 
         {
             let mut guard = ipc_state.lock().expect("ipc snapshot mutex");
             guard.standby_tx = Some(standby_tx);
-            guard.connection_status =
-                "Ready — Select a discovered PC or accept an incoming request".into();
+            guard.connection_status = "Ready. Pick a PC or accept a connection.".into();
         }
 
         let mut reconnect_backoff = Duration::from_secs(2);
@@ -2424,7 +2421,7 @@ async fn async_main(args: DaemonArgs, shutdown_flag: Arc<AtomicBool>, shutdown: 
                                 guard.pending_pairing = None;
                                 guard.last_error = Some(format!("Incoming connection failed: {err}"));
                                 guard.connection_status =
-                                    "Ready — Waiting or select a PC to connect".into();
+                                    "Ready. Waiting for a PC to connect.".into();
                                 None
                             }
                         }
@@ -2493,7 +2490,7 @@ async fn async_main(args: DaemonArgs, shutdown_flag: Arc<AtomicBool>, shutdown: 
                                         guard.pending_pairing = None;
                                         guard.last_error = Some(format!("Connect to {target_addr} failed: {err}"));
                                         guard.connection_status =
-                                            "Ready — Connection or pairing rejected".into();
+                                            "Ready. Connection or pairing was rejected.".into();
                                         None
                                     }
                                     Err(_) => {
@@ -2501,7 +2498,7 @@ async fn async_main(args: DaemonArgs, shutdown_flag: Arc<AtomicBool>, shutdown: 
                                         guard.pending_pairing = None;
                                         guard.last_error = Some(format!("Timed out waiting for {target_addr}"));
                                         guard.connection_status =
-                                            "Ready — Connection timed out".into();
+                                            "Ready. Connection timed out.".into();
                                         None
                                     }
                                 }
@@ -2638,8 +2635,7 @@ async fn async_main(args: DaemonArgs, shutdown_flag: Arc<AtomicBool>, shutdown: 
                             guard.config.p2p_enabled = false;
                             guard.p2p_connecting = false;
                             guard.last_error = Some(
-                                "Direct Wi-Fi P2P handshake failed or blocked — restored LAN session."
-                                    .into(),
+                                "Wi-Fi Direct failed or was blocked. Switched back to LAN.".into(),
                             );
                             if let Some(lan) = guard.saved_lan_addr {
                                 guard.last_connected_addr = Some(lan);
@@ -2728,8 +2724,7 @@ async fn async_main(args: DaemonArgs, shutdown_flag: Arc<AtomicBool>, shutdown: 
                         guard.p2p_connecting = false;
                         guard.p2p_remote_cap = None;
                         guard.pending_pairing = None;
-                        guard.connection_status =
-                            "Ready — Select a discovered PC or accept an incoming request".into();
+                        guard.connection_status = "Ready. Pick a PC or accept a connection.".into();
                         guard.refresh_p2p_status();
                     }
                 }

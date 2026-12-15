@@ -210,7 +210,7 @@ impl TrayHandle {
         let tray = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
             .with_menu_on_left_click(false)
-            .with_tooltip("Yest KVM — Standby (Click to Show/Hide)")
+            .with_tooltip("Yest KVM (Standby, click to show)")
             .with_icon(icon)
             .build()
             .map_err(|e| format!("build system tray icon: {e}"))?;

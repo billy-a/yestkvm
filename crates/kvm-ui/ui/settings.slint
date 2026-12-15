@@ -379,7 +379,7 @@ export component SettingsWindow inherits Window {
 
     in property <image> brand-logo;
     in property <string> version-text: "v0.1.0";
-    in property <string> status-text: "Starting Yest KVM daemon...";
+    in property <string> status-text: "Starting Yest KVM...";
     in property <string> peer-name: "Local PC";
     in property <string> local-ip-text: "Detecting LAN IP...";
     in property <string> tcp-port-text: "24800";
@@ -406,7 +406,7 @@ export component SettingsWindow inherits Window {
     in property <[LocalWindowRow]> local-stream-windows: [];
     in property <[ActiveStreamRow]> active-streams: [];
     in property <bool> vdd-installed: false;
-    in property <string> vdd-status-text: "Checking virtual displays...";
+    in property <string> vdd-status-text: "Checking displays...";
     in property <[DisplayOutputRow]> display-outputs: [];
     in-out property <int> active-tab: 0;
     in-out property <string> device-filter: "";
@@ -662,7 +662,7 @@ export component SettingsWindow inherits Window {
 
                             Text {
                                 horizontal-stretch: 1;
-                                text: "Windows Firewall profile is Public. Switch network to Private for reliable LAN discovery.";
+                                text: "Network profile is Public. Switch to Private so PCs can find each other on LAN.";
                                 color: Theme.warning;
                                 font-size: 11px;
                                 font-weight: 500;
@@ -713,7 +713,7 @@ export component SettingsWindow inherits Window {
                                     font-weight: 600;
                                 }
                                 Text {
-                                    text: "Verify this 6-digit code matches on both screens:";
+                                    text: "Check that this 6-digit code matches on both screens:";
                                     color: Theme.ink-secondary;
                                     font-size: 11px;
                                 }
@@ -857,8 +857,8 @@ export component SettingsWindow inherits Window {
                                     }
                                     Text {
                                         text: root.active-edge == ""
-                                            ? "Pick which edge enters the remote PC (return edge syncs automatically)"
-                                            : "Active edge: " + root.active-edge + " (opposite return edge synced)";
+                                            ? "Pick which edge crosses to the other PC. The return edge syncs on its own."
+                                            : "Active edge: " + root.active-edge + " (return edge synced)";
                                         color: Theme.ink-secondary;
                                         font-size: 11px;
                                         overflow: elide;
@@ -1017,7 +1017,7 @@ export component SettingsWindow inherits Window {
 
                                     Text {
                                         horizontal-stretch: 1;
-                                        text: "No nearby PCs discovered yet — open Yest KVM on your second PC or enter its LAN IP below.";
+                                        text: "No PCs found yet. Open Yest KVM on your other PC, or type its LAN IP below.";
                                         color: Theme.ink-secondary;
                                         font-size: 12px;
                                         vertical-alignment: center;
@@ -1067,7 +1067,7 @@ export component SettingsWindow inherits Window {
                                     Text {
                                         text: root.has-connected-peer
                                             ? "Session active on " + root.diag-remote-endpoint
-                                            : "Encrypted TCP " + root.tcp-port-text + " handshake · UDP " + root.udp-port-text + " fast path";
+                                            : "TCP " + root.tcp-port-text + " + UDP " + root.udp-port-text + ", encrypted";
                                         color: root.has-connected-peer ? Theme.accent : Theme.ink-secondary;
                                         font-size: 11px;
                                         overflow: elide;
@@ -1154,8 +1154,8 @@ export component SettingsWindow inherits Window {
                                 spacing: 8px;
                                 Text {
                                     text: root.active-streams.length > 0
-                                        ? root.active-streams.length + " active · F11 fullscreen · Ctrl+Alt+D exit display · Ctrl+Alt+G lock"
-                                        : (root.has-connected-peer ? "Extend a virtual display or drag a window to linked edge" : "Connect to a peer PC to start streaming");
+                                        ? root.active-streams.length + " active · F11 fullscreen · Ctrl+Alt+D close display · Ctrl+Alt+G mouse lock"
+                                        : (root.has-connected-peer ? "Extend a display or drag a window to the linked edge" : "Connect to another PC first to start streaming");
                                     color: root.active-streams.length > 0 ? Theme.accent : Theme.ink-muted;
                                     font-size: 11px;
                                     vertical-alignment: center;
@@ -1341,7 +1341,7 @@ export component SettingsWindow inherits Window {
                                         padding-left: 14px;
                                         padding-right: 14px;
                                         Text {
-                                            text: "No streamable local windows detected yet — click Refresh or open an app.";
+                                            text: "No open app windows found yet. Click Refresh or open an app.";
                                             color: Theme.ink-secondary;
                                             font-size: 12px;
                                             vertical-alignment: center;
@@ -1381,7 +1381,7 @@ export component SettingsWindow inherits Window {
                             if root.device-filter == "": Text {
                                 x: 32px;
                                 width: parent.width - 62px;
-                                text: "Filter devices by name, IP, or Peer ID...";
+                                text: "Filter by name, IP, or Peer ID...";
                                 color: Theme.ink-muted;
                                 font-size: 12px;
                                 vertical-alignment: center;
@@ -1447,7 +1447,7 @@ export component SettingsWindow inherits Window {
                                     x: 14px;
                                     width: parent.width - 28px;
                                     text: root.device-filter == ""
-                                        ? "No auto-discovered LAN peers visible right now. Ensure Yest KVM is running on both PCs."
+                                        ? "No PCs found on LAN right now. Make sure Yest KVM is open on both PCs."
                                         : "No discovered peers match '" + root.device-filter + "'.";
                                     color: Theme.ink-secondary;
                                     font-size: 12px;
@@ -1532,7 +1532,7 @@ export component SettingsWindow inherits Window {
                                     x: 14px;
                                     width: parent.width - 28px;
                                     text: root.device-filter == ""
-                                        ? "No paired PCs yet. Connect once and approve the 6-digit TOFU verification code to pin."
+                                        ? "No paired PCs yet. Connect once and approve the 6-digit code to save a PC."
                                         : "No paired devices match '" + root.device-filter + "'.";
                                     color: Theme.ink-secondary;
                                     font-size: 12px;
@@ -1652,7 +1652,7 @@ export component SettingsWindow inherits Window {
                                             font-weight: 500;
                                         }
                                         Text {
-                                            text: "Adjust remotely transmitted pointer velocity between 25% and 400%";
+                                            text: "Set cursor speed on the other PC (25% to 400%)";
                                             color: Theme.ink-secondary;
                                             font-size: 11px;
                                             overflow: elide;
@@ -1777,7 +1777,7 @@ export component SettingsWindow inherits Window {
                                         font-weight: 500;
                                     }
                                     Text {
-                                        text: "Normalizes physical pointer distance when monitors use different Windows DPI percentages";
+                                        text: "Keeps cursor movement even across monitors with different Windows DPI scales";
                                         color: Theme.ink-secondary;
                                         font-size: 11px;
                                         overflow: elide;
@@ -1824,7 +1824,7 @@ export component SettingsWindow inherits Window {
                                     horizontal-stretch: 1;
                                     spacing: 1px;
                                     Text {
-                                        text: root.p2p-active ? "Direct Wi-Fi P2P active" : (root.p2p-connecting ? "Negotiating Wi-Fi Direct link..." : "Adapter & link status");
+                                        text: root.p2p-active ? "Direct Wi-Fi P2P active" : (root.p2p-connecting ? "Connecting over Wi-Fi Direct..." : "Adapter & link status");
                                         color: Theme.ink-primary;
                                         font-size: 13px;
                                         font-weight: 500;
@@ -1863,13 +1863,13 @@ export component SettingsWindow inherits Window {
                                     horizontal-stretch: 1;
                                     spacing: 1px;
                                     Text {
-                                        text: "Enable private Wi-Fi Direct tunnel";
+                                        text: "Private Wi-Fi Direct link";
                                         color: Theme.ink-primary;
                                         font-size: 13px;
                                         font-weight: 500;
                                     }
                                     Text {
-                                        text: "Establishes a direct peer-to-peer Wi-Fi link without disconnecting your existing internet Wi-Fi";
+                                        text: "Connects both PCs directly over Wi-Fi without dropping your current internet Wi-Fi";
                                         color: Theme.ink-secondary;
                                         font-size: 11px;
                                         overflow: elide;
@@ -1922,7 +1922,7 @@ export component SettingsWindow inherits Window {
                                         font-weight: 500;
                                     }
                                     Text {
-                                        text: "Synchronize text and PNG images up to 8 MiB across connected PCs";
+                                        text: "Share copied text and PNG images up to 8 MiB between PCs";
                                         color: Theme.ink-secondary;
                                         font-size: 11px;
                                     }
@@ -1966,7 +1966,7 @@ export component SettingsWindow inherits Window {
                                         font-weight: 500;
                                     }
                                     Text {
-                                        text: "Show unified cross-PC cards & live previews on Alt+Tab; OFF keeps native OS switcher";
+                                        text: "Show windows from both PCs on Alt+Tab. Turn off to keep the normal Windows switcher.";
                                         color: Theme.ink-secondary;
                                         font-size: 11px;
                                         overflow: elide;
@@ -2013,15 +2013,15 @@ export component SettingsWindow inherits Window {
                                     horizontal-stretch: 1;
                                     spacing: 1px;
                                     Text {
-                                        text: "Enable window & extended display streaming (beta)";
+                                        text: "Window & extended display streaming (beta)";
                                         color: Theme.ink-primary;
                                         font-size: 13px;
                                         font-weight: 500;
                                     }
                                     Text {
                                         text: root.stream-capability-text != ""
-                                            ? root.stream-capability-text + " · OFF by default; enable on both PCs"
-                                            : "Hardware WGC + H.264 stream (OFF by default — enable on both PCs)";
+                                            ? root.stream-capability-text + " · Off by default, turn on on both PCs"
+                                            : "WGC + H.264 stream. Off by default, turn on on both PCs.";
                                         color: Theme.ink-secondary;
                                         font-size: 11px;
                                         overflow: elide;
@@ -2059,13 +2059,13 @@ export component SettingsWindow inherits Window {
                                     horizontal-stretch: 1;
                                     spacing: 1px;
                                     Text {
-                                        text: "Drag window to linked edge to stream";
+                                        text: "Drag window to screen edge to stream";
                                         color: root.window-streaming-enabled ? Theme.ink-primary : Theme.ink-muted;
                                         font-size: 13px;
                                         font-weight: 500;
                                     }
                                     Text {
-                                        text: "Drag any window onto a linked screen edge (50 ms) to attach and drop it on the peer PC";
+                                        text: "Hold a dragged window at a linked edge for 50 ms to drop it onto the other PC";
                                         color: Theme.ink-secondary;
                                         font-size: 11px;
                                         overflow: elide;
@@ -2105,13 +2105,13 @@ export component SettingsWindow inherits Window {
                                     alignment: center;
                                     spacing: 1px;
                                     Text {
-                                        text: "Stream quality preset";
+                                        text: "Stream quality";
                                         color: root.window-streaming-enabled ? Theme.ink-primary : Theme.ink-muted;
                                         font-size: 13px;
                                         font-weight: 500;
                                     }
                                     Text {
-                                        text: "Ctrl+Alt+G toggles FPS mouse lock · F11 toggles fullscreen · Ctrl+Alt+D exits extended display";
+                                        text: "Ctrl+Alt+G mouse lock · F11 fullscreen · Ctrl+Alt+D close extended display";
                                         color: Theme.ink-secondary;
                                         font-size: 11px;
                                         overflow: elide;
@@ -2449,7 +2449,7 @@ export component SettingsWindow inherits Window {
                                     spacing: 3px;
 
                                     if root.diag-log-lines.length == 0: Text {
-                                        text: "[--:--] Waiting for daemon diagnostic events...";
+                                        text: "[--:--] Waiting for connection events...";
                                         color: Theme.ink-muted;
                                         font-family: "Consolas";
                                         font-size: 11px;
@@ -2537,7 +2537,7 @@ export component SettingsWindow inherits Window {
                     }
 
                     Text {
-                        text: "Close [X] hides to tray · Ctrl+Alt+Backspace or 2× Scroll Lock = Panic Reclaim";
+                        text: "Close hides to tray · Ctrl+Alt+Backspace or 2x Scroll Lock to reclaim control";
                         color: Theme.ink-muted;
                         font-size: 10px;
                         vertical-alignment: center;

@@ -112,7 +112,7 @@ impl Default for UiCache {
             last_logged_profile: None,
             desired_tray: (
                 TrayStatus::Standby,
-                "Yest KVM — Standby (Click to Show/Hide)".into(),
+                "Yest KVM (Standby, click to show)".into(),
             ),
             desired_checks: (true, true, false),
             desired_p2p: (false, false),
@@ -136,10 +136,10 @@ fn push_diag_log(cache: &mut UiCache, uptime_secs: u64, line: String) {
 fn validate_connect_endpoint(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Err("Enter a peer IP address or IP:port (for example 192.168.0.137).".into());
+        return Err("Enter an IP address or IP:port, like 192.168.0.137.".into());
     }
     if trimmed.chars().any(char::is_whitespace) {
-        return Err("Endpoint address cannot contain spaces.".into());
+        return Err("Address cannot have spaces.".into());
     }
     Ok(trimmed.to_string())
 }
@@ -639,10 +639,10 @@ fn apply_setup_snapshot(
         .unwrap_or("127.0.0.1");
     let tray_tooltip = match &snap.connected_peer {
         Some(peer) => format!(
-            "Yest KVM — {} ({}, {rtt_text})",
+            "Yest KVM: {} ({}, {rtt_text})",
             d.input_state, peer.display_name
         ),
-        None => format!("Yest KVM — Standby ({primary_ip}:{})", snap.listen_port),
+        None => format!("Yest KVM: Standby ({primary_ip}:{})", snap.listen_port),
     };
     cache.desired_tray = (tray_status, tray_tooltip);
     cache.desired_checks = (
@@ -706,7 +706,7 @@ fn apply_setup_snapshot(
             };
             DisplayOutputRow {
                 monitor_id: d.monitor_id.as_str().into(),
-                title: format!("{} — {} ({})", d.monitor_id, d.adapter_name, role).into(),
+                title: format!("{} ({} · {})", d.monitor_id, d.adapter_name, role).into(),
                 detail: format!(
                     "{}x{} @ {},{} · {}% DPI",
                     d.width, d.height, d.x, d.y, d.dpi_scale
@@ -905,7 +905,7 @@ fn apply_setup_snapshot(
             push_diag_log(
                 cache,
                 d.uptime_secs,
-                "WARN Network profile is Public — set to Private for LAN pairing".into(),
+                "WARN Network profile is Public. Switch to Private for LAN pairing.".into(),
             );
         } else {
             push_diag_log(
@@ -1068,9 +1068,9 @@ async fn send_ipc_command(
                         s.set_banner_is_error(false);
                         s.set_banner_message(
                             if cfg.clipboard_enabled {
-                                "Clipboard synchronization enabled."
+                                "Shared clipboard turned on."
                             } else {
-                                "Clipboard synchronization paused."
+                                "Shared clipboard paused."
                             }
                             .into(),
                         );
@@ -1097,9 +1097,9 @@ async fn send_ipc_command(
                         s.set_banner_is_error(false);
                         s.set_banner_message(
                             if cfg.unified_alt_tab {
-                                "Unified Cross-PC Alt+Tab enabled (saved)."
+                                "Unified Alt+Tab turned on."
                             } else {
-                                "Unified Cross-PC Alt+Tab disabled — using native Windows Alt+Tab (saved)."
+                                "Unified Alt+Tab turned off. Using Windows Alt+Tab."
                             }
                             .into(),
                         );
@@ -1164,9 +1164,9 @@ async fn send_ipc_command(
                                 s.set_banner_is_error(false);
                                 s.set_banner_message(
                                     if enabled {
-                                        "Starting private Wi-Fi Direct P2P link..."
+                                        "Connecting over Wi-Fi Direct..."
                                     } else {
-                                        "Switching back to LAN connection..."
+                                        "Switching back to LAN..."
                                     }
                                     .into(),
                                 );
@@ -1235,12 +1235,16 @@ async fn send_ipc_command(
                                 s.set_banner_message(
                                     if cfg.window_streaming_enabled {
                                         format!(
-                                            "Per-window streaming ON (preset: {}, drag-to-edge: {}).",
+                                            "Streaming on (preset: {}, drag to edge: {}).",
                                             cfg.stream_quality_preset,
-                                            if cfg.drag_to_stream_enabled { "ON" } else { "OFF" }
+                                            if cfg.drag_to_stream_enabled {
+                                                "ON"
+                                            } else {
+                                                "OFF"
+                                            }
                                         )
                                     } else {
-                                        "Per-window streaming OFF (saved).".into()
+                                        "Streaming turned off.".into()
                                     }
                                     .into(),
                                 );
@@ -1427,7 +1431,7 @@ async fn send_ipc_command(
                 set_settings_banner(
                     weak_settings,
                     cache,
-                    "Connect to a peer PC first to link a screen edge.".into(),
+                    "Connect to another PC first before picking a screen edge.".into(),
                     true,
                 );
                 return;
@@ -1755,7 +1759,7 @@ fn main() {
     #[cfg(target_os = "windows")]
     win32_overlay::enable_per_monitor_dpi_awareness();
 
-    // Create SettingsWindow first so Windows treats "yestkvm — Setup & Control Center"
+    // Create SettingsWindow first so Windows treats "Yest KVM"
     // as the primary window rather than the hidden Alt+Tab overlay.
     let settings_visible = Arc::new(AtomicBool::new(!start_minimized));
     let settings = SettingsWindow::new().expect("initialize Slint SettingsWindow");
@@ -2194,7 +2198,7 @@ fn main() {
             Ok(()) => set_settings_banner(
                 &weak_s,
                 &cache_ref,
-                "Opened elevated PowerShell running official winget install VirtualDrivers.Virtual-Display-Driver.".into(),
+                "Opened elevated PowerShell to install VirtualDrivers.Virtual-Display-Driver via winget.".into(),
                 false,
             ),
             Err(err) => set_settings_banner(&weak_s, &cache_ref, err, true),
@@ -2332,7 +2336,8 @@ fn main() {
             set_settings_banner(
                 &weak_s,
                 &cache_ref,
-                "Opened Windows Network Settings — set profile to Private for LAN pairing.".into(),
+                "Opened Windows Network Settings. Switch profile to Private for LAN pairing."
+                    .into(),
                 false,
             );
         }

@@ -914,9 +914,9 @@ pub fn probe_local_stream_capabilities() -> StreamCapabilities {
     if let Some((is_hw, first)) = candidates.first() {
         let name = friendly_name_from_activate(first);
         let summary = if *is_hw {
-            format!("WGC + Hardware H.264 Ready ({name})")
+            format!("Hardware H.264 ready ({name})")
         } else {
-            format!("WGC + Software H.264 Ready ({name})")
+            format!("Software H.264 ready ({name})")
         };
         StreamCapabilities {
             supported: true,

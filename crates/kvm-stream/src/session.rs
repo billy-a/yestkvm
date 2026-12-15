@@ -445,9 +445,9 @@ impl WindowStreamReceiverHandle {
         {
             tune_video_tcp_stream(&tcp_stream);
             let viewer_title = if is_display {
-                format!("{title} — Yest KVM Extended Display [F11: Windowed | Ctrl+Alt+D: Exit]")
+                format!("{title} | Yest KVM Extended Display (F11 windowed, Ctrl+Alt+D close)")
             } else {
-                format!("{title} ({app_name}) — Yest KVM Stream [Ctrl+Alt+G: Lock]")
+                format!("{title} ({app_name}) | Yest KVM Stream (Ctrl+Alt+G lock)")
             };
             let viewer = DxgiStreamViewer::open(viewer_title, width, height, spawn_mode)?;
             let viewer_control = viewer.control_handle();
@@ -534,7 +534,7 @@ impl WindowStreamReceiverHandle {
                                 "Ctrl+Alt+G: Mouse Lock · F11: Fullscreen"
                             };
                             viewer.set_title(format!(
-                                "{title_base} — {fps_count} fps · H.264 · {lock_hint}"
+                                "{title_base} | {fps_count} fps · H.264 · {lock_hint}"
                             ));
                             fps_count = 0;
                             fps_start = Instant::now();

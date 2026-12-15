@@ -56,24 +56,24 @@ pub fn format_p2p_status_summary(
 ) -> String {
     if active {
         if let Some(ep) = active_endpoint.filter(|s| !s.is_empty()) {
-            return format!("Active P2P ({ep}) — internet Wi-Fi preserved");
+            return format!("Active P2P ({ep}), internet Wi-Fi stays connected");
         }
-        return "Active P2P Link — internet Wi-Fi preserved".into();
+        return "Active P2P link, internet Wi-Fi stays connected".into();
     }
     if connecting {
-        return "Establishing private Wi-Fi Direct P2P link...".into();
+        return "Connecting Wi-Fi Direct link...".into();
     }
     if !local.supported {
         return format!("Unavailable on This PC ({})", local.reason);
     }
     if !connected {
         return format!(
-            "This PC ready ({}) — connect to scan peer",
+            "Ready on this PC ({}). Connect over LAN first to check the other PC.",
             local.adapter_name
         );
     }
     match remote {
-        None => "Scanning peer Wi-Fi Direct capability...".into(),
+        None => "Checking if the other PC supports Wi-Fi Direct...".into(),
         Some(r) if !r.supported => format!("Unsupported on peer ({})", r.reason),
         Some(r) => format!(
             "Ready ({} <-> {})",

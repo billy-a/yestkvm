@@ -216,21 +216,21 @@ pub fn detect_vdd_status(outputs: &[DisplayOutputInfo]) -> (bool, String) {
     if known_dirs.iter().any(|p| std::path::Path::new(p).exists()) {
         return (
             true,
-            "Installed — enable Extend in Windows Display Settings".into(),
+            "Installed. Turn on Extend in Windows Display Settings.".into(),
         );
     }
     if outputs.len() > 1 {
         (
             false,
             format!(
-                "{} displays detected (install VDD to add a virtual monitor)",
+                "{} displays found. Install VDD to add a virtual monitor.",
                 outputs.len()
             ),
         )
     } else {
         (
             false,
-            "Not installed — click Install VDD for true 1-PC 2-monitor mode".into(),
+            "Not installed. Click Install VDD to add a virtual second monitor.".into(),
         )
     }
 }

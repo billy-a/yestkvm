@@ -608,7 +608,7 @@ async fn setup_center_ipc_roundtrips_state_connect_pairing_and_disconnect() {
     let mut server = IpcServer::bind(&endpoint).unwrap();
     let srv_task = tokio::spawn(async move {
         let mut conn = server.accept().await.unwrap();
-        let mut status = "Ready — Select a PC".to_string();
+        let mut status = "Ready. Pick a PC".to_string();
         let mut pending = Some(PendingPairingInfo {
             peer_id: remote_peer,
             display_name: "LAPTOP-B".into(),
@@ -680,7 +680,7 @@ async fn setup_center_ipc_roundtrips_state_connect_pairing_and_disconnect() {
                     }
                 }
                 IpcRequest::DisconnectPeer => {
-                    status = "Ready — Select a PC".into();
+                    status = "Ready. Pick a PC".into();
                     IpcResponse::Ok {
                         message: "Disconnecting active session...".into(),
                     }
