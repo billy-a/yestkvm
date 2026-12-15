@@ -368,6 +368,114 @@ component SectionHeading inherits Text {
     letter-spacing: 0.4px;
 }
 
+component WinScrollBar inherits Rectangle {
+    in property <length> maximum: 0px;
+    in property <length> page-size: 1px;
+    in-out property <length> value: 0px;
+
+    property <bool> dragging: false;
+    property <length> track-height: Math.max(0px, root.height - 4px);
+    property <length> thumb-height: root.maximum <= 0px
+        ? 0px
+        : Math.max(
+            Math.min(32px, root.track-height),
+            Math.min(
+                root.track-height,
+                root.track-height * (root.page-size / Math.max(1px, root.maximum + root.page-size))
+            )
+        );
+    property <length> track-travel: Math.max(0px, root.track-height - root.thumb-height);
+    property <float> scroll-ratio: root.maximum > 0px ? Math.clamp(-root.value / root.maximum, 0.0, 1.0) : 0.0;
+    property <length> thumb-y: 2px + root.track-travel * root.scroll-ratio;
+
+    width: 12px;
+    background: transparent;
+    visible: root.maximum > 0px;
+    clip: true;
+
+    changed maximum => {
+        if (root.value < -root.maximum) {
+            root.value = -root.maximum;
+        }
+        if (root.value > 0px) {
+            root.value = 0px;
+        }
+    }
+
+    Rectangle {
+        x: 1px;
+        y: 0px;
+        width: 10px;
+        height: parent.height;
+        border-radius: 5px;
+        background: bar-ta.has-hover || root.dragging ? Theme.scrollbar-track-hover : Theme.scrollbar-track;
+
+        animate background { duration: 120ms; easing: ease-out; }
+    }
+
+    Rectangle {
+        x: bar-ta.has-hover || root.dragging ? 2px : 3px;
+        y: root.thumb-y;
+        width: bar-ta.has-hover || root.dragging ? 8px : 6px;
+        height: root.thumb-height;
+        border-radius: self.width / 2;
+        background: root.dragging
+            ? Theme.scrollbar-thumb-active
+            : (bar-ta.has-hover ? Theme.scrollbar-thumb-hover : Theme.scrollbar-thumb);
+
+        animate x, width, background { duration: 120ms; easing: ease-out; }
+    }
+
+    bar-ta := TouchArea {
+        mouse-cursor: pointer;
+        property <length> drag-start-scroll: 0px;
+        property <length> drag-start-y: 0px;
+        property <length> drag-start-maximum: 0px;
+
+        pointer-event(ev) => {
+            if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
+                if ((self.mouse-y < root.thumb-y || self.mouse-y > root.thumb-y + root.thumb-height)
+                    && root.track-travel > 0px && root.maximum > 0px) {
+                    let target-offset = Math.max(0px, Math.min(root.track-travel, self.mouse-y - 2px - root.thumb-height / 2));
+                    root.value = -Math.max(0px, Math.min(root.maximum, root.maximum * (target-offset / root.track-travel)));
+                }
+                root.dragging = true;
+                self.drag-start-scroll = Math.max(0px, Math.min(root.maximum, -root.value));
+                self.drag-start-y = self.mouse-y;
+                self.drag-start-maximum = root.maximum;
+            } else if ((ev.kind == PointerEventKind.up && ev.button == PointerEventButton.left)
+                || ev.kind == PointerEventKind.cancel) {
+                root.dragging = false;
+            }
+        }
+
+        moved => {
+            if (self.pressed && root.dragging && root.track-travel > 0px && root.maximum > 0px) {
+                if (self.drag-start-maximum != root.maximum) {
+                    self.drag-start-scroll = Math.max(0px, Math.min(root.maximum, -root.value));
+                    self.drag-start-y = self.mouse-y;
+                    self.drag-start-maximum = root.maximum;
+                }
+                root.value = -Math.max(
+                    0px,
+                    Math.min(
+                        root.maximum,
+                        self.drag-start-scroll + (self.mouse-y - self.drag-start-y) * (root.maximum / root.track-travel)
+                    )
+                );
+            }
+        }
+
+        scroll-event(ev) => {
+            if (ev.delta-y != 0px && root.maximum > 0px) {
+                root.value = Math.max(-root.maximum, Math.min(0px, root.value + ev.delta-y));
+                return accept;
+            }
+            return reject;
+        }
+    }
+}
+
 export component SettingsWindow inherits Window {
     title: "Yest KVM";
     default-font-family: "Segoe UI Variable Text";
@@ -410,6 +518,9 @@ export component SettingsWindow inherits Window {
     in property <string> vdd-status-text: "Checking displays...";
     in property <[DisplayOutputRow]> display-outputs: [];
     in-out property <int> active-tab: 0;
+    changed active-tab => {
+        content-flick.content-y = 0px;
+    }
     in-out property <string> device-filter: "";
 
     in property <bool> has-connected-peer: false;
@@ -622,18 +733,27 @@ export component SettingsWindow inherits Window {
         // =========================================================================
         // RESPONSIVE SCROLLABLE WORKSPACE (#F4F5F6 Canvas)
         // =========================================================================
-        Flickable {
+        Rectangle {
             vertical-stretch: 1;
-            content-width: self.width;
-            content-height: workspace-col.preferred-height;
+            background: Theme.bg-canvas;
+            clip: true;
 
-            workspace-col := VerticalLayout {
+            content-flick := Flickable {
+                x: 0px;
+                y: 0px;
                 width: parent.width;
-                padding-left: 20px;
-                padding-right: 20px;
-                padding-top: 14px;
-                padding-bottom: 16px;
-                spacing: 14px;
+                height: parent.height;
+                mouse-drag-pan-enabled: false;
+                content-width: self.width;
+                content-height: workspace-col.preferred-height;
+
+                workspace-col := VerticalLayout {
+                    width: parent.width;
+                    padding-left: 20px;
+                    padding-right: 24px;
+                    padding-top: 14px;
+                    padding-bottom: 16px;
+                    spacing: 14px;
 
                 // Compact Contextual Public Firewall Warning Strip
                 if root.network-profile == "Public": Rectangle {
@@ -2539,6 +2659,17 @@ export component SettingsWindow inherits Window {
                         }
                     }
                 }
+            }
+            }
+
+            workspace-scrollbar := WinScrollBar {
+                x: parent.width - self.width - 3px;
+                y: 4px;
+                width: 12px;
+                height: Math.max(0px, parent.height - 8px);
+                maximum: Math.max(0px, content-flick.content-height - content-flick.height);
+                page-size: content-flick.height;
+                value <=> content-flick.content-y;
             }
         }
 
