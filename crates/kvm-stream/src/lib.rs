@@ -179,6 +179,19 @@ pub fn detect_vdd_status(outputs: &[DisplayOutputInfo]) -> (bool, String) {
     }
 }
 
+/// Installs Virtual Display Driver cleanly via WinGet (`--scope user`) if missing and launches
+/// VDD Control elevated via Win32 `ShellExecuteW` without spawning PowerShell.
+pub fn install_and_launch_vdd() -> Result<String, String> {
+    #[cfg(target_os = "windows")]
+    {
+        win_capture::install_and_launch_vdd()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Err("Virtual Display Driver installation is Windows-only.".into())
+    }
+}
+
 /// Probes available Windows Media Foundation / WGC streaming capabilities on this PC.
 pub fn probe_local_stream_capabilities() -> StreamCapabilities {
     #[cfg(target_os = "windows")]

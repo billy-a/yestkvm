@@ -996,38 +996,22 @@ fn handle_stream_vdd_cli(mut args: std::vec::IntoIter<String>) -> i32 {
             println!("vdd_installed: {installed}");
             println!("status: {summary}");
             println!("displays: {}", outputs.len());
-            println!("install_cmd: winget install --id=VirtualDrivers.Virtual-Display-Driver -e");
+            println!(
+                "install_cmd: winget install --id=VirtualDrivers.Virtual-Display-Driver -e --scope user"
+            );
             0
         }
         Some("install") => {
-            println!("Launching elevated Virtual Display Driver installer via official winget:");
-            println!(
-                "  winget install --id=VirtualDrivers.Virtual-Display-Driver -e --accept-package-agreements --accept-source-agreements"
-            );
-            #[cfg(windows)]
-            {
-                let ps_cmd = "Start-Process powershell -Verb RunAs -ArgumentList @('-NoExit','-Command','winget install --id=VirtualDrivers.Virtual-Display-Driver -e --accept-package-agreements --accept-source-agreements')";
-                match std::process::Command::new("powershell")
-                    .args([
-                        "-NoProfile",
-                        "-ExecutionPolicy",
-                        "Bypass",
-                        "-Command",
-                        ps_cmd,
-                    ])
-                    .spawn()
-                {
-                    Ok(_) => 0,
-                    Err(e) => {
-                        eprintln!("Failed to launch elevated installer: {e}");
-                        1
-                    }
+            println!("Installing Virtual Display Driver via WinGet (user scope)...");
+            match kvm_stream::install_and_launch_vdd() {
+                Ok(msg) => {
+                    println!("{msg}");
+                    0
                 }
-            }
-            #[cfg(not(windows))]
-            {
-                eprintln!("Virtual Display Driver install is Windows-only.");
-                1
+                Err(err) => {
+                    eprintln!("Error: {err}");
+                    1
+                }
             }
         }
         Some(other) => {

@@ -47,6 +47,7 @@ enum UiCommand {
     StartWindowStream(WindowId),
     StartDisplayStream(String),
     RefreshDisplayOutputs,
+    InstallVdd,
     StopWindowStream(Option<u64>),
     ConnectPeer(String),
     DisconnectPeer,
@@ -87,6 +88,7 @@ struct UiCache {
     desired_tray: (TrayStatus, String),
     desired_checks: (bool, bool, bool, bool),
     desired_p2p: (bool, bool),
+    vdd_install_in_flight: bool,
 }
 
 impl Default for UiCache {
@@ -117,6 +119,7 @@ impl Default for UiCache {
             ),
             desired_checks: (false, true, false, false),
             desired_p2p: (false, false),
+            vdd_install_in_flight: false,
         }
     }
 }
@@ -451,110 +454,6 @@ fn open_system_display_settings() {
             .stderr(Stdio::null())
             .creation_flags(CREATE_NO_WINDOW)
             .spawn();
-    }
-}
-
-fn build_vdd_install_script() -> &'static str {
-    r#"$id = 'VirtualDrivers.Virtual-Display-Driver'
-$wingetRoot = Join-Path $env:LOCALAPPDATA 'Microsoft\WinGet\Packages'
-$fallbackDir = Join-Path $env:LOCALAPPDATA 'YestKVM\VDD-Control'
-
-function Find-VddControlExe {
-    $roots = @()
-    if (Test-Path $wingetRoot) {
-        $roots += Get-ChildItem -Path $wingetRoot -Directory -Filter 'VirtualDrivers.Virtual-Display-Driver*' -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName }
-    }
-    if (Test-Path $fallbackDir) {
-        $roots += $fallbackDir
-    }
-    foreach ($dir in $roots) {
-        $exes = Get-ChildItem -Path $dir -Recurse -Filter '*.exe' -File -ErrorAction SilentlyContinue
-        $preferred = $exes | Where-Object { $_.Name -like '*VDD*Control*' } | Select-Object -First 1
-        if ($preferred) { return $preferred }
-        $other = $exes | Where-Object {
-            $n = $_.Name.ToLowerInvariant()
-            -not ($n.StartsWith('devcon') -or $n.StartsWith('nefcon') -or $n.StartsWith('unins'))
-        } | Select-Object -First 1
-        if ($other) { return $other }
-    }
-    return $null
-}
-
-$exe = Find-VddControlExe
-if (-not $exe) {
-    $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-    $wingetCmd = Get-Command winget.exe -ErrorAction SilentlyContinue
-    if ($wingetCmd -and -not $isAdmin) {
-        Write-Host 'Installing Virtual Display Driver via winget (user scope)...' -ForegroundColor Cyan
-        & $wingetCmd.Source install --id=$id -e --scope user --accept-package-agreements --accept-source-agreements
-        $code = $LASTEXITCODE
-        if ($code -ne 0 -and $code -ne -1978335189) {
-            Write-Host ('winget exited with code ' + $code + '; trying direct GitHub release download...') -ForegroundColor Yellow
-        }
-    } elseif ($isAdmin) {
-        Write-Host 'Running in elevated context; skipping user-scope winget and downloading VDD Control release...' -ForegroundColor Yellow
-    }
-
-    $exe = Find-VddControlExe
-    if (-not $exe) {
-        try {
-            [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
-            Write-Host 'Fetching latest Virtual Display Driver release from GitHub...' -ForegroundColor Cyan
-            $release = Invoke-RestMethod -Uri 'https://api.github.com/repos/VirtualDrivers/Virtual-Display-Driver/releases/latest' -Headers @{ 'User-Agent' = 'YestKVM' } -UseBasicParsing
-            $asset = $release.assets | Where-Object { $_.name -like 'VDD.Control*.zip' } | Select-Object -First 1
-            if (-not $asset) {
-                $asset = $release.assets | Where-Object { $_.name -like '*.zip' } | Select-Object -First 1
-            }
-            if ($asset) {
-                $zipPath = Join-Path $env:TEMP ('yestkvm_' + $asset.name)
-                if (-not (Test-Path $fallbackDir)) {
-                    New-Item -ItemType Directory -Path $fallbackDir -Force | Out-Null
-                }
-                Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $zipPath -Headers @{ 'User-Agent' = 'YestKVM' } -UseBasicParsing
-                Expand-Archive -Path $zipPath -DestinationPath $fallbackDir -Force
-                Remove-Item -Path $zipPath -Force -ErrorAction SilentlyContinue
-            }
-        } catch {
-            Write-Host ('GitHub release download failed: ' + $_.Exception.Message) -ForegroundColor Yellow
-        }
-        $exe = Find-VddControlExe
-    }
-}
-
-if ($exe) {
-    Write-Host ('Opening ' + $exe.Name + '...') -ForegroundColor Cyan
-    Start-Process -FilePath $exe.FullName -WorkingDirectory $exe.DirectoryName -Verb RunAs
-    Write-Host ''
-    Write-Host 'VDD Control opened. Click Install Driver inside VDD Control, turn on Extend in Windows Display Settings, then click Refresh in Yest KVM.' -ForegroundColor Green
-} else {
-    Write-Host ''
-    Write-Host 'Could not install VDD automatically. Download VDD Control manually from https://github.com/VirtualDrivers/Virtual-Display-Driver/releases' -ForegroundColor Red
-}"#
-}
-
-fn launch_vdd_installer() -> Result<(), String> {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
-        let ps_cmd = build_vdd_install_script();
-        Command::new("powershell")
-            .args([
-                "-NoProfile",
-                "-NoExit",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-Command",
-                ps_cmd,
-            ])
-            .creation_flags(CREATE_NEW_CONSOLE)
-            .spawn()
-            .map_err(|e| format!("launch VDD installer: {e}"))?;
-        Ok(())
-    }
-    #[cfg(not(windows))]
-    {
-        Err("Virtual Display Driver installation is Windows-only.".into())
     }
 }
 
@@ -1415,6 +1314,40 @@ async fn send_ipc_command(
                     }
                     _ => {}
                 }
+            }
+        }
+        UiCommand::InstallVdd => {
+            let res = tokio::task::spawn_blocking(kvm_stream::install_and_launch_vdd).await;
+            if let Ok(mut guard) = cache.lock() {
+                guard.vdd_install_in_flight = false;
+            }
+            match res {
+                Ok(Ok(msg)) => {
+                    if let Ok(mut client) = IpcClient::connect(DEFAULT_IPC_ENDPOINT).await {
+                        let _ = client.request(&IpcRequest::RefreshDisplayOutputs).await;
+                        if let Ok(IpcResponse::SetupState(snap)) =
+                            client.request(&IpcRequest::GetSetupState).await
+                        {
+                            let weak_s = weak_settings.clone();
+                            let cache_ref = Arc::clone(cache);
+                            let vis_ref = Arc::clone(settings_visible);
+                            let _ = slint::invoke_from_event_loop(move || {
+                                if let Some(s) = weak_s.upgrade() {
+                                    let mut guard = cache_ref.lock().expect("ui cache mutex");
+                                    apply_setup_snapshot(&s, &snap, &mut guard, &vis_ref);
+                                }
+                            });
+                        }
+                    }
+                    set_settings_banner(weak_settings, cache, msg, false);
+                }
+                Ok(Err(err)) => set_settings_banner(weak_settings, cache, err, true),
+                Err(err) => set_settings_banner(
+                    weak_settings,
+                    cache,
+                    format!("VDD installer task failed: {err}"),
+                    true,
+                ),
             }
         }
         UiCommand::StopWindowStream(stream_id) => {
@@ -2314,16 +2247,35 @@ fn main() {
     });
 
     settings.on_install_vdd({
+        let tx = cmd_tx.clone();
         let weak_s = settings.as_weak();
         let cache_ref = Arc::clone(&cache);
-        move || match launch_vdd_installer() {
-            Ok(()) => set_settings_banner(
+        move || {
+            let already_running = {
+                let mut guard = cache_ref.lock().expect("ui cache mutex");
+                if guard.vdd_install_in_flight {
+                    true
+                } else {
+                    guard.vdd_install_in_flight = true;
+                    false
+                }
+            };
+            if already_running {
+                set_settings_banner(
+                    &weak_s,
+                    &cache_ref,
+                    "VDD installation is already running...".into(),
+                    false,
+                );
+                return;
+            }
+            set_settings_banner(
                 &weak_s,
                 &cache_ref,
-                "Opened PowerShell to install Virtual Display Driver (VDD Control).".into(),
+                "Installing Virtual Display Driver via WinGet...".into(),
                 false,
-            ),
-            Err(err) => set_settings_banner(&weak_s, &cache_ref, err, true),
+            );
+            let _ = tx.send(UiCommand::InstallVdd);
         }
     });
 
@@ -2862,17 +2814,5 @@ mod tests {
             LaunchMode::Version
         );
         assert_eq!(classify_launch_mode(&["--check".into()]), LaunchMode::Check);
-    }
-
-    #[test]
-    fn vdd_install_script_avoids_elevated_winget_and_has_github_fallback() {
-        let script = build_vdd_install_script();
-        assert!(script.contains("--scope user"));
-        assert!(!script.contains("Start-Process powershell -Verb RunAs"));
-        assert!(script.contains("$LASTEXITCODE"));
-        assert!(script.contains(
-            "https://api.github.com/repos/VirtualDrivers/Virtual-Display-Driver/releases/latest"
-        ));
-        assert!(!script.contains("Done. Enable Extend"));
     }
 }

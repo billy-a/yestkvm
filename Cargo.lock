@@ -2979,6 +2979,7 @@ dependencies = [
  "kvm-core",
  "kvm-daemon",
  "kvm-ipc",
+ "kvm-stream",
  "png",
  "raw-window-handle",
  "slint",
