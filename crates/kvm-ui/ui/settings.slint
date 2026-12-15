@@ -388,8 +388,9 @@ export component SettingsWindow inherits Window {
     in property <string> network-profile: "Unknown";
     in property <string> ports-text: "TCP 24800 / UDP 24801";
     in-out property <bool> clipboard-enabled: true;
-    in-out property <bool> unified-alt-tab: true;
+    in-out property <bool> unified-alt-tab: false;
     in-out property <bool> dpi-scaling-enabled: false;
+    in-out property <bool> cursor-locked: false;
     in-out property <int> mouse-sensitivity-pct: 100;
     in-out property <string> sensitivity-input-text: "100";
     in property <bool> p2p-local-supported: false;
@@ -446,6 +447,7 @@ export component SettingsWindow inherits Window {
     callback toggle-unified-alt-tab(bool);
     callback set-mouse-scale(bool, int);
     callback set-mouse-scale-text(bool, string);
+    callback toggle-cursor-locked(bool);
     callback toggle-direct-p2p(bool);
     callback scan-direct-link();
     callback set-window-streaming(bool, bool, string);
@@ -1793,6 +1795,46 @@ export component SettingsWindow inherits Window {
                                     }
                                 }
                             }
+
+                            Rectangle {
+                                height: 1px;
+                                background: Theme.border-subtle;
+                            }
+
+                            // Row 3: Lock Cursor to Local PC
+                            HorizontalLayout {
+                                padding-left: 14px;
+                                padding-right: 14px;
+                                padding-top: 10px;
+                                padding-bottom: 10px;
+                                spacing: 12px;
+
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: 1px;
+                                    Text {
+                                        text: "Lock cursor to this PC";
+                                        color: Theme.ink-primary;
+                                        font-size: 13px;
+                                        font-weight: 500;
+                                    }
+                                    Text {
+                                        text: "Keep mouse and keyboard on this PC and pause screen-edge switching";
+                                        color: Theme.ink-secondary;
+                                        font-size: 11px;
+                                        overflow: elide;
+                                    }
+                                }
+
+                                WinToggle {
+                                    y: (parent.height - self.height) / 2;
+                                    checked: root.cursor-locked;
+                                    toggled => {
+                                        root.cursor-locked = !root.cursor-locked;
+                                        root.toggle-cursor-locked(root.cursor-locked);
+                                    }
+                                }
+                            }
                         }
                     }
 
@@ -1960,13 +2002,13 @@ export component SettingsWindow inherits Window {
                                     horizontal-stretch: 1;
                                     spacing: 1px;
                                     Text {
-                                        text: "Unified cross-PC Alt+Tab switcher";
+                                        text: "Unified cross-PC Alt+Tab switcher (Experimental)";
                                         color: Theme.ink-primary;
                                         font-size: 13px;
                                         font-weight: 500;
                                     }
                                     Text {
-                                        text: "Show windows from both PCs on Alt+Tab. Turn off to keep the normal Windows switcher.";
+                                        text: "Off by default so Alt+Tab stays native on the active PC. Turn on to search both PCs.";
                                         color: Theme.ink-secondary;
                                         font-size: 11px;
                                         overflow: elide;
@@ -2013,15 +2055,15 @@ export component SettingsWindow inherits Window {
                                     horizontal-stretch: 1;
                                     spacing: 1px;
                                     Text {
-                                        text: "Window & extended display streaming (beta)";
+                                        text: "Window & display streaming (Experimental)";
                                         color: Theme.ink-primary;
                                         font-size: 13px;
                                         font-weight: 500;
                                     }
                                     Text {
                                         text: root.stream-capability-text != ""
-                                            ? root.stream-capability-text + " · Off by default, turn on on both PCs"
-                                            : "WGC + H.264 stream. Off by default, turn on on both PCs.";
+                                            ? root.stream-capability-text + " · Opens remote viewer window, off by default"
+                                            : "Opens streamed apps or displays in a remote viewer window. Off by default.";
                                         color: Theme.ink-secondary;
                                         font-size: 11px;
                                         overflow: elide;
@@ -2065,7 +2107,7 @@ export component SettingsWindow inherits Window {
                                         font-weight: 500;
                                     }
                                     Text {
-                                        text: "Hold a dragged window at a linked edge for 50 ms to drop it onto the other PC";
+                                        text: "Hold a dragged window at a linked edge for 50 ms to open a remote viewer on the other PC";
                                         color: Theme.ink-secondary;
                                         font-size: 11px;
                                         overflow: elide;

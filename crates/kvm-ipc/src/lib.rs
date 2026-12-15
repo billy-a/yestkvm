@@ -99,6 +99,8 @@ pub struct DaemonConfigSummary {
     #[serde(default = "default_sensitivity_pct")]
     pub mouse_sensitivity_pct: u16,
     #[serde(default)]
+    pub cursor_locked: bool,
+    #[serde(default)]
     pub p2p_enabled: bool,
     #[serde(default)]
     pub p2p_active: bool,
@@ -190,6 +192,8 @@ pub struct SetupStateSnapshot {
     pub dpi_scaling_enabled: bool,
     #[serde(default = "default_sensitivity_pct")]
     pub mouse_sensitivity_pct: u16,
+    #[serde(default)]
+    pub cursor_locked: bool,
     pub connection_status: String,
     pub connected_peer: Option<PeerSummary>,
     pub pending_pairing: Option<PendingPairingInfo>,
@@ -251,6 +255,9 @@ pub enum IpcRequest {
     SetMouseScale {
         dpi_scaling_enabled: bool,
         sensitivity_pct: u16,
+    },
+    SetCursorLocked {
+        locked: bool,
     },
     SetDirectP2p {
         enabled: bool,
@@ -421,6 +428,7 @@ mod tests {
                 dpi_scaling_enabled: false,
                 sensitivity_pct: 75,
             },
+            IpcRequest::SetCursorLocked { locked: true },
             IpcRequest::SetDirectP2p { enabled: true },
             IpcRequest::ScanDirectLink,
             IpcRequest::SetWindowStreaming {
@@ -462,6 +470,7 @@ mod tests {
             unified_alt_tab: false,
             dpi_scaling_enabled: false,
             mouse_sensitivity_pct: 100,
+            cursor_locked: false,
             connection_status: "Ready".into(),
             connected_peer: None,
             pending_pairing: Some(PendingPairingInfo {

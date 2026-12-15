@@ -70,3 +70,44 @@ impl ModifierState {
         held
     }
 }
+
+/// Bitmask tracker of currently depressed mouse buttons (`1..=5`: Left, Right, Middle, X1, X2)
+/// to guarantee clean release across peer switches and disconnects.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct MouseButtonState(u8);
+
+impl MouseButtonState {
+    pub const fn new() -> Self {
+        Self(0)
+    }
+
+    pub fn set_pressed(&mut self, button: u8, pressed: bool) {
+        if !(1..=5).contains(&button) {
+            return;
+        }
+        let mask = 1u8 << (button - 1);
+        if pressed {
+            self.0 |= mask;
+        } else {
+            self.0 &= !mask;
+        }
+    }
+
+    pub const fn is_pressed(self, button: u8) -> bool {
+        if button < 1 || button > 5 {
+            return false;
+        }
+        (self.0 & (1u8 << (button - 1))) != 0
+    }
+
+    pub const fn any_pressed(self) -> bool {
+        self.0 != 0
+    }
+
+    /// Returns all currently held mouse button IDs (`1..=5`) in order and clears state to zero.
+    pub fn drain_all_held(&mut self) -> Vec<u8> {
+        let held = (1u8..=5).filter(|&b| self.is_pressed(b)).collect();
+        self.0 = 0;
+        held
+    }
+}

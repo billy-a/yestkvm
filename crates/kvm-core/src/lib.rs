@@ -5,7 +5,7 @@ pub mod topology;
 pub mod types;
 
 pub use coalescer::{CoalescedDelta, LockFreeDeltaCoalescer, NetworkQuality};
-pub use modifiers::{ModifierKey, ModifierState};
+pub use modifiers::{ModifierKey, ModifierState, MouseButtonState};
 pub use mru::{OverlaySessionState, UnifiedWindowAggregator};
 pub use topology::{
     DpiDeltaScaler, EdgeDetector, EdgeTransition, MonitorLink, MonitorTopology,
@@ -57,6 +57,26 @@ mod tests {
         let released = mods.drain_all_held();
         assert_eq!(released, vec![ModifierKey::LeftAlt, ModifierKey::LeftShift]);
         assert!(!mods.any_pressed());
+    }
+
+    #[test]
+    fn mouse_button_state_tracks_and_drains_held_buttons() {
+        let mut btns = MouseButtonState::new();
+        assert!(!btns.any_pressed());
+        btns.set_pressed(1, true);
+        btns.set_pressed(4, true);
+        btns.set_pressed(9, true); // out of range ignored safely
+        assert!(btns.is_pressed(1));
+        assert!(btns.is_pressed(4));
+        assert!(!btns.is_pressed(2));
+        assert!(!btns.is_pressed(9));
+        assert!(btns.any_pressed());
+
+        btns.set_pressed(1, false);
+        assert!(!btns.is_pressed(1));
+        assert_eq!(btns.drain_all_held(), vec![4]);
+        assert!(!btns.any_pressed());
+        assert!(btns.drain_all_held().is_empty());
     }
 
     #[test]

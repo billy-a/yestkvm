@@ -13,7 +13,7 @@ use kvm_ipc::{
     DaemonConfigSummary, DiagnosticsSnapshot, DiscoveredPeerItem, IpcClient, IpcRequest,
     IpcResponse, IpcServer, PeerMonitorItem, PendingPairingInfo, SetupStateSnapshot,
 };
-use kvm_proto::{HybridConfig, HybridListener, HybridSession, PeerAuthPolicy};
+use kvm_proto::{HybridConfig, HybridListener, HybridSession, PeerAuthPolicy, TransportSession};
 use kvm_window_mgr::macos_logic::{
     MACOS_ELECTRON_MAX_ATTEMPTS, MacosAttemptResult, MacosElectronRetryPolicy, MacosFocusOutcome,
     MacosPermissions, MacosShortcutMode, SecureInputDecision, evaluate_secure_input,
@@ -125,6 +125,10 @@ impl WindowManager for SharedWindowMgr {
 
     fn cursor_pos(&self) -> Option<(i32, i32)> {
         self.0.cursor_pos()
+    }
+
+    fn any_mouse_button_held(&self) -> bool {
+        self.0.any_mouse_button_held()
     }
 }
 
@@ -398,6 +402,7 @@ async fn local_ipc_serves_config_monitors_clipboard_and_manual_peer_roundtrip() 
                     network_profile: "Private".into(),
                     dpi_scaling_enabled: false,
                     mouse_sensitivity_pct: 100,
+                    cursor_locked: false,
                     p2p_enabled: false,
                     p2p_active: false,
                     window_streaming_enabled: false,
@@ -415,6 +420,7 @@ async fn local_ipc_serves_config_monitors_clipboard_and_manual_peer_roundtrip() 
                         network_profile: "Private".into(),
                         dpi_scaling_enabled: false,
                         mouse_sensitivity_pct: 100,
+                        cursor_locked: false,
                         p2p_enabled: false,
                         p2p_active: false,
                         window_streaming_enabled: false,
@@ -631,6 +637,7 @@ async fn setup_center_ipc_roundtrips_state_connect_pairing_and_disconnect() {
                         unified_alt_tab: false,
                         dpi_scaling_enabled: false,
                         mouse_sensitivity_pct: 100,
+                        cursor_locked: false,
                         connection_status: status.clone(),
                         connected_peer: None,
                         pending_pairing: pending.clone(),
@@ -879,4 +886,297 @@ async fn reciprocal_edge_sync_return_edge_and_ping_rtt_work_over_loopback() {
     coord_a.focus_window_via_ipc(id_a, WindowId(10));
     assert!(!coord_a.is_forwarding_active());
     assert!(!coord_a.edge_detector_mut().is_armed());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn held_mouse_button_blocks_accidental_edge_switch_and_releases_on_disconnect() {
+    use kvm_input_capture::{CaptureConfig, CaptureError, CapturedInputEvent, InputCapture};
+
+    struct ChannelCapture {
+        rx: Option<flume::Receiver<CapturedInputEvent>>,
+    }
+
+    impl InputCapture for ChannelCapture {
+        fn start(
+            &mut self,
+            _config: CaptureConfig,
+            _coalescer: Arc<kvm_core::LockFreeDeltaCoalescer>,
+        ) -> Result<flume::Receiver<CapturedInputEvent>, CaptureError> {
+            Ok(self.rx.take().unwrap())
+        }
+        fn set_forwarding_active(&mut self, _active: bool) {}
+        fn set_overlay_active(&mut self, _active: bool) {}
+        fn stop(&mut self) -> Result<(), CaptureError> {
+            Ok(())
+        }
+    }
+
+    let (id_a, sess_a, id_b, sess_b) = make_paired_sessions().await;
+    let wm_a = Arc::new(MockWindowManager::default());
+    let wm_b = Arc::new(MockWindowManager::default());
+    let emitted_b = Arc::new(Mutex::new(Vec::<EmulatedInputEvent>::new()));
+
+    let (cap_tx_a, cap_rx_a) = flume::unbounded();
+    let mut coord_a = SessionCoordinator::start_full(
+        Arc::clone(&sess_a),
+        id_a,
+        Box::new(ChannelCapture { rx: Some(cap_rx_a) }),
+        Box::new(SharedEmu(Arc::new(Mutex::new(Vec::new())))),
+        Box::new(SharedWindowMgr(Arc::clone(&wm_a))),
+        Box::new(MockClipboardProvider::default()),
+        None,
+        NetworkQuality::Ethernet,
+        false,
+        true,
+    )
+    .unwrap();
+    let mut coord_b = SessionCoordinator::start_full(
+        Arc::clone(&sess_b),
+        id_b,
+        Box::new(MockInputCapture::new()),
+        Box::new(SharedEmu(Arc::clone(&emitted_b))),
+        Box::new(SharedWindowMgr(Arc::clone(&wm_b))),
+        Box::new(MockClipboardProvider::default()),
+        None,
+        NetworkQuality::Ethernet,
+        false,
+        true,
+    )
+    .unwrap();
+    coord_b.set_return_grace(Duration::ZERO);
+
+    let mon_a = MonitorRect {
+        id: "M1".into(),
+        x: 0,
+        y: 0,
+        width: 1920,
+        height: 1080,
+        dpi_scale: DpiScale(100),
+    };
+    let mon_b = MonitorRect {
+        id: "M2".into(),
+        x: 0,
+        y: 0,
+        width: 1920,
+        height: 1080,
+        dpi_scale: DpiScale(100),
+    };
+    coord_a
+        .topology_mut()
+        .set_peer_monitors(id_a, vec![mon_a.clone()]);
+    coord_a
+        .topology_mut()
+        .set_peer_monitors(id_b, vec![mon_b.clone()]);
+    coord_b.topology_mut().set_peer_monitors(id_a, vec![mon_a]);
+    coord_b.topology_mut().set_peer_monitors(id_b, vec![mon_b]);
+    coord_a.set_monitor_link_and_sync(MonitorLink {
+        source_peer: id_a,
+        source_monitor_id: "M1".into(),
+        source_edge: ScreenEdge::Right,
+        target_peer: id_b,
+        target_monitor_id: "M2".into(),
+    });
+    for _ in 0..10 {
+        let _ = tokio::time::timeout(Duration::from_millis(20), coord_a.step()).await;
+        let _ = tokio::time::timeout(Duration::from_millis(20), coord_b.step()).await;
+        if coord_b.topology().links().len() >= 2 {
+            break;
+        }
+    }
+
+    // (a) Held physical mouse button must prevent accidental transition across edge.
+    wm_a.set_mouse_button_held(true);
+    assert!(coord_a.process_local_cursor_pos(1919, 540).is_none());
+    assert!(!coord_a.is_forwarding_active());
+
+    // (b) Releasing mouse button allows clean transition.
+    wm_a.set_mouse_button_held(false);
+    assert!(coord_a.process_local_cursor_pos(1919, 540).is_some());
+    assert!(coord_a.is_forwarding_active());
+
+    // (c) Forward held MouseButton 1 press to peer B.
+    cap_tx_a
+        .send(CapturedInputEvent::MouseButton {
+            button: 1,
+            pressed: true,
+        })
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+    while tokio::time::Instant::now() < deadline {
+        let _ = tokio::time::timeout(Duration::from_millis(20), coord_a.step()).await;
+        let _ = tokio::time::timeout(Duration::from_millis(20), coord_b.step()).await;
+        if emitted_b
+            .lock()
+            .unwrap()
+            .contains(&EmulatedInputEvent::MouseButton {
+                button: 1,
+                pressed: true,
+            })
+        {
+            break;
+        }
+    }
+    assert!(coord_b.is_remote_controlling_us());
+
+    // (d) Held inbound mouse button on B must block accidental return-edge trigger mid-drag.
+    wm_b.set_cursor_pos(Some((0, 540)));
+    coord_a.coalescer().push_delta(-10, 0);
+    for _ in 0..6 {
+        let _ = tokio::time::timeout(Duration::from_millis(20), coord_a.step()).await;
+        let _ = tokio::time::timeout(Duration::from_millis(20), coord_b.step()).await;
+    }
+    assert!(
+        coord_b.is_remote_controlling_us(),
+        "return edge must not fire while mouse button is held"
+    );
+
+    // Forcing forwarding off on A sends Button 1 release + ScreenEdgeLeave cleanly.
+    coord_a.set_forwarding_active(false);
+    let rel_deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+    while tokio::time::Instant::now() < rel_deadline {
+        let _ = tokio::time::timeout(Duration::from_millis(20), coord_a.step()).await;
+        let _ = tokio::time::timeout(Duration::from_millis(20), coord_b.step()).await;
+        if !coord_b.is_remote_controlling_us()
+            && emitted_b
+                .lock()
+                .unwrap()
+                .contains(&EmulatedInputEvent::MouseButton {
+                    button: 1,
+                    pressed: false,
+                })
+        {
+            break;
+        }
+    }
+    assert!(!coord_b.is_remote_controlling_us());
+    assert!(
+        emitted_b
+            .lock()
+            .unwrap()
+            .contains(&EmulatedInputEvent::MouseButton {
+                button: 1,
+                pressed: false,
+            })
+    );
+
+    // Dropping SessionCoordinator while inbound Button 2 is held also releases Button 2 locally.
+    sess_a
+        .send_control(kvm_proto::ControlMessage::MouseButton {
+            button: 2,
+            pressed: true,
+        })
+        .unwrap();
+    let d2 = tokio::time::Instant::now() + Duration::from_secs(1);
+    while tokio::time::Instant::now() < d2 {
+        let _ = tokio::time::timeout(Duration::from_millis(20), coord_b.step()).await;
+        if emitted_b
+            .lock()
+            .unwrap()
+            .contains(&EmulatedInputEvent::MouseButton {
+                button: 2,
+                pressed: true,
+            })
+        {
+            break;
+        }
+    }
+    drop(coord_b);
+    assert!(
+        emitted_b
+            .lock()
+            .unwrap()
+            .contains(&EmulatedInputEvent::MouseButton {
+                button: 2,
+                pressed: false,
+            })
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cursor_lock_pauses_edge_transitions_until_unlocked() {
+    let (id_a, sess_a, id_b, sess_b) = make_paired_sessions().await;
+    let mut coord_a = SessionCoordinator::start_full(
+        Arc::clone(&sess_a),
+        id_a,
+        Box::new(MockInputCapture::new()),
+        Box::new(SharedEmu(Arc::new(Mutex::new(Vec::new())))),
+        Box::new(MockWindowManager::default()),
+        Box::new(MockClipboardProvider::default()),
+        None,
+        NetworkQuality::Ethernet,
+        false,
+        true,
+    )
+    .unwrap();
+    let mut coord_b = SessionCoordinator::start_full(
+        Arc::clone(&sess_b),
+        id_b,
+        Box::new(MockInputCapture::new()),
+        Box::new(SharedEmu(Arc::new(Mutex::new(Vec::new())))),
+        Box::new(MockWindowManager::default()),
+        Box::new(MockClipboardProvider::default()),
+        None,
+        NetworkQuality::Ethernet,
+        false,
+        true,
+    )
+    .unwrap();
+
+    coord_a.topology_mut().set_peer_monitors(
+        id_a,
+        vec![MonitorRect {
+            id: "M1".into(),
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            dpi_scale: DpiScale(100),
+        }],
+    );
+    coord_a.topology_mut().set_peer_monitors(
+        id_b,
+        vec![MonitorRect {
+            id: "M2".into(),
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            dpi_scale: DpiScale(100),
+        }],
+    );
+    coord_a.add_monitor_link(MonitorLink {
+        source_peer: id_a,
+        source_monitor_id: "M1".into(),
+        source_edge: ScreenEdge::Right,
+        target_peer: id_b,
+        target_monitor_id: "M2".into(),
+    });
+
+    coord_a.set_cursor_locked(true);
+    assert!(coord_a.is_cursor_locked());
+    assert_eq!(
+        coord_a.diagnostics_snapshot("Target").input_state,
+        "Local PC (Cursor Locked)"
+    );
+    assert!(coord_a.process_local_cursor_pos(1919, 540).is_none());
+    assert!(!coord_a.is_forwarding_active());
+
+    coord_a.set_cursor_locked(false);
+    assert!(!coord_a.is_cursor_locked());
+    assert!(coord_a.process_local_cursor_pos(1919, 540).is_some());
+    assert!(coord_a.is_forwarding_active());
+    let d1 = tokio::time::Instant::now() + Duration::from_secs(1);
+    while tokio::time::Instant::now() < d1 && !coord_b.is_remote_controlling_us() {
+        let _ = tokio::time::timeout(Duration::from_millis(20), coord_b.step()).await;
+    }
+    assert!(coord_b.is_remote_controlling_us());
+
+    // Enabling cursor lock while controlling remote PC leaves remote cleanly.
+    coord_a.set_cursor_locked(true);
+    assert!(!coord_a.is_forwarding_active());
+    let d2 = tokio::time::Instant::now() + Duration::from_secs(1);
+    while tokio::time::Instant::now() < d2 && coord_b.is_remote_controlling_us() {
+        let _ = tokio::time::timeout(Duration::from_millis(20), coord_b.step()).await;
+    }
+    assert!(!coord_b.is_remote_controlling_us());
 }

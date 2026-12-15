@@ -2,8 +2,8 @@ use crate::clipboard::{ClipboardProvider, ClipboardSyncEngine, MockClipboardProv
 use crate::window_sync::UnifiedSwitcherEngine;
 use kvm_core::{
     DpiDeltaScaler, DpiScale, EdgeDetector, EdgeTransition, LockFreeDeltaCoalescer, ModifierKey,
-    ModifierState, MonitorLink, MonitorRect, MonitorTopology, NetworkQuality, PeerId, ScreenEdge,
-    StreamInputEvent, StreamTarget, WindowId,
+    ModifierState, MonitorLink, MonitorRect, MonitorTopology, MouseButtonState, NetworkQuality,
+    PeerId, ScreenEdge, StreamInputEvent, StreamTarget, WindowId,
 };
 use kvm_input_capture::logic::vk_to_modifier;
 use kvm_input_capture::{CaptureConfig, CapturedInputEvent, InputCapture};
@@ -41,7 +41,10 @@ pub struct SessionCoordinator {
     overlay_tx: Option<flume::Sender<OverlayIpcEvent>>,
     outbound_modifiers: ModifierState,
     inbound_modifiers: ModifierState,
+    outbound_mouse_buttons: MouseButtonState,
+    inbound_mouse_buttons: MouseButtonState,
     forwarding_active: bool,
+    cursor_locked: bool,
     remote_controlling_us: bool,
     entered_at: Option<Instant>,
     last_input_activity: Instant,
@@ -146,7 +149,10 @@ impl SessionCoordinator {
             overlay_tx,
             outbound_modifiers: ModifierState::new(),
             inbound_modifiers: ModifierState::new(),
+            outbound_mouse_buttons: MouseButtonState::new(),
+            inbound_mouse_buttons: MouseButtonState::new(),
             forwarding_active: initial_forwarding,
+            cursor_locked: false,
             remote_controlling_us: false,
             entered_at: None,
             last_input_activity: Instant::now(),
@@ -188,12 +194,29 @@ impl SessionCoordinator {
     fn maybe_exit_viewer_fullscreen_for_local_window(&self, window_id: WindowId) {
         if let Some(tx) = &self.exit_fullscreen_tx {
             let is_viewer = self.switcher.find_local_window(window_id).is_some_and(|w| {
-                w.title.contains("Yest KVM Extended Display") || w.title.contains("Yest KVM Stream")
+                w.title.contains("Yest KVM Remote Display Viewer")
+                    || w.title.contains("Yest KVM Streamed Window")
+                    || w.title.contains("Yest KVM Extended Display")
+                    || w.title.contains("Yest KVM Stream")
             });
             if !is_viewer {
                 let _ = tx.try_send(());
             }
         }
+    }
+
+    pub fn set_cursor_locked(&mut self, locked: bool) {
+        self.cursor_locked = locked;
+        if locked {
+            self.drag_edge_since = None;
+            if self.forwarding_active {
+                self.set_forwarding_active(false);
+            }
+        }
+    }
+
+    pub const fn is_cursor_locked(&self) -> bool {
+        self.cursor_locked
     }
 
     pub fn set_extended_display_active(&mut self, active: bool) {
@@ -369,6 +392,8 @@ impl SessionCoordinator {
             format!("Controlling {remote_peer_name}")
         } else if self.remote_controlling_us {
             format!("Controlled by {remote_peer_name}")
+        } else if self.cursor_locked {
+            "Local PC (Cursor Locked)".into()
         } else {
             "Local PC".into()
         };
@@ -494,7 +519,7 @@ impl SessionCoordinator {
         cursor_x: i32,
         cursor_y: i32,
     ) -> Option<(ScreenEdge, EdgeTransition)> {
-        if self.forwarding_active || self.extended_display_active {
+        if self.forwarding_active || self.extended_display_active || self.cursor_locked {
             self.drag_edge_since = None;
             return None;
         }
@@ -548,6 +573,9 @@ impl SessionCoordinator {
             return None;
         }
         self.drag_edge_since = None;
+        if self.switcher.any_mouse_button_held() {
+            return None;
+        }
         let (edge, transition) =
             self.edge_detector
                 .check_cursor(&self.topology, local_peer, cursor_x, cursor_y)?;
@@ -661,6 +689,7 @@ impl SessionCoordinator {
                             tracing::warn!(%err, "mouse delta skipped (UIPI or desktop state)");
                         }
                         if self.remote_controlling_us
+                            && !self.inbound_mouse_buttons.any_pressed()
                             && self
                                 .entered_at
                                 .is_none_or(|t| t.elapsed() >= self.return_grace)
@@ -755,6 +784,7 @@ impl SessionCoordinator {
             CapturedInputEvent::MouseButton { button, pressed } => {
                 self.last_input_activity = Instant::now();
                 if self.forwarding_active {
+                    self.outbound_mouse_buttons.set_pressed(button, pressed);
                     let _ = self.pump.flush_now();
                     let _ = self
                         .session
@@ -899,6 +929,7 @@ impl SessionCoordinator {
             }
             ControlMessage::MouseButton { button, pressed } => {
                 self.last_input_activity = Instant::now();
+                self.inbound_mouse_buttons.set_pressed(button, pressed);
                 if button == 1
                     && !pressed
                     && let Some(tx) = &self.drag_release_tx
@@ -1179,8 +1210,18 @@ impl SessionCoordinator {
         }
     }
 
+    fn release_remote_mouse_buttons_only(&mut self) {
+        for button in self.outbound_mouse_buttons.drain_all_held() {
+            let _ = self.session.send_control(ControlMessage::MouseButton {
+                button,
+                pressed: false,
+            });
+        }
+    }
+
     fn release_remote_modifiers_and_leave(&mut self) {
         self.release_remote_modifiers_only();
+        self.release_remote_mouse_buttons_only();
         let _ = self.session.send_control(ControlMessage::ScreenEdgeLeave);
     }
 
@@ -1190,6 +1231,17 @@ impl SessionCoordinator {
             && let Err(e) = self.emulation.release_modifiers(&held)
         {
             tracing::error!("failed releasing held modifiers on disconnect: {e}");
+        }
+        for button in self.inbound_mouse_buttons.drain_all_held() {
+            if let Err(e) = self.emulation.emit(EmulatedInputEvent::MouseButton {
+                button,
+                pressed: false,
+            }) {
+                tracing::error!(
+                    button,
+                    "failed releasing held mouse button on disconnect: {e}"
+                );
+            }
         }
     }
 }

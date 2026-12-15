@@ -445,9 +445,11 @@ impl WindowStreamReceiverHandle {
         {
             tune_video_tcp_stream(&tcp_stream);
             let viewer_title = if is_display {
-                format!("{title} | Yest KVM Extended Display (F11 fullscreen, Ctrl+Alt+D close)")
+                format!(
+                    "{title} | Yest KVM Remote Display Viewer (F11 fullscreen, Ctrl+Alt+D close)"
+                )
             } else {
-                format!("{title} ({app_name}) | Yest KVM Stream (Ctrl+Alt+G lock)")
+                format!("{title} ({app_name}) | Yest KVM Streamed Window (Ctrl+Alt+G lock)")
             };
             let viewer =
                 DxgiStreamViewer::open(viewer_title, width, height, spawn_mode, is_display)?;

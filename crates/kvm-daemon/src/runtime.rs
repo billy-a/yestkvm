@@ -64,7 +64,7 @@ fn default_stream_preset() -> String {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct PersistedPrefs {
-    #[serde(default = "default_true")]
+    #[serde(default)]
     unified_alt_tab: bool,
     #[serde(default = "default_true")]
     clipboard_enabled: bool,
@@ -85,7 +85,7 @@ struct PersistedPrefs {
 impl Default for PersistedPrefs {
     fn default() -> Self {
         Self {
-            unified_alt_tab: true,
+            unified_alt_tab: false,
             clipboard_enabled: true,
             preferred_edge: None,
             dpi_scaling_enabled: false,
@@ -841,6 +841,10 @@ enum DaemonCommand {
         sensitivity_pct: u16,
         reply: oneshot::Sender<DaemonConfigSummary>,
     },
+    SetCursorLocked {
+        locked: bool,
+        reply: oneshot::Sender<DaemonConfigSummary>,
+    },
     SetMonitorLink {
         link: MonitorLink,
         reply: oneshot::Sender<()>,
@@ -1084,6 +1088,7 @@ fn build_setup_state(state: &IpcSnapshotState, store: &dyn SecretStore) -> Setup
         unified_alt_tab: state.config.unified_alt_tab,
         dpi_scaling_enabled: state.config.dpi_scaling_enabled,
         mouse_sensitivity_pct: state.config.mouse_sensitivity_pct,
+        cursor_locked: state.config.cursor_locked,
         connection_status: state.connection_status.clone(),
         connected_peer,
         pending_pairing: state.pending_pairing.as_ref().map(|p| p.info.clone()),
@@ -1413,6 +1418,30 @@ fn spawn_local_ipc_server(
                                             .send(DaemonCommand::SetMouseScale {
                                                 dpi_scaling_enabled,
                                                 sensitivity_pct: clamped,
+                                                reply: reply_tx,
+                                            })
+                                            .await
+                                            .is_ok()
+                                            && let Ok(updated) = reply_rx.await
+                                        {
+                                            let _ = conn.send(&IpcResponse::Config(updated)).await;
+                                            continue;
+                                        }
+                                    }
+                                    let _ = conn.send(&IpcResponse::Config(cfg)).await;
+                                }
+                                Ok(IpcRequest::SetCursorLocked { locked }) => {
+                                    let (cmd_tx, cfg) = {
+                                        let mut guard =
+                                            state_ref.lock().expect("ipc snapshot mutex");
+                                        guard.config.cursor_locked = locked;
+                                        (guard.cmd_tx.clone(), guard.config.clone())
+                                    };
+                                    if let Some(tx) = cmd_tx {
+                                        let (reply_tx, reply_rx) = oneshot::channel();
+                                        if tx
+                                            .send(DaemonCommand::SetCursorLocked {
+                                                locked,
                                                 reply: reply_tx,
                                             })
                                             .await
@@ -2098,6 +2127,7 @@ async fn async_main(args: DaemonArgs, shutdown_flag: Arc<AtomicBool>, shutdown: 
         network_profile: format!("{profile:?}"),
         dpi_scaling_enabled: prefs.dpi_scaling_enabled,
         mouse_sensitivity_pct: prefs.mouse_sensitivity_pct.clamp(25, 400),
+        cursor_locked: false,
         p2p_enabled: false,
         p2p_active: false,
         window_streaming_enabled: prefs.window_streaming_enabled,
@@ -2750,6 +2780,7 @@ fn sync_ipc_snapshot(
         guard.active_peer = coordinator.is_forwarding_active().then_some(remote_peer_id);
         guard.config.clipboard_enabled = coordinator.is_clipboard_enabled();
         guard.config.unified_alt_tab = coordinator.is_unified_alt_tab();
+        guard.config.cursor_locked = coordinator.is_cursor_locked();
         guard.config.window_streaming_enabled = coordinator.is_window_streaming_enabled();
         guard.config.drag_to_stream_enabled = coordinator.is_drag_to_stream_enabled();
         guard.active_streams = active_streams;
@@ -3667,6 +3698,7 @@ async fn run_active_session(
         current_unified,
         initial_dpi_scaling,
         initial_sensitivity,
+        initial_cursor_locked,
         preferred_edge,
         saved_links,
         local_p2p_cap,
@@ -3709,6 +3741,7 @@ async fn run_active_session(
             guard.config.unified_alt_tab,
             guard.config.dpi_scaling_enabled,
             guard.config.mouse_sensitivity_pct,
+            guard.config.cursor_locked,
             guard.preferred_edge,
             guard.links.clone(),
             guard.p2p_local_cap.clone(),
@@ -3744,6 +3777,7 @@ async fn run_active_session(
     coordinator.set_exit_fullscreen_tx(exit_fs_tx);
     coordinator.set_unified_alt_tab(current_unified);
     coordinator.set_mouse_scale(initial_dpi_scaling, initial_sensitivity);
+    coordinator.set_cursor_locked(initial_cursor_locked);
     coordinator.set_window_streaming_flags(initial_stream_enabled, initial_drag_to_stream);
 
     let mut video_streams = ActiveVideoStreams::new(
@@ -4456,6 +4490,19 @@ fn handle_daemon_command(
                 let mut guard = ipc_state.lock().expect("ipc snapshot mutex");
                 guard.config.dpi_scaling_enabled = coordinator.is_dpi_scaling_enabled();
                 guard.config.mouse_sensitivity_pct = coordinator.mouse_sensitivity_pct();
+                guard.config.clone()
+            };
+            let _ = reply.send(cfg);
+        }
+        DaemonCommand::SetCursorLocked { locked, reply } => {
+            coordinator.set_cursor_locked(locked);
+            let cfg = {
+                let mut guard = ipc_state.lock().expect("ipc snapshot mutex");
+                guard.config.cursor_locked = coordinator.is_cursor_locked();
+                guard.active_peer = coordinator
+                    .is_forwarding_active()
+                    .then_some(guard.connected_peer)
+                    .flatten();
                 guard.config.clone()
             };
             let _ = reply.send(cfg);

@@ -183,6 +183,11 @@ pub trait WindowManager: Send + Sync {
 
     /// Aborts any active OS drag loop on `window_id` and clamps its frame back inside its monitor work area.
     fn cancel_drag_and_clamp(&self, _window_id: WindowId) {}
+
+    /// Returns `true` when any physical mouse button (`Left`, `Right`, `Middle`, `X1`, `X2`) is pressed.
+    fn any_mouse_button_held(&self) -> bool {
+        false
+    }
 }
 
 #[cfg(test)]

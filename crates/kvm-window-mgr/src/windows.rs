@@ -35,7 +35,9 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, SetFocus, VK_LBUTTON};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, SetFocus, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON, VK_XBUTTON1, VK_XBUTTON2,
+};
 use windows::Win32::UI::Shell::{SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGetFileInfoW};
 use windows::Win32::UI::WindowsAndMessaging::{
     ASFW_ANY, AllowSetForegroundWindow, BringWindowToTop, DestroyIcon, DispatchMessageW,
@@ -585,6 +587,13 @@ impl WindowManager for WindowsWindowManager {
 
     fn cursor_pos(&self) -> Option<(i32, i32)> {
         cursor_pos()
+    }
+
+    fn any_mouse_button_held(&self) -> bool {
+        // SAFETY: Queries current asynchronous hardware/virtual state of mouse buttons safely.
+        [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2]
+            .iter()
+            .any(|vk| (unsafe { GetAsyncKeyState(i32::from(vk.0)) } & (0x8000u16 as i16)) != 0)
     }
 
     fn active_drag_window(&self) -> Option<WindowId> {

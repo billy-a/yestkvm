@@ -16,6 +16,7 @@ pub struct MockWindowManager {
     dragged_window: Mutex<Option<WindowId>>,
     monitors: Mutex<Vec<MonitorRect>>,
     cursor: Mutex<Option<(i32, i32)>>,
+    mouse_button_held: Mutex<bool>,
 }
 
 impl MockWindowManager {
@@ -31,6 +32,7 @@ impl MockWindowManager {
             dragged_window: Mutex::new(None),
             monitors: Mutex::new(Vec::new()),
             cursor: Mutex::new(None),
+            mouse_button_held: Mutex::new(false),
         }
     }
 
@@ -93,6 +95,13 @@ impl MockWindowManager {
             .foreground_window
             .lock()
             .expect("mock foreground mutex poisoned") = window_id;
+    }
+
+    pub fn set_mouse_button_held(&self, held: bool) {
+        *self
+            .mouse_button_held
+            .lock()
+            .expect("mock mouse button mutex poisoned") = held;
     }
 }
 
@@ -167,6 +176,13 @@ impl WindowManager for MockWindowManager {
 
     fn cursor_pos(&self) -> Option<(i32, i32)> {
         *self.cursor.lock().expect("mock cursor mutex poisoned")
+    }
+
+    fn any_mouse_button_held(&self) -> bool {
+        *self
+            .mouse_button_held
+            .lock()
+            .expect("mock mouse button mutex poisoned")
     }
 
     fn active_drag_window(&self) -> Option<WindowId> {

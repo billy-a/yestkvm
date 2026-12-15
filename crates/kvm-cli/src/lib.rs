@@ -20,6 +20,8 @@ pub fn is_cli_subcommand(arg: &str) -> bool {
             | "unpair"
             | "p2p"
             | "stream"
+            | "lock"
+            | "unlock"
             | "diag"
             | "help"
             | "--help"
@@ -50,8 +52,10 @@ pub fn print_help() {
     println!("    unpair <hex-id>     Remove a pinned peer from OS keystore");
     println!("    p2p <scan|on|off>   Scan or toggle Direct Wi-Fi P2P (\"net-merge\") transport");
     println!(
-        "    stream <subcmd>     Control window & extended display streaming (status|on|off|drag|list|start|stop|self-test|display|vdd)"
+        "    stream <subcmd>     Control window & display streaming (status|on|off|drag|list|start|stop|self-test|display|vdd)"
     );
+    println!("    lock                Lock mouse and keyboard to this PC");
+    println!("    unlock              Allow screen-edge switching again");
     println!("    diag                Probe live RTT/jitter, UDP/TCP stats & mouse scaling");
     println!("    --check             Verify self-check diagnostics");
     println!("    --version           Print application version");
@@ -180,6 +184,7 @@ where
                     println!("udp_port: {}", cfg.udp_port);
                     println!("clipboard_enabled: {}", cfg.clipboard_enabled);
                     println!("unified_alt_tab: {}", cfg.unified_alt_tab);
+                    println!("cursor_locked: {}", cfg.cursor_locked);
                     println!("network_profile: {}", cfg.network_profile);
                     println!(
                         "window_streaming: enabled={} drag_to_stream={} preset={}",
@@ -459,6 +464,31 @@ where
             }
         }
         Some("stream") => handle_stream_cli(args),
+        Some(cmd @ ("lock" | "unlock")) => {
+            let locked = cmd == "lock";
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("build CLI runtime");
+            match rt.block_on(query_daemon(IpcRequest::SetCursorLocked { locked })) {
+                Ok(IpcResponse::Config(cfg)) => {
+                    println!("cursor_locked: {}", cfg.cursor_locked);
+                    0
+                }
+                Ok(IpcResponse::Error(err)) => {
+                    eprintln!("Error: {err}");
+                    1
+                }
+                Ok(other) => {
+                    println!("daemon_response: {other:?}");
+                    0
+                }
+                Err(msg) => {
+                    println!("daemon: offline ({msg})");
+                    1
+                }
+            }
+        }
         Some("diag") => {
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -1016,6 +1046,8 @@ mod tests {
     fn recognizes_p2p_cli_subcommand() {
         assert!(is_cli_subcommand("p2p"));
         assert!(is_cli_subcommand("stream"));
+        assert!(is_cli_subcommand("lock"));
+        assert!(is_cli_subcommand("unlock"));
         assert!(is_cli_subcommand("diag"));
         assert!(!is_cli_subcommand("unknown-cmd"));
     }

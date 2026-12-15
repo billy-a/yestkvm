@@ -36,6 +36,7 @@ enum UiCommand {
         dpi_scaling_enabled: bool,
         sensitivity_pct: u16,
     },
+    SetCursorLocked(bool),
     SetDirectP2p(bool),
     ScanDirectLink,
     SetWindowStreaming {
@@ -84,7 +85,7 @@ struct UiCache {
     last_logged_status: Option<String>,
     last_logged_profile: Option<String>,
     desired_tray: (TrayStatus, String),
-    desired_checks: (bool, bool, bool),
+    desired_checks: (bool, bool, bool, bool),
     desired_p2p: (bool, bool),
 }
 
@@ -114,7 +115,7 @@ impl Default for UiCache {
                 TrayStatus::Standby,
                 "Yest KVM (Standby, click to show)".into(),
             ),
-            desired_checks: (true, true, false),
+            desired_checks: (false, true, false, false),
             desired_p2p: (false, false),
         }
     }
@@ -731,6 +732,7 @@ fn apply_setup_snapshot(
         snap.unified_alt_tab,
         snap.clipboard_enabled,
         snap.dpi_scaling_enabled,
+        snap.cursor_locked,
     );
     let can_p2p =
         has_peer && snap.p2p_local_supported && snap.p2p_remote_supported && !snap.p2p_connecting;
@@ -752,6 +754,7 @@ fn apply_setup_snapshot(
     s.set_clipboard_enabled(snap.clipboard_enabled);
     s.set_unified_alt_tab(snap.unified_alt_tab);
     s.set_dpi_scaling_enabled(snap.dpi_scaling_enabled);
+    s.set_cursor_locked(snap.cursor_locked);
     s.set_mouse_sensitivity_pct(i32::from(snap.mouse_sensitivity_pct));
     if cache.last_synced_sensitivity_pct != Some(snap.mouse_sensitivity_pct) {
         cache.last_synced_sensitivity_pct = Some(snap.mouse_sensitivity_pct);
@@ -1221,6 +1224,35 @@ async fn send_ipc_command(
                                 cfg.mouse_sensitivity_pct,
                                 if cfg.dpi_scaling_enabled { "ON" } else { "OFF" }
                             )
+                            .into(),
+                        );
+                    }
+                });
+            }
+        }
+        UiCommand::SetCursorLocked(locked) => {
+            if let Ok(mut client) = IpcClient::connect(DEFAULT_IPC_ENDPOINT).await
+                && let Ok(IpcResponse::Config(cfg)) = client
+                    .request(&IpcRequest::SetCursorLocked { locked })
+                    .await
+            {
+                let weak_s = weak_settings.clone();
+                let cache_ref = Arc::clone(cache);
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Ok(mut guard) = cache_ref.lock() {
+                        guard.desired_checks.3 = cfg.cursor_locked;
+                        guard.banner_expires_at =
+                            Some(std::time::Instant::now() + std::time::Duration::from_secs(4));
+                    }
+                    if let Some(s) = weak_s.upgrade() {
+                        s.set_cursor_locked(cfg.cursor_locked);
+                        s.set_banner_is_error(false);
+                        s.set_banner_message(
+                            if cfg.cursor_locked {
+                                "Cursor locked to this PC. Edge switching paused."
+                            } else {
+                                "Cursor unlocked. Edge switching resumed."
+                            }
                             .into(),
                         );
                     }
@@ -2162,6 +2194,14 @@ fn main() {
         }
     });
 
+    settings.on_toggle_cursor_locked({
+        let tx = cmd_tx.clone();
+        move |locked| {
+            let _ = tx.send(UiCommand::SetCursorLocked(locked));
+            let _ = tx.send(UiCommand::RefreshSetupState);
+        }
+    });
+
     settings.on_set_mouse_scale({
         let tx = cmd_tx.clone();
         move |dpi_scaling_enabled, sensitivity_pct| {
@@ -2521,6 +2561,7 @@ fn main() {
                         guard.desired_checks.0,
                         guard.desired_checks.1,
                         guard.desired_checks.2,
+                        guard.desired_checks.3,
                     );
                     handle.sync_p2p(guard.desired_p2p.0, guard.desired_p2p.1);
                 }
@@ -2598,6 +2639,13 @@ fn main() {
                                 dpi_scaling_enabled: enabled,
                                 sensitivity_pct,
                             });
+                            let _ = tx.send(UiCommand::RefreshSetupState);
+                        }
+                        TrayAction::SetCursorLocked(locked) => {
+                            if let Ok(mut guard) = cache_ref.lock() {
+                                guard.desired_checks.3 = locked;
+                            }
+                            let _ = tx.send(UiCommand::SetCursorLocked(locked));
                             let _ = tx.send(UiCommand::RefreshSetupState);
                         }
                         TrayAction::SetDirectP2p(enabled) => {

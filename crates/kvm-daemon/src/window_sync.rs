@@ -187,6 +187,10 @@ impl UnifiedSwitcherEngine {
         self.window_mgr.cursor_pos()
     }
 
+    pub fn any_mouse_button_held(&self) -> bool {
+        self.window_mgr.any_mouse_button_held()
+    }
+
     pub fn local_window_ids(&self) -> Vec<WindowId> {
         self.aggregator
             .peer_windows(self.local_peer_id)

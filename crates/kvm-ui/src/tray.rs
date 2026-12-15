@@ -114,6 +114,7 @@ pub enum TrayAction {
     SetUnifiedAltTab(bool),
     SetClipboard(bool),
     SetAutoDpi(bool),
+    SetCursorLocked(bool),
     SetDirectP2p(bool),
     Quit,
 }
@@ -127,10 +128,11 @@ pub struct TrayHandle {
     unified_item: CheckMenuItem,
     clipboard_item: CheckMenuItem,
     auto_dpi_item: CheckMenuItem,
+    cursor_lock_item: CheckMenuItem,
     p2p_item: CheckMenuItem,
     quit_id: MenuId,
     last_status: std::cell::Cell<TrayStatus>,
-    last_checks: std::cell::Cell<(bool, bool, bool)>,
+    last_checks: std::cell::Cell<(bool, bool, bool, bool)>,
     last_p2p: std::cell::Cell<(bool, bool)>,
 }
 
@@ -181,9 +183,10 @@ impl TrayHandle {
         let open_settings = MenuItem::new("Open Yest KVM...", true, None);
         let open_diag = MenuItem::new("Diagnostics...", true, None);
         let show_overlay = MenuItem::new("Preview Alt+Tab Switcher", true, None);
-        let unified_item = CheckMenuItem::new("Unified Alt+Tab", true, true, None);
+        let unified_item = CheckMenuItem::new("Unified Alt+Tab (Experimental)", true, false, None);
         let clipboard_item = CheckMenuItem::new("Shared Clipboard", true, true, None);
         let auto_dpi_item = CheckMenuItem::new("Auto DPI Mouse Scaling", true, false, None);
+        let cursor_lock_item = CheckMenuItem::new("Lock Cursor to This PC", true, false, None);
         let p2p_item = CheckMenuItem::new("Direct Wi-Fi P2P Link", false, false, None);
         let quit = MenuItem::new("Quit Yest KVM", true, None);
 
@@ -201,6 +204,7 @@ impl TrayHandle {
             &unified_item,
             &clipboard_item,
             &auto_dpi_item,
+            &cursor_lock_item,
             &p2p_item,
             &PredefinedMenuItem::separator(),
             &quit,
@@ -223,10 +227,11 @@ impl TrayHandle {
             unified_item,
             clipboard_item,
             auto_dpi_item,
+            cursor_lock_item,
             p2p_item,
             quit_id,
             last_status: std::cell::Cell::new(TrayStatus::Standby),
-            last_checks: std::cell::Cell::new((true, true, false)),
+            last_checks: std::cell::Cell::new((false, true, false, false)),
             last_p2p: std::cell::Cell::new((false, false)),
         })
     }
@@ -249,8 +254,14 @@ impl TrayHandle {
         unified_alt_tab: bool,
         clipboard_enabled: bool,
         dpi_scaling_enabled: bool,
+        cursor_locked: bool,
     ) {
-        let next = (unified_alt_tab, clipboard_enabled, dpi_scaling_enabled);
+        let next = (
+            unified_alt_tab,
+            clipboard_enabled,
+            dpi_scaling_enabled,
+            cursor_locked,
+        );
         if self.last_checks.get() == next {
             return;
         }
@@ -258,6 +269,7 @@ impl TrayHandle {
         self.unified_item.set_checked(unified_alt_tab);
         self.clipboard_item.set_checked(clipboard_enabled);
         self.auto_dpi_item.set_checked(dpi_scaling_enabled);
+        self.cursor_lock_item.set_checked(cursor_locked);
     }
 
     /// Enables/disables and checks the Direct P2P menu item based on dual-PC hardware support.
@@ -318,6 +330,13 @@ impl TrayHandle {
                 cur.2 = checked;
                 self.last_checks.set(cur);
                 return Some(TrayAction::SetAutoDpi(checked));
+            }
+            if event.id == *self.cursor_lock_item.id() {
+                let checked = self.cursor_lock_item.is_checked();
+                let mut cur = self.last_checks.get();
+                cur.3 = checked;
+                self.last_checks.set(cur);
+                return Some(TrayAction::SetCursorLocked(checked));
             }
             if event.id == *self.p2p_item.id() {
                 let checked = self.p2p_item.is_checked();
