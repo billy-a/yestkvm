@@ -21,6 +21,7 @@
    git tag -a v0.1.0 -m "Release v0.1.0"
    git push origin main --tags
    ```
+   A tag with a suffix, such as `v0.1.0-beta.1`, is published as a pre-release. Leave the package manifests on the last stable version.
 4. Once GitHub Actions finishes:
    - Inspect generated `SHA256SUMS.txt` on the GitHub Release page.
    - Replace `REPLACE_WITH_RELEASE_SHA256` placeholders in Scoop / WinGet / Homebrew manifests with the exact hashes from `SHA256SUMS.txt`.

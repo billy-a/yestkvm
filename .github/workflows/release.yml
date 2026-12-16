@@ -56,8 +56,9 @@ jobs:
           $ver = $env:RELEASE_VERSION
           dotnet tool install --global wix --version 4.*
           $env:PATH = "$env:USERPROFILE\.dotnet\tools;$env:PATH"
+          # MSI versions are numeric only, so drop a suffix such as -beta.1.
           wix build packaging/wix/yestkvm.wxs `
-            -d Version=$ver `
+            -d Version=$($ver.Split("-")[0]) `
             -d BinDir=target\release `
             -d RootDir=. `
             -o "dist/yestkvm-$ver-windows-x86_64.msi"
@@ -153,6 +154,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: release-files/*
+          prerelease: ${{ contains(github.ref_name, '-') }}
           body: |
             ## yestkvm ${{ github.ref_name }} (`GPL-3.0-or-later`)
 
