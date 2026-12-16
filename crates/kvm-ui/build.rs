@@ -13,8 +13,9 @@ fn main() {
 
     slint_build::compile("ui/app.slint").expect("compile Slint yestkvm UI");
 
+    // `cfg(windows)` is the machine building this; the resource is only for Windows targets.
     #[cfg(windows)]
-    {
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         let mut res = winresource::WindowsResource::new();
         res.set("ProductName", "Yest KVM");
         res.set("FileDescription", "Yest KVM - Local LAN Software KVM");

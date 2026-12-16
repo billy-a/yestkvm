@@ -5,8 +5,10 @@ use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, Predefin
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 const BRAND_LOGO_LIGHT_PNG: &[u8] = include_bytes!("../assets/yest-logo-light.png");
+#[cfg(any(target_os = "windows", test))]
 const BRAND_LOGO_LIGHT_SMALL_PNG: &[u8] = include_bytes!("../assets/yest-logo-light-32.png");
 const BRAND_LOGO_TRAY_PNG: &[u8] = include_bytes!("../assets/yest-logo-32.png");
+#[cfg(any(target_os = "windows", test))]
 const BRAND_APP_ICON_PNG: &[u8] = include_bytes!("../assets/yest-app-icon-48.png");
 
 /// Live connection state reflected by an optional status dot on the standalone Y-Bridge tray icon.
@@ -95,11 +97,13 @@ pub fn load_brand_logo_light_rgba() -> (u32, u32, Vec<u8>) {
 }
 
 /// Decodes the embedded light-background Y-Bridge titlebar icon (`32x32` RGBA8).
+#[cfg(any(target_os = "windows", test))]
 pub fn load_brand_logo_light_small_rgba() -> (u32, u32, Vec<u8>) {
     decode_embedded_png_rgba(BRAND_LOGO_LIGHT_SMALL_PNG)
 }
 
 /// Decodes the embedded Y-Bridge rounded-squircle desktop app icon (`48x48` RGBA8).
+#[cfg(any(target_os = "windows", test))]
 pub fn load_brand_app_icon_rgba() -> (u32, u32, Vec<u8>) {
     decode_embedded_png_rgba(BRAND_APP_ICON_PNG)
 }

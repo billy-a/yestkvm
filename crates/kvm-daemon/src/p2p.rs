@@ -9,6 +9,7 @@ use std::net::{IpAddr, Ipv4Addr};
 
 #[cfg(target_os = "windows")]
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+#[cfg(target_os = "windows")]
 use std::sync::{Arc, Mutex};
 #[cfg(target_os = "windows")]
 use std::time::{Duration, Instant};

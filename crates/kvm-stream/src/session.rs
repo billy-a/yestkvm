@@ -1,16 +1,22 @@
 //! High-level sender/receiver window-stream session handles and local loopback self-test.
 
 use crate::{
-    ActiveStreamStats, DisplayOutputInfo, EncodedVideoFrame, FRAME_FLAG_KEYFRAME, LatestFrameSlot,
-    StreamCodec, StreamInputEvent, StreamQualityPreset, StreamSpawnMode, StreamTarget,
-    VideoFrameCipher, WindowId, align_and_clamp_dimensions, read_encrypted_video_frame,
-    tune_video_tcp_stream, write_encrypted_video_frame,
+    ActiveStreamStats, LatestFrameSlot, StreamInputEvent, StreamQualityPreset, StreamSpawnMode,
+    StreamTarget, WindowId,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
+
+#[cfg(target_os = "windows")]
+use crate::{
+    DisplayOutputInfo, EncodedVideoFrame, FRAME_FLAG_KEYFRAME, StreamCodec, VideoFrameCipher,
+    align_and_clamp_dimensions, read_encrypted_video_frame, tune_video_tcp_stream,
+    write_encrypted_video_frame,
+};
+#[cfg(target_os = "windows")]
+use std::time::{Duration, Instant};
 
 #[cfg(target_os = "windows")]
 use crate::win_capture::{WgcWindowCapture, probe_display_outputs as win_probe_display_outputs};
@@ -46,6 +52,7 @@ struct SharedStats {
     codec_name: Arc<Mutex<String>>,
 }
 
+#[cfg(target_os = "windows")]
 impl SharedStats {
     fn new(width: u32, height: u32, codec: &str) -> Self {
         Self {
