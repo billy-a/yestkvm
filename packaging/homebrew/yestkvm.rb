@@ -2,10 +2,10 @@ cask "yestkvm" do
   version "0.1.0"
   sha256 "REPLACE_WITH_RELEASE_SHA256"
 
-  url "https://github.com/yestkvm/yestkvm/releases/download/v#{version}/yestkvm-#{version}-macos-arm64.tar.gz"
+  url "https://github.com/billy-a/yestkvm/releases/download/v#{version}/yestkvm-#{version}-macos-arm64.tar.gz"
   name "yestkvm"
   desc "Local-first open-source Rust Software KVM with Cross-PC Unified Alt+Tab"
-  homepage "https://github.com/yestkvm/yestkvm"
+  homepage "https://github.com/billy-a/yestkvm"
 
   depends_on macos: ">= :ventura"
 

@@ -1,0 +1,36 @@
+# Changelog
+
+Release notes are taken from the section that matches the tag, so add one before tagging.
+
+## [0.1.0-beta.2]
+
+Use the same version on both PCs. A PC on beta.1 disconnects when it receives a cursor from beta.2.
+
+### Added
+- **Streamed apps show their own cursor.** The pointer changes to text, hand, loading, resize or the app's
+  custom cursor, as it does on the PC that runs the app.
+- **A taskbar button for each streamed app**, with the app's icon in the corner of the Yest KVM logo.
+
+### Known limits
+- The cursor and the icons have been tested on one PC, not yet between two.
+
+## [0.1.0-beta.1]
+
+First public beta for Windows.
+
+### Added
+- **Use an app from the other PC.** Turn on *Window & display streaming* on both PCs, then drag a window to the
+  linked screen edge. It opens on the other PC as its own window and keeps running where it was. Close that window,
+  or drag it back, and the app returns. This is experimental and off by default.
+- **Virtual monitor for sent apps**, so an app you send leaves your screen. It needs the
+  [Virtual Display Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver), which Settings can install.
+
+### Fixed
+- **Dragging an app works from both PCs.** It was ignored while the mouse of the other PC was in use.
+- **Dragging is more reliable.** The left button could stay pressed after an app moved over, and resizing a window
+  by its border counted as a drag.
+- **Unified Alt+Tab lists a streamed app once** instead of twice.
+
+### Known limits
+- Dragging between two PCs has only been tested with simulated windows.
+- At most 4 apps at once. Apps running as administrator cannot be moved.

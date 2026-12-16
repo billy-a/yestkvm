@@ -16,13 +16,14 @@
    - [`packaging/scoop/yestkvm.json`](../packaging/scoop/yestkvm.json)
    - [`packaging/winget/yestkvm.yaml`](../packaging/winget/yestkvm.yaml), [`yestkvm.installer.yaml`](../packaging/winget/yestkvm.installer.yaml), [`yestkvm.locale.en-US.yaml`](../packaging/winget/yestkvm.locale.en-US.yaml)
    - [`packaging/macos/Info.plist`](../packaging/macos/Info.plist) and [`packaging/homebrew/yestkvm.rb`](../packaging/homebrew/yestkvm.rb)
-3. Tag and push to `main`:
+3. Add a section for the version to [`CHANGELOG.md`](../CHANGELOG.md). It becomes the release notes; preview them with `bash scripts/release-notes.sh 0.1.0`.
+4. Tag and push to `main`:
    ```sh
    git tag -a v0.1.0 -m "Release v0.1.0"
    git push origin main --tags
    ```
    A tag with a suffix, such as `v0.1.0-beta.1`, is published as a pre-release. Leave the package manifests on the last stable version.
-4. Once GitHub Actions finishes:
+5. Once GitHub Actions finishes:
    - Inspect generated `SHA256SUMS.txt` on the GitHub Release page.
    - Replace `REPLACE_WITH_RELEASE_SHA256` placeholders in Scoop / WinGet / Homebrew manifests with the exact hashes from `SHA256SUMS.txt`.
 

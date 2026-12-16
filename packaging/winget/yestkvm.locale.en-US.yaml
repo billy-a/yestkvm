@@ -3,11 +3,11 @@ PackageIdentifier: yestkvm.yestkvm
 PackageVersion: 0.1.0
 PackageLocale: en-US
 Publisher: yestkvm contributors
-PublisherUrl: https://github.com/yestkvm/yestkvm
+PublisherUrl: https://github.com/billy-a/yestkvm
 PackageName: yestkvm
-PackageUrl: https://github.com/yestkvm/yestkvm
+PackageUrl: https://github.com/billy-a/yestkvm
 License: GPL-3.0-or-later
-LicenseUrl: https://github.com/yestkvm/yestkvm/blob/main/LICENSE
+LicenseUrl: https://github.com/billy-a/yestkvm/blob/main/LICENSE
 Copyright: GPL-3.0-or-later
 ShortDescription: Local-first open-source Rust Software KVM with Cross-PC Unified Alt+Tab (<16 ms).
 Description: >-

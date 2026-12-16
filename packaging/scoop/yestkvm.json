@@ -1,11 +1,11 @@
 {
   "version": "0.1.0",
   "description": "100% Free, Open-Source, Local-First Rust Software KVM with Cross-PC Unified Alt+Tab (<16 ms)",
-  "homepage": "https://github.com/yestkvm/yestkvm",
+  "homepage": "https://github.com/billy-a/yestkvm",
   "license": "GPL-3.0-or-later",
   "architecture": {
     "64bit": {
-      "url": "https://github.com/yestkvm/yestkvm/releases/download/v0.1.0/yestkvm-0.1.0-windows-x86_64.zip",
+      "url": "https://github.com/billy-a/yestkvm/releases/download/v0.1.0/yestkvm-0.1.0-windows-x86_64.zip",
       "hash": "REPLACE_WITH_RELEASE_SHA256"
     }
   },
@@ -28,7 +28,7 @@
   "autoupdate": {
     "architecture": {
       "64bit": {
-        "url": "https://github.com/yestkvm/yestkvm/releases/download/v$version/yestkvm-$version-windows-x86_64.zip"
+        "url": "https://github.com/billy-a/yestkvm/releases/download/v$version/yestkvm-$version-windows-x86_64.zip"
       }
     },
     "hash": {

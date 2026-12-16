@@ -1,10 +1,35 @@
-# yestkvm
+<p align="center">
+  <img src="crates/kvm-ui/assets/yest-logo-light.png" width="96" alt="Yest KVM logo">
+</p>
 
-**100% Free, Open-Source, Local-First Software KVM in Rust with Cross-PC Unified Alt+Tab (`<16 ms`).**
+<h1 align="center">Yest KVM</h1>
 
-`yestkvm` lets you control multiple PCs from one keyboard and mouse over your local network while unifying active windows from every paired machine into a single instant `Alt+Tab` overlay—alongside bidirectional text/PNG clipboard sync, multi-DPI proportional screen-edge switching, and encrypted zero-trust LAN transport.
+<p align="center">
+  <strong>One mouse and keyboard for two Windows PCs on the same network.</strong><br>
+  Move the cursor past the edge of the screen and you are on the other PC.
+</p>
 
-> **Status**: Windows MVP (**Phase 1A–1C**) and **Phase 2 macOS readiness** complete. Hybrid Raw UDP (`ChaCha20-Poly1305` + `ReplayGuard`) + `TCP_NODELAY` (`Noise XX/IK`) transport, mDNS + Windows Credential Manager / macOS Keychain storage, 8000Hz lock-free mouse coalescing, Windows 4-layer `EnumWindows` + `SetWinEventHook` + pre-warmed Slint CPU Software Renderer `<16 ms` overlay, Settings & System Tray UI, cross-PC clipboard sync (UTF-8 text & PNG), multi-DPI edge switching, CLI controls, and `$0` GitHub Actions release packaging are implemented and verified.
+<p align="center">
+  <a href="https://github.com/billy-a/yestkvm/releases">Download</a> ·
+  <a href="#quick-setup-zero-terminal-needed">Setup</a> ·
+  <a href="CHANGELOG.md">Changelog</a> ·
+  <a href="docs/FEATURE_STATUS.md">What works</a> ·
+  <a href="PRIVACY.md">Privacy</a>
+</p>
+
+<p align="center">
+  <a href="https://github.com/billy-a/yestkvm/actions/workflows/ci.yml"><img src="https://github.com/billy-a/yestkvm/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://github.com/billy-a/yestkvm/releases"><img src="https://img.shields.io/github/v/release/billy-a/yestkvm?include_prereleases" alt="Latest release"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0--or--later-blue" alt="GPL-3.0-or-later"></a>
+</p>
+
+It is free and open source, with no account and no cloud server. Traffic between the PCs is encrypted.
+
+- **Shared clipboard** for text and images.
+- **Apps from the other PC** (experimental): drag a window to the screen edge and use it on the other PC while it keeps running on the first.
+- **Alt+Tab across both PCs** (experimental, off by default).
+
+> **Beta.** Windows 10 and 11 only. The macOS build compiles but cannot share a keyboard or mouse yet. See [what works and what does not](docs/FEATURE_STATUS.md).
 
 ---
 

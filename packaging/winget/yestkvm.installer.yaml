@@ -12,7 +12,7 @@ Commands:
   - yestkvm
 Installers:
   - Architecture: x64
-    InstallerUrl: https://github.com/yestkvm/yestkvm/releases/download/v0.1.0/yestkvm-0.1.0-windows-x86_64.msi
+    InstallerUrl: https://github.com/billy-a/yestkvm/releases/download/v0.1.0/yestkvm-0.1.0-windows-x86_64.msi
     InstallerSha256: REPLACE_WITH_RELEASE_SHA256
     ProductCode: "{8B7F4A21-3C90-4E52-91D6-7F2A8C4E1B03}"
 ManifestType: installer

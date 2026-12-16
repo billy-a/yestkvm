@@ -131,10 +131,13 @@ jobs:
             dist/macos.sha256
 
   release:
-    name: Publish GitHub Release ($0 Pre-SignPath)
+    name: Publish GitHub Release
     needs: [windows, macos]
     runs-on: ubuntu-latest
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
       - name: Download release artifacts
         uses: actions/download-artifact@v4
         with:
@@ -149,21 +152,15 @@ jobs:
           cat artifacts/dist-windows/windows.sha256 artifacts/dist-macos/macos.sha256 > release-files/SHA256SUMS.txt
           cat release-files/SHA256SUMS.txt
 
+      - name: Write release notes
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: bash scripts/release-notes.sh "${GITHUB_REF_NAME#v}" | tee notes.md
+
       - name: Create GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
+          name: Yest KVM ${{ github.ref_name }}
           files: release-files/*
           prerelease: ${{ contains(github.ref_name, '-') }}
-          body: |
-            ## yestkvm ${{ github.ref_name }} (`GPL-3.0-or-later`)
-
-            100% Free, Open-Source, Local-First Software KVM with Cross-PC Unified Alt+Tab (`<16 ms`), hybrid Raw UDP + Noise encrypted TCP transport, and clipboard sync.
-
-            ### Verification (`$0` Pre-SignPath Unsigned Release)
-            All binaries are built directly from public GitHub Actions source without telemetry or cloud relays.
-            Compare downloaded archives against `SHA256SUMS.txt`:
-            - **Windows**: `Get-FileHash <archive> -Algorithm SHA256` (SmartScreen may show "Unknown publisher" until SignPath Foundation EV signing is enabled).
-            - **macOS (Phase 2 Preview Bundle)**: After moving `yestkvm.app` to `/Applications`, strip quarantine once before opening:
-              `xattr -cr /Applications/yestkvm.app`
-              Then grant **Accessibility** and **Input Monitoring** in System Settings (no Screen Recording permission required).
+          body_path: notes.md
