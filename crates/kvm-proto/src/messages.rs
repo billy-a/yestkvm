@@ -1,6 +1,6 @@
 use kvm_core::{
-    MonitorLink, MonitorRect, PeerId, ScreenEdge, StreamInputEvent, StreamSpawnMode, StreamTarget,
-    WindowId, WindowInfo,
+    MonitorLink, MonitorRect, PeerId, ScreenEdge, StreamCursor, StreamInputEvent, StreamSpawnMode,
+    StreamTarget, WindowId, WindowInfo,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -263,6 +263,11 @@ pub enum ControlMessage {
         seq: u64,
         echo_us: u64,
     },
+    /// The cursor over a streamed window changed. Sent by the PC that runs the app.
+    WindowStreamCursor {
+        stream_id: u64,
+        cursor: StreamCursor,
+    },
 }
 
 impl ControlMessage {
@@ -283,6 +288,7 @@ impl ControlMessage {
             | Self::WindowStreamStop { .. }
             | Self::WindowStreamKeyframeReq { .. }
             | Self::WindowStreamInput { .. }
+            | Self::WindowStreamCursor { .. }
             | Self::Heartbeat { .. }
             | Self::Ping { .. }
             | Self::Pong { .. } => ControlPriority::Critical,

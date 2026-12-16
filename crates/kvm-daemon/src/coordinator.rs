@@ -3,7 +3,7 @@ use crate::window_sync::UnifiedSwitcherEngine;
 use kvm_core::{
     DpiDeltaScaler, DpiScale, EdgeDetector, EdgeTransition, LockFreeDeltaCoalescer, ModifierKey,
     ModifierState, MonitorLink, MonitorRect, MonitorTopology, MouseButtonState, NetworkQuality,
-    PeerId, ScreenEdge, StreamInputEvent, StreamTarget, WindowId,
+    PeerId, ScreenEdge, StreamCursor, StreamInputEvent, StreamTarget, WindowId,
 };
 use kvm_input_capture::logic::vk_to_modifier;
 use kvm_input_capture::{CaptureConfig, CapturedInputEvent, InputCapture};
@@ -65,6 +65,10 @@ pub struct SessionCoordinator {
     stream_keys: Vec<(u32, u32)>,
     viewer_return_tx: Option<flume::Sender<WindowId>>,
     drag_held: bool,
+    /// Outbound stream whose viewer moved the mouse last.
+    pointed_stream: Option<u64>,
+    /// Last cursor sent, and the stream it was for.
+    sent_cursor: Option<(u64, StreamCursor)>,
     /// Virtual monitors on this PC. Nobody sees them here, so the local cursor must not stay there.
     virtual_rects: Vec<ScreenRect>,
     last_visible_cursor: Option<(i32, i32)>,
@@ -181,6 +185,8 @@ impl SessionCoordinator {
             stream_keys: Vec::new(),
             viewer_return_tx: None,
             drag_held: false,
+            pointed_stream: None,
+            sent_cursor: None,
             virtual_rects: Vec::new(),
             last_visible_cursor: None,
             last_hidden_cursor: None,
@@ -722,6 +728,52 @@ impl SessionCoordinator {
         self.switcher.set_viewer_sources(sources);
         self.hide_streamed_sources();
         let _ = self.sync_local_windows();
+    }
+
+    /// Sends the cursor to the viewer that is pointing at a streamed window, when it changes.
+    pub fn sync_stream_cursor(&mut self) {
+        let Some(stream_id) = self.pointed_stream else {
+            return;
+        };
+        let Some(StreamTarget::Window(window)) = self.outbound_streams.get(&stream_id) else {
+            self.pointed_stream = None;
+            return;
+        };
+        // Elsewhere on this PC the cursor belongs to whoever is using it here.
+        let over_window = self
+            .switcher
+            .cursor_pos()
+            .zip(self.switcher.window_capture_rect(*window))
+            .is_some_and(|((x, y), (l, t, w, h))| x >= l && y >= t && x < l + w && y < t + h);
+        if !over_window {
+            return;
+        }
+        let Some(cursor) = self.switcher.cursor_shape() else {
+            return;
+        };
+        let next = (stream_id, cursor);
+        if self.sent_cursor.as_ref() == Some(&next) {
+            return;
+        }
+        let _ = self
+            .session
+            .send_control(ControlMessage::WindowStreamCursor {
+                stream_id,
+                cursor: next.1.clone(),
+            });
+        self.sent_cursor = Some(next);
+    }
+
+    /// Icon of a window on the peer, once it has arrived: hash, width, height and RGBA pixels.
+    pub fn peer_window_icon(&self, window: WindowId) -> Option<([u8; 32], u32, u32, Vec<u8>)> {
+        let peer = self.session.peer_id();
+        let hash = self.switcher.aggregator().get(peer, window)?.icon_hash?;
+        let (width, height, rgba) = self.switcher.get_cached_icon(&hash)?;
+        Some((hash, width, height, rgba))
+    }
+
+    pub const fn has_pointed_stream(&self) -> bool {
+        self.pointed_stream.is_some()
     }
 
     /// A streamed app is listed once, as its window on the PC where it is shown.
@@ -1298,6 +1350,7 @@ impl SessionCoordinator {
             msg @ (ControlMessage::WindowStreamOffer { .. }
             | ControlMessage::WindowStreamAnswer { .. }
             | ControlMessage::WindowStreamStop { .. }
+            | ControlMessage::WindowStreamCursor { .. }
             | ControlMessage::WindowStreamKeyframeReq { .. }) => {
                 if let Some(tx) = &self.stream_ev_tx {
                     let _ = tx.try_send(msg);
@@ -1305,6 +1358,9 @@ impl SessionCoordinator {
             }
             ControlMessage::WindowStreamInput { stream_id, event } => {
                 if let Some(target) = self.outbound_streams.get(&stream_id).cloned() {
+                    if matches!(event, StreamInputEvent::MouseMoveAbs { .. }) {
+                        self.pointed_stream = Some(stream_id);
+                    }
                     self.handle_window_stream_input(&target, event);
                 }
             }

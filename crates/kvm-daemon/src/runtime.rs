@@ -3140,6 +3140,8 @@ struct ActiveVideoStreams {
     /// Windows on the virtual monitor that must not be offered again until they leave it.
     not_offered: HashSet<WindowId>,
     receivers: HashMap<u64, WindowStreamReceiverHandle>,
+    /// Hash of the app icon each viewer shows.
+    viewer_icons: HashMap<u64, [u8; 32]>,
     drag_released_seq: u64,
     async_tx: mpsc::Sender<StreamAsyncEvent>,
     async_rx: mpsc::Receiver<StreamAsyncEvent>,
@@ -3180,6 +3182,7 @@ impl ActiveVideoStreams {
             parked: HashMap::new(),
             not_offered: HashSet::new(),
             receivers: HashMap::new(),
+            viewer_icons: HashMap::new(),
             drag_released_seq: 0,
             async_tx,
             async_rx,
@@ -3367,6 +3370,29 @@ impl ActiveVideoStreams {
                     .map(|viewer| (viewer, stats.window_id))
             })
             .collect()
+    }
+
+    /// Puts the streamed app's icon on its viewer once the peer has sent it.
+    fn sync_viewer_icons(&mut self, coordinator: &SessionCoordinator) {
+        self.viewer_icons
+            .retain(|id, _| self.receivers.contains_key(id));
+        for (id, receiver) in &self.receivers {
+            let stats = receiver.stats();
+            if stats.is_display || receiver.viewer_window().is_none() {
+                continue;
+            }
+            let Some((hash, width, height, rgba)) = coordinator.peer_window_icon(stats.window_id)
+            else {
+                continue;
+            };
+            if self.viewer_icons.get(id) == Some(&hash) {
+                continue;
+            }
+            self.viewer_icons.insert(*id, hash);
+            if let Some((taskbar, title)) = crate::app_badge::stream_icons(width, height, &rgba) {
+                receiver.set_icons(taskbar, title);
+            }
+        }
     }
 
     /// Closes a viewer that was dragged back; the PC that owns the app then shows it again.
@@ -3872,6 +3898,11 @@ impl ActiveVideoStreams {
                     sender.request_keyframe();
                 }
             }
+            ControlMessage::WindowStreamCursor { stream_id, cursor } => {
+                if let Some(receiver) = self.receivers.get(&stream_id) {
+                    receiver.set_cursor(cursor);
+                }
+            }
             _ => {}
         }
     }
@@ -4323,6 +4354,8 @@ async fn run_active_session(
     clipboard_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut edge_tick = tokio::time::interval(Duration::from_millis(4));
     edge_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut cursor_tick = tokio::time::interval(Duration::from_millis(16));
+    cursor_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut ipc_sync_tick = tokio::time::interval(Duration::from_millis(250));
     ipc_sync_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut debounce_tick = tokio::time::interval(Duration::from_millis(200));
@@ -4857,6 +4890,9 @@ async fn run_active_session(
                     let _ = coordinator.process_local_cursor_pos(cx, cy);
                 }
             }
+            _ = cursor_tick.tick(), if coordinator.has_pointed_stream() => {
+                coordinator.sync_stream_cursor();
+            }
             win_ev = async {
                 match &watcher_rx {
                     Some(rx) => rx.recv_async().await,
@@ -4892,6 +4928,7 @@ async fn run_active_session(
             _ = ipc_sync_tick.tick() => {
                 video_streams.sync_parked_windows(&mut coordinator);
                 coordinator.set_viewer_windows(&video_streams.viewer_windows());
+                video_streams.sync_viewer_icons(&coordinator);
                 sync_ipc_snapshot(
                     ipc_state,
                     &coordinator,

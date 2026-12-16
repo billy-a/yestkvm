@@ -5,14 +5,16 @@
 use crate::win_capture::{create_d3d11_device, ensure_winrt_mta};
 use crate::win_codec::{D3D11VideoColorConverter, DecodedVideoFrame, create_dxgi_device_manager};
 use crate::{
-    StreamInputEvent, StreamSpawnMode, align_and_clamp_dimensions, clamp_to_viewport,
+    StreamInputEvent, StreamSpawnMode, ViewerIcon, align_and_clamp_dimensions, clamp_to_viewport,
     compute_letterbox_viewport, map_client_point_to_norm,
 };
+use kvm_core::{ARROW_CURSOR, MAX_CURSOR_SIZE, SYSTEM_CURSORS, StreamCursor};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::Instant;
+use windows::Win32::Foundation::PROPERTYKEY;
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct3D11::{
     ID3D11Device, ID3D11DeviceContext, ID3D11RenderTargetView, ID3D11Texture2D,
@@ -26,26 +28,30 @@ use windows::Win32::Graphics::Dxgi::{
     IDXGIDevice, IDXGIFactory2, IDXGISwapChain1,
 };
 use windows::Win32::Graphics::Gdi::{
-    ClientToScreen, CreateSolidBrush, GetMonitorInfoW, HBRUSH, InvalidateRect,
-    MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, MonitorFromWindow, ScreenToClient,
+    ClientToScreen, CreateBitmap, CreateSolidBrush, DeleteObject, GetMonitorInfoW, HBRUSH,
+    InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, MonitorFromWindow,
+    ScreenToClient,
 };
 use windows::Win32::Media::MediaFoundation::IMFDXGIDeviceManager;
+use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_CONTROL, VK_ESCAPE, VK_F4, VK_F11,
-    VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_RCONTROL, VK_RETURN, VK_RMENU,
+    GetCapture, GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_CONTROL, VK_ESCAPE, VK_F4,
+    VK_F11, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_RCONTROL, VK_RETURN, VK_RMENU,
     VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_SPACE, VK_TAB,
 };
 use windows::Win32::UI::Input::{
     GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RID_INPUT, RIDEV_REMOVE,
     RIM_TYPEMOUSE, RegisterRawInputDevices,
 };
+use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
 use windows::Win32::UI::WindowsAndMessaging::{
-    AdjustWindowRectEx, ClipCursor, CreateWindowExW, DefWindowProcW, DestroyWindow,
-    DispatchMessageW, GWL_STYLE, GetClientRect, GetCursorPos, GetMessageW, GetSystemMetrics,
-    GetWindowLongPtrW, GetWindowLongPtrW as GetWinLong, GetWindowPlacement, GetWindowRect,
-    HTCLIENT, HWND_TOP, KillTimer, PostMessageW, PostQuitMessage, RegisterClassW, SIZE_MINIMIZED,
-    SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+    AdjustWindowRectEx, ClipCursor, CreateIconIndirect, CreateWindowExW, DefWindowProcW,
+    DestroyCursor, DestroyWindow, DispatchMessageW, GWL_STYLE, GetClientRect, GetCursorPos,
+    GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowLongPtrW as GetWinLong,
+    GetWindowPlacement, GetWindowRect, HCURSOR, HTCLIENT, HWND_TOP, ICONINFO, KillTimer,
+    LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassW, SIZE_MINIMIZED, SM_CXSCREEN,
+    SM_CYSCREEN, SW_HIDE, SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
     SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetCursor, SetForegroundWindow,
     SetTimer, SetWindowLongPtrW, SetWindowPlacement, SetWindowPos, SetWindowTextW, ShowCursor,
     ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WINDOWPLACEMENT, WM_ACTIVATE, WM_APP,
@@ -53,13 +59,26 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
     WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SIZE, WM_SYSKEYDOWN,
     WM_SYSKEYUP, WM_TIMER, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW, WS_MAXIMIZE,
-    WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE, XBUTTON1,
+    WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE, WindowFromPoint, XBUTTON1,
 };
-use windows::core::{Interface, PCWSTR, w};
+use windows::Win32::UI::WindowsAndMessaging::{
+    DestroyIcon, HICON, ICON_BIG, ICON_SMALL, SendMessageW, WM_SETICON,
+};
+use windows::core::{GUID, Interface, PCWSTR, w};
 
 const WM_APP_EXIT_FULLSCREEN: u32 = WM_APP + 3;
 const WM_APP_UPDATE_TITLE: u32 = WM_APP + 41;
 const WM_APP_FINISH_DRAG_FOLLOW: u32 = WM_APP + 42;
+const WM_APP_CURSOR: u32 = WM_APP + 43;
+const WM_APP_ICONS: u32 = WM_APP + 44;
+
+/// `System.AppUserModel.*` properties: 5 is the taskbar group, 9 turns off pinning.
+const fn app_model_key(pid: u32) -> PROPERTYKEY {
+    PROPERTYKEY {
+        fmtid: GUID::from_u128(0x9F4C2855_9F79_4B39_A8D0_E1D42DE1D5F3),
+        pid,
+    }
+}
 const DRAG_FOLLOW_TIMER_ID: usize = 7;
 const RESIZE_TIMER_ID: usize = 8;
 const MOVE_THROTTLE_MS: u64 = 8;
@@ -97,7 +116,159 @@ impl SendD3dManager {
     }
 }
 
+/// Cursor shown over the video. Created and freed on the viewer's thread.
+struct ViewerCursor {
+    handle: HCURSOR,
+    /// False for standard cursors, which belong to Windows.
+    owned: bool,
+}
+
+impl ViewerCursor {
+    fn new(cursor: &StreamCursor) -> Self {
+        let standard = |id: u16| Self {
+            // SAFETY: Loads a shared standard cursor; nothing to free.
+            handle: unsafe { LoadCursorW(None, PCWSTR(id as usize as *const u16)) }
+                .unwrap_or_default(),
+            owned: false,
+        };
+        match cursor {
+            StreamCursor::Hidden => Self {
+                handle: HCURSOR::default(),
+                owned: false,
+            },
+            StreamCursor::System(id) if SYSTEM_CURSORS.contains(id) => standard(*id),
+            StreamCursor::System(_) => standard(ARROW_CURSOR),
+            StreamCursor::Image {
+                width,
+                height,
+                hot_x,
+                hot_y,
+                bgra,
+            } => cursor_from_pixels(*width, *height, (*hot_x, *hot_y), bgra).map_or_else(
+                || standard(ARROW_CURSOR),
+                |handle| Self {
+                    handle,
+                    owned: true,
+                },
+            ),
+        }
+    }
+}
+
+impl Drop for ViewerCursor {
+    fn drop(&mut self) {
+        if self.owned {
+            // SAFETY: Created by `cursor_from_pixels` and replaced before it is dropped.
+            unsafe {
+                let _ = DestroyCursor(self.handle);
+            }
+        }
+    }
+}
+
+// SAFETY: Cursor handles are valid on every thread of the process.
+unsafe impl Send for ViewerCursor {}
+
+/// The size comes from the peer, so it is checked against the pixels before Windows reads them.
+fn cursor_from_pixels(width: u16, height: u16, hot: (u16, u16), bgra: &[u8]) -> Option<HCURSOR> {
+    image_from_pixels(width, height, Some(hot), bgra).map(|i| HCURSOR(i.0))
+}
+
+/// Makes a cursor when given a hotspot, otherwise an icon.
+fn image_from_pixels(
+    width: u16,
+    height: u16,
+    hot: Option<(u16, u16)>,
+    bgra: &[u8],
+) -> Option<HICON> {
+    let (w, h) = (usize::from(width), usize::from(height));
+    if w == 0
+        || h == 0
+        || width > MAX_CURSOR_SIZE
+        || height > MAX_CURSOR_SIZE
+        || bgra.len() != w * h * 4
+    {
+        return None;
+    }
+    // Rows of a one bit bitmap are padded to 16 bits.
+    let mask_bits = vec![0u8; w.div_ceil(16) * 2 * h];
+    // SAFETY: Both buffers cover the given dimensions. `CreateIconIndirect` copies the bitmaps.
+    unsafe {
+        let color = CreateBitmap(
+            i32::from(width),
+            i32::from(height),
+            1,
+            32,
+            Some(bgra.as_ptr().cast()),
+        );
+        let mask = CreateBitmap(
+            i32::from(width),
+            i32::from(height),
+            1,
+            1,
+            Some(mask_bits.as_ptr().cast()),
+        );
+        let info = ICONINFO {
+            fIcon: hot.is_none().into(),
+            xHotspot: hot.map_or(0, |h| u32::from(h.0.min(width - 1))),
+            yHotspot: hot.map_or(0, |h| u32::from(h.1.min(height - 1))),
+            hbmMask: mask,
+            hbmColor: color,
+        };
+        let icon = CreateIconIndirect(&raw const info);
+        let _ = DeleteObject(color.into());
+        let _ = DeleteObject(mask.into());
+        icon.ok()
+    }
+}
+
+struct OwnedIcon(HICON);
+
+impl Drop for OwnedIcon {
+    fn drop(&mut self) {
+        // SAFETY: Made by `image_from_pixels`, and the window no longer uses it.
+        unsafe {
+            let _ = DestroyIcon(self.0);
+        }
+    }
+}
+
+// SAFETY: Icon handles are valid on every thread of the process.
+unsafe impl Send for OwnedIcon {}
+
+/// Gives the window its own taskbar button, so its icon is shown instead of the program's.
+fn separate_taskbar_button(hwnd: HWND) -> windows::core::Result<()> {
+    let id = format!("YestKVM.Stream.{:x}", hwnd.0 as usize);
+    // SAFETY: COM is initialized on the viewer's thread.
+    unsafe {
+        let store: IPropertyStore = SHGetPropertyStoreForWindow(hwnd)?;
+        // A pinned copy would start the daemon, not the streamed app. Must be set before the ID.
+        store.SetValue(&app_model_key(9), &PROPVARIANT::from(true))?;
+        store.SetValue(&app_model_key(5), &PROPVARIANT::from(id.as_str()))
+    }
+}
+
+/// Windows asks for window properties to be cleared before the window goes away.
+fn clear_taskbar_button(hwnd: HWND) {
+    // SAFETY: Same thread and window as `separate_taskbar_button`.
+    unsafe {
+        if let Ok(store) = SHGetPropertyStoreForWindow::<IPropertyStore>(hwnd) {
+            for pid in [5, 9] {
+                let _ = store.SetValue(&app_model_key(pid), &PROPVARIANT::default());
+            }
+        }
+    }
+}
+
+type PendingIcons = Arc<Mutex<Option<(ViewerIcon, ViewerIcon)>>>;
+
 struct ViewerShared {
+    icons: Mutex<Vec<OwnedIcon>>,
+    /// Taskbar and title bar icons, until the viewer's thread picks them up.
+    pending_icons: PendingIcons,
+    cursor: Mutex<ViewerCursor>,
+    /// Newest cursor from the peer, until the viewer's thread picks it up.
+    pending_cursor: Arc<Mutex<Option<StreamCursor>>>,
     input_tx: flume::Sender<StreamInputEvent>,
     closed: Arc<AtomicBool>,
     game_locked: Arc<AtomicBool>,
@@ -422,6 +593,26 @@ fn sided_virtual_key(vk: u16, scan_code: u32) -> u16 {
     }
 }
 
+/// Whether the cursor is over the video, or being dragged out of it with a button held.
+fn cursor_over_client(hwnd: HWND) -> bool {
+    let (mut pt, mut rc) = (POINT::default(), RECT::default());
+    // SAFETY: Read-only queries into locals.
+    unsafe {
+        if GetCapture() == hwnd {
+            return true;
+        }
+        if GetCursorPos(&raw mut pt).is_err() || WindowFromPoint(pt) != hwnd {
+            return false;
+        }
+        ScreenToClient(hwnd, &raw mut pt).as_bool()
+            && GetClientRect(hwnd, &raw mut rc).is_ok()
+            && pt.x >= 0
+            && pt.y >= 0
+            && pt.x < rc.right
+            && pt.y < rc.bottom
+    }
+}
+
 /// Largest client area for a new app window: most of the monitor the cursor is on.
 fn largest_client_size() -> (u32, u32) {
     let mut pt = POINT::default();
@@ -476,6 +667,55 @@ unsafe extern "system" fn viewer_wnd_proc(
             if !shared.is_display && wparam.0 != SIZE_MINIMIZED as usize {
                 // SAFETY: Restarts the timer, so the host only hears about the final size.
                 unsafe { SetTimer(Some(hwnd), RESIZE_TIMER_ID, 200, None) };
+            }
+            LRESULT(0)
+        }
+        WM_APP_ICONS => {
+            let next = shared.pending_icons.lock().ok().and_then(|mut p| p.take());
+            if let Some((taskbar, title)) = next
+                && let Ok(mut icons) = shared.icons.lock()
+            {
+                let mut made = Vec::new();
+                for (slot, icon) in [(ICON_BIG, &taskbar), (ICON_SMALL, &title)] {
+                    let Some(handle) = image_from_pixels(icon.side, icon.side, None, &icon.bgra)
+                    else {
+                        continue;
+                    };
+                    // SAFETY: Runs on the window's thread; `icons` keeps the handle alive.
+                    unsafe {
+                        SendMessageW(
+                            hwnd,
+                            WM_SETICON,
+                            Some(WPARAM(slot as usize)),
+                            Some(LPARAM(handle.0 as isize)),
+                        );
+                    }
+                    made.push(OwnedIcon(handle));
+                }
+                if made.len() == 2 {
+                    *icons = made;
+                    if let Err(err) = separate_taskbar_button(hwnd) {
+                        tracing::debug!(%err, "viewer keeps the shared taskbar button");
+                    }
+                } else {
+                    icons.extend(made);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_APP_CURSOR => {
+            let next = shared.pending_cursor.lock().ok().and_then(|mut p| p.take());
+            if let Some(next) = next
+                && let Ok(mut current) = shared.cursor.lock()
+            {
+                let next = ViewerCursor::new(&next);
+                if !shared.is_display && cursor_over_client(hwnd) {
+                    // SAFETY: Runs on the viewer's thread while the cursor is over its video.
+                    unsafe {
+                        let _ = SetCursor(Some(next.handle));
+                    }
+                }
+                *current = next;
             }
             LRESULT(0)
         }
@@ -763,6 +1003,15 @@ unsafe extern "system" fn viewer_wnd_proc(
             }
             LRESULT(1)
         }
+        WM_SETCURSOR if (lparam.0 & 0xFFFF) as u32 == HTCLIENT => {
+            if let Ok(current) = shared.cursor.lock() {
+                // SAFETY: The handle lives as long as `current`.
+                unsafe {
+                    let _ = SetCursor(Some(current.handle));
+                }
+            }
+            LRESULT(1)
+        }
         WM_KILLFOCUS => {
             shared.set_game_lock(hwnd, false);
             shared.release_all_input();
@@ -791,6 +1040,7 @@ unsafe extern "system" fn viewer_wnd_proc(
             LRESULT(0)
         }
         WM_DESTROY => {
+            clear_taskbar_button(hwnd);
             shared.set_game_lock(hwnd, false);
             shared.closed.store(true, Ordering::Release);
             unsafe { PostQuitMessage(0) };
@@ -805,9 +1055,47 @@ unsafe extern "system" fn viewer_wnd_proc(
 pub struct ViewerControlHandle {
     hwnd_raw: Arc<AtomicIsize>,
     follow_drag: Arc<AtomicBool>,
+    pending_cursor: Arc<Mutex<Option<StreamCursor>>>,
+    pending_icons: PendingIcons,
 }
 
 impl ViewerControlHandle {
+    pub fn set_icons(&self, taskbar: ViewerIcon, title: ViewerIcon) {
+        if let Ok(mut pending) = self.pending_icons.lock() {
+            *pending = Some((taskbar, title));
+        }
+        let raw = self.hwnd_raw.load(Ordering::Acquire);
+        if raw != 0 {
+            // SAFETY: Non-blocking; the viewer's thread applies the icons.
+            unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(raw as *mut c_void)),
+                    WM_APP_ICONS,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        }
+    }
+
+    pub fn set_cursor(&self, cursor: StreamCursor) {
+        if let Ok(mut pending) = self.pending_cursor.lock() {
+            *pending = Some(cursor);
+        }
+        let raw = self.hwnd_raw.load(Ordering::Acquire);
+        if raw != 0 {
+            // SAFETY: Non-blocking; the viewer's thread applies the cursor.
+            unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(raw as *mut c_void)),
+                    WM_APP_CURSOR,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        }
+    }
+
     /// Window handle of the viewer, or 0 before it opens.
     pub fn window(&self) -> u64 {
         self.hwnd_raw.load(Ordering::Acquire) as u64
@@ -1176,6 +1464,10 @@ impl DxgiStreamViewer {
 
         let rtv = build_rtv(&device, &swap_chain);
         let shared = Arc::new(ViewerShared {
+            cursor: Mutex::new(ViewerCursor::new(&StreamCursor::System(ARROW_CURSOR))),
+            pending_cursor: Arc::default(),
+            icons: Mutex::default(),
+            pending_icons: Arc::default(),
             input_tx,
             closed,
             game_locked,
@@ -1242,6 +1534,8 @@ impl DxgiStreamViewer {
         ViewerControlHandle {
             hwnd_raw: Arc::clone(&self.hwnd_raw),
             follow_drag: Arc::clone(&self.shared.follow_drag),
+            pending_cursor: Arc::clone(&self.shared.pending_cursor),
+            pending_icons: Arc::clone(&self.shared.pending_icons),
         }
     }
 
@@ -1542,5 +1836,37 @@ mod tests {
         assert!(!should_pass_key_to_local_os(VK_LWIN.0, false, true));
         assert!(!should_pass_key_to_local_os(VK_TAB.0, true, true));
         assert!(!should_pass_key_to_local_os(VK_F4.0, true, true));
+    }
+}
+
+#[cfg(test)]
+mod cursor_tests {
+    use super::*;
+    use windows::Win32::UI::WindowsAndMessaging::GetIconInfo;
+
+    #[test]
+    fn app_cursor_is_rebuilt_with_its_hotspot() {
+        let pixels = [10, 20, 30, 255].repeat(24 * 24);
+        let cursor = cursor_from_pixels(24, 24, (6, 9), &pixels).unwrap();
+        let mut info = ICONINFO::default();
+        // SAFETY: Reads and then frees the cursor made above.
+        unsafe {
+            GetIconInfo(HICON(cursor.0), &raw mut info).unwrap();
+            let _ = DeleteObject(info.hbmColor.into());
+            let _ = DeleteObject(info.hbmMask.into());
+            let _ = DestroyCursor(cursor);
+        }
+        assert!(!info.fIcon.as_bool());
+        assert_eq!((info.xHotspot, info.yHotspot), (6, 9));
+    }
+
+    #[test]
+    fn bad_cursors_from_the_peer_fall_back_to_the_arrow() {
+        assert!(cursor_from_pixels(24, 24, (0, 0), &[0; 16]).is_none());
+        assert!(cursor_from_pixels(0, 24, (0, 0), &[]).is_none());
+        assert!(cursor_from_pixels(200, 1, (0, 0), &[0; 800]).is_none());
+        let arrow = ViewerCursor::new(&StreamCursor::System(ARROW_CURSOR)).handle;
+        assert!(!arrow.is_invalid());
+        assert_eq!(ViewerCursor::new(&StreamCursor::System(7)).handle, arrow);
     }
 }

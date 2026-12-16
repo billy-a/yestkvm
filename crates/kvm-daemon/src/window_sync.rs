@@ -1,4 +1,6 @@
-use kvm_core::{OverlaySessionState, PeerId, UnifiedWindowAggregator, WindowId, WindowInfo};
+use kvm_core::{
+    OverlaySessionState, PeerId, StreamCursor, UnifiedWindowAggregator, WindowId, WindowInfo,
+};
 use kvm_ipc::OverlayWindowItem;
 use kvm_proto::{ControlMessage, FocusOutcome, IconCache};
 use kvm_window_mgr::{FocusResult, IconBitmap, WindowManager};
@@ -187,6 +189,10 @@ impl UnifiedSwitcherEngine {
 
     pub fn cursor_pos(&self) -> Option<(i32, i32)> {
         self.window_mgr.cursor_pos()
+    }
+
+    pub fn cursor_shape(&self) -> Option<StreamCursor> {
+        self.window_mgr.cursor_shape()
     }
 
     pub fn any_mouse_button_held(&self) -> bool {

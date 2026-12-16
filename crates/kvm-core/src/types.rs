@@ -154,6 +154,49 @@ pub enum StreamInputEvent {
     Resize { width: u32, height: u32 },
 }
 
+/// Mouse cursor of a streamed app, so its viewer can show the same one.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum StreamCursor {
+    /// A standard Windows cursor, by its `IDC_*` number. See [`SYSTEM_CURSORS`].
+    System(u16),
+    Hidden,
+    /// A cursor the app draws itself.
+    Image {
+        width: u16,
+        height: u16,
+        hot_x: u16,
+        hot_y: u16,
+        bgra: Vec<u8>,
+    },
+}
+
+/// `IDC_ARROW`.
+pub const ARROW_CURSOR: u16 = 32512;
+
+/// Arrow, text, wait, cross, up, four resize directions, move, no, hand, app starting, help, pin
+/// and person.
+pub const SYSTEM_CURSORS: [u16; 16] = [
+    ARROW_CURSOR,
+    32513,
+    32514,
+    32515,
+    32516,
+    32642,
+    32643,
+    32644,
+    32645,
+    32646,
+    32648,
+    32649,
+    32650,
+    32651,
+    32671,
+    32672,
+];
+
+/// Larger cursor images are not sent or accepted.
+pub const MAX_CURSOR_SIZE: u16 = 128;
+
 /// Identifies whether a stream captures a single window or an entire local/virtual monitor.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum StreamTarget {

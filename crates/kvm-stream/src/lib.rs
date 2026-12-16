@@ -334,6 +334,13 @@ pub fn compute_letterbox_viewport(
     (x, y, draw_w, draw_h)
 }
 
+/// Square icon for a viewer window, as top-down 32bpp BGRA.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ViewerIcon {
+    pub side: u16,
+    pub bgra: Vec<u8>,
+}
+
 /// Maps client cursor coordinates `(px, py)` inside a letterboxed `viewport` into normalized `0..=65535` space.
 pub fn map_client_point_to_norm(
     px: i32,

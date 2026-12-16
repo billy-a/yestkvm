@@ -1,5 +1,5 @@
 use crate::{FocusResult, IconBitmap, WindowManager, WindowMgrError};
-use kvm_core::{MonitorRect, WindowId, WindowInfo};
+use kvm_core::{MonitorRect, StreamCursor, WindowId, WindowInfo};
 use std::collections::HashMap;
 use std::sync::Mutex;
 
@@ -15,6 +15,7 @@ pub struct MockWindowManager {
     foreground_window: Mutex<Option<WindowId>>,
     dragged_window: Mutex<Option<WindowId>>,
     own_dragged_window: Mutex<Option<WindowId>>,
+    cursor_shape: Mutex<Option<StreamCursor>>,
     monitors: Mutex<Vec<MonitorRect>>,
     cursor: Mutex<Option<(i32, i32)>>,
     mouse_button_held: Mutex<bool>,
@@ -32,6 +33,7 @@ impl MockWindowManager {
             foreground_window: Mutex::new(None),
             dragged_window: Mutex::new(None),
             own_dragged_window: Mutex::new(None),
+            cursor_shape: Mutex::new(None),
             monitors: Mutex::new(Vec::new()),
             cursor: Mutex::new(None),
             mouse_button_held: Mutex::new(false),
@@ -83,6 +85,13 @@ impl MockWindowManager {
             .own_dragged_window
             .lock()
             .expect("mock drag mutex poisoned") = window_id;
+    }
+
+    pub fn set_cursor_shape(&self, shape: Option<StreamCursor>) {
+        *self
+            .cursor_shape
+            .lock()
+            .expect("mock cursor mutex poisoned") = shape;
     }
 
     pub fn set_window_client_rect(&self, window_id: WindowId, rect: (i32, i32, i32, i32)) {
@@ -185,6 +194,13 @@ impl WindowManager for MockWindowManager {
 
     fn cursor_pos(&self) -> Option<(i32, i32)> {
         *self.cursor.lock().expect("mock cursor mutex poisoned")
+    }
+
+    fn cursor_shape(&self) -> Option<StreamCursor> {
+        self.cursor_shape
+            .lock()
+            .expect("mock cursor mutex poisoned")
+            .clone()
     }
 
     fn any_mouse_button_held(&self) -> bool {

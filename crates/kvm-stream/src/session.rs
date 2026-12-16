@@ -636,6 +636,22 @@ impl WindowStreamReceiverHandle {
         }
     }
 
+    /// Sets the taskbar and title bar icons, and gives the viewer its own taskbar button.
+    pub fn set_icons(&self, taskbar: crate::ViewerIcon, title: crate::ViewerIcon) {
+        #[cfg(target_os = "windows")]
+        self.viewer_control.set_icons(taskbar, title);
+        #[cfg(not(target_os = "windows"))]
+        let _ = (taskbar, title);
+    }
+
+    /// Shows the cursor the app has on the PC that runs it.
+    pub fn set_cursor(&self, cursor: kvm_core::StreamCursor) {
+        #[cfg(target_os = "windows")]
+        self.viewer_control.set_cursor(cursor);
+        #[cfg(not(target_os = "windows"))]
+        let _ = cursor;
+    }
+
     /// Local window showing this stream.
     pub fn viewer_window(&self) -> Option<WindowId> {
         #[cfg(target_os = "windows")]

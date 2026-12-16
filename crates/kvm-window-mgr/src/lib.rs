@@ -7,7 +7,7 @@ pub mod windows;
 #[cfg(target_os = "macos")]
 pub mod macos;
 
-use kvm_core::{MonitorRect, WindowId, WindowInfo};
+use kvm_core::{MonitorRect, StreamCursor, WindowId, WindowInfo};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
@@ -157,6 +157,11 @@ pub trait WindowManager: Send + Sync {
 
     /// Queries current virtual-desktop cursor coordinates on the local OS.
     fn cursor_pos(&self) -> Option<(i32, i32)> {
+        None
+    }
+
+    /// The cursor currently shown on this PC.
+    fn cursor_shape(&self) -> Option<StreamCursor> {
         None
     }
 

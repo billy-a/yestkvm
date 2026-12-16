@@ -5,7 +5,10 @@ use crate::{
     AltTabCandidateFlags, FocusResult, IconBitmap, WindowChangeEvent, WindowManager,
     WindowMgrError, bgra_to_rgba_scaled, compute_thumbnail_fit, passes_alt_tab_filter,
 };
-use kvm_core::{DpiScale, MonitorRect, PeerId, WindowId, WindowInfo};
+use kvm_core::{
+    ARROW_CURSOR, DpiScale, MAX_CURSOR_SIZE, MonitorRect, PeerId, SYSTEM_CURSORS, StreamCursor,
+    WindowId, WindowInfo,
+};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
@@ -40,16 +43,16 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::{SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGetFileInfoW};
 use windows::Win32::UI::WindowsAndMessaging::{
-    ASFW_ANY, AllowSetForegroundWindow, BringWindowToTop, DestroyIcon, DispatchMessageW,
-    EnumWindows, GA_ROOTOWNER, GCLP_HICON, GCLP_HICONSM, GWL_EXSTYLE, GetAncestor,
-    GetClassLongPtrW, GetClientRect, GetCursorPos, GetForegroundWindow, GetIconInfo,
-    GetLastActivePopup, GetMessageW, GetWindowLongPtrW, GetWindowRect, GetWindowTextW,
-    GetWindowThreadProcessId, HICON, ICON_BIG, ICON_SMALL, ICON_SMALL2, ICONINFO, IsIconic,
-    IsWindow, IsWindowVisible, IsZoomed, MSG, PM_NOREMOVE, PW_RENDERFULLCONTENT, PeekMessageW,
-    PostThreadMessageW, SMTO_ABORTIFHUNG, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOSIZE,
-    SWP_NOZORDER, SendMessageTimeoutW, SetForegroundWindow, SetWindowPos, ShowWindow,
-    TranslateMessage, WM_CANCELMODE, WM_GETICON, WM_QUIT, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW,
+    ASFW_ANY, AllowSetForegroundWindow, BringWindowToTop, CURSORINFO, DestroyIcon,
+    DispatchMessageW, EnumWindows, GA_ROOTOWNER, GCLP_HICON, GCLP_HICONSM, GWL_EXSTYLE,
+    GetAncestor, GetClassLongPtrW, GetClientRect, GetCursorInfo, GetCursorPos, GetForegroundWindow,
+    GetIconInfo, GetLastActivePopup, GetMessageW, GetSystemMetrics, GetWindowLongPtrW,
+    GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, HCURSOR, HICON, ICON_BIG, ICON_SMALL,
+    ICON_SMALL2, ICONINFO, IsIconic, IsWindow, IsWindowVisible, IsZoomed, LoadCursorW, MSG,
+    PM_NOREMOVE, PW_RENDERFULLCONTENT, PeekMessageW, PostThreadMessageW, SM_MOUSEPRESENT,
+    SMTO_ABORTIFHUNG, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
+    SendMessageTimeoutW, SetForegroundWindow, SetWindowPos, ShowWindow, TranslateMessage,
+    WM_CANCELMODE, WM_GETICON, WM_QUIT, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
 use windows::core::{BOOL, PCWSTR, PWSTR};
 
@@ -167,6 +170,8 @@ pub struct WindowsWindowManager {
     last_foreground_id: Mutex<Option<WindowId>>,
     mru_seq: AtomicU64,
     current_elevated: bool,
+    /// Last cursor handle and what it looks like.
+    last_cursor: Mutex<Option<(usize, StreamCursor)>>,
 }
 
 impl WindowsWindowManager {
@@ -178,6 +183,7 @@ impl WindowsWindowManager {
             last_foreground_id: Mutex::new(None),
             mru_seq: AtomicU64::new(epoch_millis_now()),
             current_elevated: is_current_process_elevated(),
+            last_cursor: Mutex::new(None),
         }
     }
 
@@ -587,6 +593,35 @@ impl WindowManager for WindowsWindowManager {
 
     fn cursor_pos(&self) -> Option<(i32, i32)> {
         cursor_pos()
+    }
+
+    fn cursor_shape(&self) -> Option<StreamCursor> {
+        let mut info = CURSORINFO {
+            cbSize: std::mem::size_of::<CURSORINFO>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: `cbSize` is set; both calls only read state.
+        let has_mouse = unsafe {
+            GetCursorInfo(&raw mut info).ok()?;
+            GetSystemMetrics(SM_MOUSEPRESENT) != 0
+        };
+        // Windows also hides the cursor on a PC without a mouse, which says nothing about the app.
+        if info.flags.0 == 0 && has_mouse {
+            return Some(StreamCursor::Hidden);
+        }
+        if info.hCursor.is_invalid() {
+            return Some(StreamCursor::System(ARROW_CURSOR));
+        }
+        let handle = info.hCursor.0 as usize;
+        let mut last = self.last_cursor.lock().ok()?;
+        if let Some((seen, shape)) = &*last
+            && *seen == handle
+        {
+            return Some(shape.clone());
+        }
+        let shape = describe_cursor(info.hCursor).unwrap_or(StreamCursor::System(ARROW_CURSOR));
+        *last = Some((handle, shape.clone()));
+        Some(shape)
     }
 
     fn any_mouse_button_held(&self) -> bool {
@@ -1106,24 +1141,16 @@ fn extract_exe_shell_icon(exe_path: &str) -> Option<OwnedIconGuard> {
     }
 }
 
-fn extract_hicon_bitmap(hicon: HICON) -> Option<IconBitmap> {
-    let mut icon_info = ICONINFO::default();
-    // SAFETY: Extracts color/mask bitmaps from valid `HICON`.
-    if unsafe { GetIconInfo(hicon, &mut icon_info) }.is_err() {
+/// Reads a GDI bitmap as top-down 32bpp BGRA.
+fn read_bitmap(bitmap: HBITMAP) -> Option<(u32, u32, Vec<u8>)> {
+    if bitmap.is_invalid() {
         return None;
     }
-    let _color_guard = GdiObjGuard(icon_info.hbmColor);
-    let _mask_guard = GdiObjGuard(icon_info.hbmMask);
-
-    if icon_info.hbmColor.is_invalid() {
-        return None;
-    }
-
     let mut bmp = BITMAP::default();
-    // SAFETY: Inspects bitmap dimensions for `hbmColor`.
+    // SAFETY: Inspects bitmap dimensions.
     let obj_bytes = unsafe {
         GetObjectW(
-            icon_info.hbmColor.into(),
+            bitmap.into(),
             std::mem::size_of::<BITMAP>() as i32,
             Some((&raw mut bmp).cast()),
         )
@@ -1131,15 +1158,12 @@ fn extract_hicon_bitmap(hicon: HICON) -> Option<IconBitmap> {
     if obj_bytes == 0 || bmp.bmWidth <= 0 || bmp.bmHeight <= 0 {
         return None;
     }
-
-    let width = bmp.bmWidth as u32;
-    let height = bmp.bmHeight as u32;
-    let dc_raw = unsafe { GetDC(None) };
-    if dc_raw.is_invalid() {
+    let (width, height) = (bmp.bmWidth as u32, bmp.bmHeight as u32);
+    // SAFETY: Screen DC released by the guard.
+    let dc = DcGuard(unsafe { GetDC(None) });
+    if dc.0.is_invalid() {
         return None;
     }
-    let _dc_guard = DcGuard(dc_raw);
-
     let mut bi = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
             biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
@@ -1152,13 +1176,12 @@ fn extract_hicon_bitmap(hicon: HICON) -> Option<IconBitmap> {
         },
         ..Default::default()
     };
-
     let mut bgra = vec![0u8; (width * height * 4) as usize];
-    // SAFETY: Reads top-down 32bpp BGRA pixel data into `bgra`.
-    let scanlines = unsafe {
+    // SAFETY: `bgra` holds exactly the requested scanlines.
+    let lines = unsafe {
         GetDIBits(
-            dc_raw,
-            icon_info.hbmColor,
+            dc.0,
+            bitmap,
             0,
             height,
             Some(bgra.as_mut_ptr().cast()),
@@ -1166,47 +1189,90 @@ fn extract_hicon_bitmap(hicon: HICON) -> Option<IconBitmap> {
             DIB_RGB_COLORS,
         )
     };
-    if scanlines == 0 {
-        return None;
-    }
+    (lines != 0).then_some((width, height, bgra))
+}
 
-    // Legacy 24-bit color icons have zeroed alpha bytes; restore opacity from `hbmMask` when needed.
+/// Pixels of a color icon or cursor.
+fn color_pixels(info: &ICONINFO) -> Option<(u32, u32, Vec<u8>)> {
+    let (width, height, mut bgra) = read_bitmap(info.hbmColor)?;
+    // Legacy 24-bit color icons have zeroed alpha bytes; restore opacity from `hbmMask`.
     if bgra.as_chunks::<4>().0.iter().all(|px| px[3] == 0) {
-        if !icon_info.hbmMask.is_invalid() {
-            let mut mask_bgra = vec![0u8; (width * height * 4) as usize];
-            // SAFETY: Reads monochrome mask expanded to 32bpp to determine transparent pixels.
-            let mask_lines = unsafe {
-                GetDIBits(
-                    dc_raw,
-                    icon_info.hbmMask,
-                    0,
-                    height,
-                    Some(mask_bgra.as_mut_ptr().cast()),
-                    &mut bi,
-                    DIB_RGB_COLORS,
-                )
+        let mask = read_bitmap(info.hbmMask)
+            .filter(|(w, h, _)| (*w, *h) == (width, height))
+            .map(|(_, _, mask)| mask);
+        for (i, px) in bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            px[3] = match &mask {
+                Some(m) if m[i * 4] != 0 => 0,
+                _ => 255,
             };
-            if mask_lines != 0 {
-                for (px, m) in bgra
-                    .as_chunks_mut::<4>()
-                    .0
-                    .iter_mut()
-                    .zip(mask_bgra.as_chunks::<4>().0.iter())
-                {
-                    px[3] = if m[0] == 0 { 255 } else { 0 };
-                }
-            } else {
-                for px in bgra.as_chunks_mut::<4>().0 {
-                    px[3] = 255;
-                }
-            }
-        } else {
-            for px in bgra.as_chunks_mut::<4>().0 {
-                px[3] = 255;
-            }
         }
     }
+    Some((width, height, bgra))
+}
 
+/// Pixels of a black and white cursor, whose mask holds the AND half above the XOR half.
+fn mono_pixels(info: &ICONINFO) -> Option<(u32, u32, Vec<u8>)> {
+    let (width, double, mask) = read_bitmap(info.hbmMask)?;
+    let height = double / 2;
+    let (and, xor) = mask.split_at((width * height * 4) as usize);
+    let bgra = and
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(xor.as_chunks::<4>().0)
+        .flat_map(|(and, xor)| match (and[0] != 0, xor[0] != 0) {
+            (false, false) => [0, 0, 0, 255],
+            (false, true) => [255, 255, 255, 255],
+            (true, false) => [0, 0, 0, 0],
+            // Inverts what is below it, which a plain image cannot do.
+            (true, true) => [0, 0, 0, 255],
+        })
+        .collect();
+    Some((width, height, bgra))
+}
+
+/// The number of a standard cursor, or the pixels of one the app made.
+fn describe_cursor(cursor: HCURSOR) -> Option<StreamCursor> {
+    for id in SYSTEM_CURSORS {
+        // SAFETY: Standard cursors are shared, so the same handle is returned in every process.
+        let standard = unsafe { LoadCursorW(None, PCWSTR(id as usize as *const u16)) };
+        if standard.is_ok_and(|s| s == cursor) {
+            return Some(StreamCursor::System(id));
+        }
+    }
+    let mut info = ICONINFO::default();
+    // SAFETY: The bitmaps it returns are owned by the guards below.
+    unsafe { GetIconInfo(HICON(cursor.0), &mut info) }.ok()?;
+    let _color_guard = GdiObjGuard(info.hbmColor);
+    let _mask_guard = GdiObjGuard(info.hbmMask);
+    let (width, height, bgra) = if info.hbmColor.is_invalid() {
+        mono_pixels(&info)?
+    } else {
+        color_pixels(&info)?
+    };
+    let max = u32::from(MAX_CURSOR_SIZE);
+    if width == 0 || height == 0 || width > max || height > max {
+        return None;
+    }
+    Some(StreamCursor::Image {
+        width: width as u16,
+        height: height as u16,
+        hot_x: info.xHotspot.min(width - 1) as u16,
+        hot_y: info.yHotspot.min(height - 1) as u16,
+        bgra,
+    })
+}
+
+fn extract_hicon_bitmap(hicon: HICON) -> Option<IconBitmap> {
+    let mut icon_info = ICONINFO::default();
+    // SAFETY: Extracts color/mask bitmaps from valid `HICON`.
+    if unsafe { GetIconInfo(hicon, &mut icon_info) }.is_err() {
+        return None;
+    }
+    let _color_guard = GdiObjGuard(icon_info.hbmColor);
+    let _mask_guard = GdiObjGuard(icon_info.hbmMask);
+
+    let (width, height, bgra) = color_pixels(&icon_info)?;
     bgra_to_rgba_scaled(&bgra, width, height, ICON_TARGET_SIZE)
 }
 
@@ -1465,6 +1531,52 @@ unsafe extern "system" fn win_event_proc(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cursors_are_sent_by_number_or_as_pixels() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateCursor, DestroyCursor, IDC_HAND, IDC_IBEAM, LoadCursorW,
+        };
+        // SAFETY: Standard cursors are shared and must not be freed.
+        let (text, hand) = unsafe { (LoadCursorW(None, IDC_IBEAM), LoadCursorW(None, IDC_HAND)) };
+        assert_eq!(
+            super::describe_cursor(text.unwrap()),
+            Some(StreamCursor::System(32513))
+        );
+        assert_eq!(
+            super::describe_cursor(hand.unwrap()),
+            Some(StreamCursor::System(32649))
+        );
+
+        // Top row black, second row white, the rest see-through.
+        let mut and = [0xFFu8; 128];
+        let mut xor = [0u8; 128];
+        and[..8].fill(0);
+        xor[4..8].fill(0xFF);
+        // SAFETY: Both planes are 32x32 at one bit per pixel.
+        let own =
+            unsafe { CreateCursor(None, 5, 7, 32, 32, and.as_ptr().cast(), xor.as_ptr().cast()) }
+                .unwrap();
+        let shape = super::describe_cursor(own);
+        // SAFETY: Created above.
+        unsafe {
+            let _ = DestroyCursor(own);
+        }
+        let Some(StreamCursor::Image {
+            width: 32,
+            height: 32,
+            hot_x: 5,
+            hot_y: 7,
+            bgra,
+        }) = shape
+        else {
+            panic!("unexpected cursor: {shape:?}");
+        };
+        let row = |y: usize| bgra[y * 32 * 4..][..4].to_vec();
+        assert_eq!(row(0), [0, 0, 0, 255]);
+        assert_eq!(row(1), [255, 255, 255, 255]);
+        assert_eq!(row(2), [0, 0, 0, 0]);
+    }
 
     #[test]
     fn border_resize_is_not_a_window_drag() {

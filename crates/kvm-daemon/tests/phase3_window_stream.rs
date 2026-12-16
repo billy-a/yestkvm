@@ -1,6 +1,6 @@
 use kvm_core::{
-    DpiScale, MonitorLink, MonitorRect, NetworkQuality, PeerId, ScreenEdge, StreamInputEvent,
-    StreamSpawnMode, StreamTarget, WindowId, WindowInfo,
+    DpiScale, MonitorLink, MonitorRect, NetworkQuality, PeerId, ScreenEdge, StreamCursor,
+    StreamInputEvent, StreamSpawnMode, StreamTarget, WindowId, WindowInfo,
 };
 use kvm_daemon::{MockClipboardProvider, SessionCoordinator};
 use kvm_discovery::{DeviceIdentity, InMemorySecretStore};
@@ -904,4 +904,42 @@ async fn streamed_app_is_listed_once() {
     assert!(!titles(&source_pc).iter().any(|(p, _)| *p == id_b));
     source_pc.unregister_outbound_stream(1);
     assert!(titles(&source_pc).iter().any(|(p, _)| *p == id_b));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn viewer_gets_the_apps_cursor_when_it_changes() {
+    for (cursor_pos, expected) in [((300, 200), 1), ((1500, 900), 0)] {
+        let (id_a, sess_a, id_b, sess_b, _listener) = make_paired_sessions().await;
+        let windows = MockWindowManager::new(vec![app_window(id_a, 9, "Notes")]);
+        windows.set_capture_rect(WindowId(9), (100, 100, 800, 600));
+        windows.set_cursor_pos(Some(cursor_pos));
+        windows.set_cursor_shape(Some(StreamCursor::System(32513)));
+        let mut coord = streaming_coordinator(&sess_a, id_a, id_b, windows);
+        coord.register_outbound_stream(4, StreamTarget::Window(WindowId(9)));
+        assert!(!coord.has_pointed_stream());
+        sess_b
+            .send_control(ControlMessage::WindowStreamInput {
+                stream_id: 4,
+                event: StreamInputEvent::MouseMoveAbs {
+                    u_norm: 16_000,
+                    v_norm: 11_000,
+                },
+            })
+            .unwrap();
+        step(&mut coord).await;
+        for _ in 0..3 {
+            coord.sync_stream_cursor();
+        }
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let mut cursors = Vec::new();
+        while let Ok(event) = sess_b.events().try_recv() {
+            if let SessionEvent::Control(ControlMessage::WindowStreamCursor { stream_id, cursor }) =
+                event
+            {
+                cursors.push((stream_id, cursor));
+            }
+        }
+        assert_eq!(cursors, vec![(4, StreamCursor::System(32513)); expected]);
+    }
 }

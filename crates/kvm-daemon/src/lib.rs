@@ -1,3 +1,4 @@
+mod app_badge;
 pub mod clipboard;
 pub mod coordinator;
 pub mod p2p;
