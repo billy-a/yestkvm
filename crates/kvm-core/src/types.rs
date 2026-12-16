@@ -148,6 +148,10 @@ pub enum StreamInputEvent {
     },
     /// Explicit request to focus or restore the streamed host window.
     FocusRequest,
+    /// Viewer lost focus or closed: release every key and button it pressed on the host.
+    ReleaseAll,
+    /// The viewer was resized: make the streamed window this many pixels, so it stays 1:1.
+    Resize { width: u32, height: u32 },
 }
 
 /// Identifies whether a stream captures a single window or an entire local/virtual monitor.
@@ -187,4 +191,54 @@ pub struct DisplayOutputInfo {
     pub dpi_scale: u32,
     pub is_primary: bool,
     pub is_virtual: bool,
+    /// Monitor name from Windows (for example `VDD by MTT`).
+    #[serde(default)]
+    pub friendly_name: String,
+    /// Stable monitor device path; unlike `monitor_id` it survives Extend and Detach.
+    #[serde(default)]
+    pub device_path: String,
+    #[serde(default)]
+    pub refresh_hz: u32,
+}
+
+/// Where the virtual monitor stands, from driver install to a separate extended desktop.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub enum VddState {
+    #[default]
+    NotInstalled,
+    PackageDownloaded,
+    DriverDisabledOrError,
+    /// Driver running, virtual monitor not part of the desktop.
+    Detached,
+    /// Virtual monitor mirrors a physical one.
+    DuplicatedOnPrimary,
+    ExtendedActive,
+}
+
+impl VddState {
+    pub const fn is_installed(self) -> bool {
+        matches!(
+            self,
+            Self::Detached | Self::DuplicatedOnPrimary | Self::ExtendedActive
+        )
+    }
+
+    pub const fn summary(self) -> &'static str {
+        match self {
+            Self::NotInstalled => {
+                "Not installed. Install the driver to add a virtual second monitor."
+            }
+            Self::PackageDownloaded => "Driver downloaded but not installed yet.",
+            Self::DriverDisabledOrError => {
+                "Driver present but not running. Install again or check Device Manager."
+            }
+            Self::Detached => "Ready. Turn it on to send apps to the other PC.",
+            Self::DuplicatedOnPrimary => {
+                "Only mirroring your screen. Turn it on to send apps to the other PC."
+            }
+            Self::ExtendedActive => {
+                "On. Drag an app to the edge next to the other PC to use it there."
+            }
+        }
+    }
 }

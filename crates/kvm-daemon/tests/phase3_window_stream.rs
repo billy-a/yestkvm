@@ -7,7 +7,8 @@ use kvm_discovery::{DeviceIdentity, InMemorySecretStore};
 use kvm_input_capture::mock::MockInputCapture;
 use kvm_input_emulation::{EmulatedInputEvent, EmulationError, InputEmulation};
 use kvm_proto::{
-    ControlMessage, HybridConfig, HybridListener, HybridSession, PeerAuthPolicy, TransportSession,
+    ControlMessage, HybridConfig, HybridListener, HybridSession, PeerAuthPolicy, SessionEvent,
+    TransportSession,
 };
 use kvm_stream::{
     EncodedVideoFrame, FRAME_FLAG_KEYFRAME, StreamCodec, VideoFrameCipher,
@@ -557,4 +558,350 @@ async fn focus_window_req_exits_fullscreen_for_non_viewer_local_windows() {
         fs_rx.try_recv().is_ok(),
         "focusing non-viewer local window must request viewer fullscreen exit"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn viewer_release_all_and_stream_end_release_what_the_viewer_held() {
+    let (id_a, sess_a, _id_b, sess_b, _listener) = make_paired_sessions().await;
+    let emitted = Arc::new(Mutex::new(Vec::<EmulatedInputEvent>::new()));
+    let mut coord_a = SessionCoordinator::start_full(
+        Arc::clone(&sess_a),
+        id_a,
+        Box::new(MockInputCapture::new()),
+        Box::new(SharedEmu(Arc::clone(&emitted))),
+        Box::new(MockWindowManager::default()),
+        Box::new(MockClipboardProvider::default()),
+        None,
+        NetworkQuality::Ethernet,
+        false,
+        true,
+    )
+    .unwrap();
+    let target = StreamTarget::Display {
+        monitor_id: r"\\.\DISPLAY2".into(),
+        rect_x: 1920,
+        rect_y: 0,
+        rect_w: 1920,
+        rect_h: 1080,
+    };
+    let press = |button| StreamInputEvent::MouseButton {
+        button,
+        pressed: true,
+    };
+    let key_a = StreamInputEvent::KeyEvent {
+        scan_code: 0x1E,
+        virtual_key: 0x41,
+        pressed: true,
+    };
+    let released_button = EmulatedInputEvent::MouseButton {
+        button: 1,
+        pressed: false,
+    };
+    let released_key = EmulatedInputEvent::Key {
+        scan_code: 0x1E,
+        virtual_key: 0x41,
+        pressed: false,
+    };
+
+    for end_by_stopping in [false, true] {
+        emitted.lock().unwrap().clear();
+        coord_a.register_outbound_stream(7, target.clone());
+        let mut events = vec![press(1), key_a];
+        if !end_by_stopping {
+            events.push(StreamInputEvent::ReleaseAll);
+        }
+        let expected = 2 + usize::from(!end_by_stopping) * 2;
+        for event in events {
+            sess_b
+                .send_control(ControlMessage::WindowStreamInput {
+                    stream_id: 7,
+                    event,
+                })
+                .unwrap();
+        }
+        for _ in 0..8 {
+            if emitted.lock().unwrap().len() >= expected {
+                break;
+            }
+            let _ = tokio::time::timeout(Duration::from_secs(2), coord_a.step())
+                .await
+                .expect("step timeout");
+        }
+        if end_by_stopping {
+            coord_a.unregister_outbound_stream(7);
+        }
+        let events = emitted.lock().unwrap().clone();
+        assert!(events.contains(&released_button), "{events:?}");
+        assert!(events.contains(&released_key), "{events:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_mouse_brings_the_cursor_back_from_the_virtual_monitor() {
+    let (id_a, sess_a, _id_b, sess_b, _listener) = make_paired_sessions().await;
+    let emitted = Arc::new(Mutex::new(Vec::<EmulatedInputEvent>::new()));
+    let mut coord = SessionCoordinator::start_full(
+        Arc::clone(&sess_a),
+        id_a,
+        Box::new(MockInputCapture::new()),
+        Box::new(SharedEmu(Arc::clone(&emitted))),
+        Box::new(MockWindowManager::default()),
+        Box::new(MockClipboardProvider::default()),
+        None,
+        NetworkQuality::Ethernet,
+        false,
+        true,
+    )
+    .unwrap();
+    coord.set_virtual_rects(vec![(2560, 1600, 4480, 2680)]);
+    assert!(coord.process_local_cursor_pos(800, 600).is_none());
+
+    let home = EmulatedInputEvent::MouseMoveAbs { x: 800, y: 600 };
+    coord.register_outbound_stream(9, StreamTarget::Window(WindowId(5)));
+
+    // While the peer is using the app, local jitter must not steal the cursor.
+    sess_b
+        .send_control(ControlMessage::WindowStreamInput {
+            stream_id: 9,
+            event: StreamInputEvent::MouseWheel {
+                delta_x: 0,
+                delta_y: 120,
+            },
+        })
+        .unwrap();
+    for _ in 0..8 {
+        if !emitted.lock().unwrap().is_empty() {
+            break;
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(2), coord.step())
+            .await
+            .expect("viewer input");
+    }
+    assert!(coord.process_local_cursor_pos(3000, 1700).is_none());
+    assert!(coord.process_local_cursor_pos(3010, 1700).is_none());
+    assert!(!emitted.lock().unwrap().contains(&home));
+
+    // The peer went idle: resting there is fine, moving means the local user wants it back.
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    assert!(coord.process_local_cursor_pos(3010, 1700).is_none());
+    assert!(!emitted.lock().unwrap().contains(&home));
+    assert!(coord.process_local_cursor_pos(3011, 1700).is_none());
+    assert!(emitted.lock().unwrap().contains(&home));
+}
+
+fn full_hd(id: &str) -> MonitorRect {
+    MonitorRect {
+        id: id.into(),
+        x: 0,
+        y: 0,
+        width: 1920,
+        height: 1080,
+        dpi_scale: DpiScale::STANDARD,
+    }
+}
+
+fn app_window(peer: PeerId, id: u64, title: &str) -> WindowInfo {
+    WindowInfo {
+        window_id: WindowId(id),
+        peer_id: peer,
+        app_name: title.to_lowercase(),
+        title: title.into(),
+        icon_hash: None,
+        peer_name: String::new(),
+        thumbnail_hash: None,
+        is_elevated: false,
+        last_active_ms: id,
+    }
+}
+
+/// A coordinator whose right edge leads to the peer, with streaming and drag turned on.
+fn streaming_coordinator(
+    session: &Arc<HybridSession>,
+    local: PeerId,
+    peer: PeerId,
+    windows: MockWindowManager,
+) -> SessionCoordinator {
+    windows.set_monitors(vec![full_hd("MON1")]);
+    let mut coord = SessionCoordinator::start_full(
+        Arc::clone(session),
+        local,
+        Box::new(MockInputCapture::new()),
+        Box::new(SharedEmu(Arc::default())),
+        Box::new(windows),
+        Box::new(MockClipboardProvider::default()),
+        None,
+        NetworkQuality::Ethernet,
+        false,
+        true,
+    )
+    .unwrap();
+    coord
+        .topology_mut()
+        .set_peer_monitors(local, vec![full_hd("MON1")]);
+    coord
+        .topology_mut()
+        .set_peer_monitors(peer, vec![full_hd("MON2")]);
+    coord.add_monitor_link(MonitorLink {
+        source_peer: local,
+        source_monitor_id: "MON1".into(),
+        source_edge: ScreenEdge::Right,
+        target_peer: peer,
+        target_monitor_id: "MON2".into(),
+    });
+    coord.set_window_streaming_flags(true, true);
+    coord
+}
+
+async fn hold_at_right_edge(coord: &mut SessionCoordinator) -> bool {
+    assert!(coord.process_local_cursor_pos(1919, 500).is_none());
+    tokio::time::sleep(Duration::from_millis(75)).await;
+    coord.process_local_cursor_pos(1919, 500).is_some()
+}
+
+async fn step(coord: &mut SessionCoordinator) {
+    tokio::time::timeout(Duration::from_secs(2), coord.step())
+        .await
+        .expect("step timeout")
+        .unwrap();
+}
+
+async fn next_edge_message(session: &HybridSession) -> ControlMessage {
+    loop {
+        let event = tokio::time::timeout(Duration::from_secs(2), session.events().recv_async())
+            .await
+            .expect("peer message timeout")
+            .unwrap();
+        if let SessionEvent::Control(
+            msg
+            @ (ControlMessage::ScreenEdgeReturn { .. } | ControlMessage::ScreenEdgeEnter { .. }),
+        ) = event
+        {
+            return msg;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn window_dragged_with_the_peers_mouse_goes_to_the_peer() {
+    let (id_a, sess_a, id_b, sess_b, _listener) = make_paired_sessions().await;
+    let windows = MockWindowManager::default();
+    windows.set_dragged_window(Some(WindowId(55)));
+    let mut coord = streaming_coordinator(&sess_a, id_a, id_b, windows);
+    let (drag_tx, drag_rx) = flume::unbounded();
+    coord.set_drag_stream_sender(drag_tx);
+
+    sess_b
+        .send_control(ControlMessage::ScreenEdgeEnter { x: 1900, y: 500 })
+        .unwrap();
+    sess_b
+        .send_control(ControlMessage::MouseButton {
+            button: 1,
+            pressed: true,
+        })
+        .unwrap();
+    step(&mut coord).await;
+    step(&mut coord).await;
+    assert!(coord.is_remote_controlling_us());
+
+    assert!(hold_at_right_edge(&mut coord).await);
+    assert_eq!(drag_rx.try_recv().ok().map(|d| d.0), Some(WindowId(55)));
+    assert!(!coord.is_remote_controlling_us());
+    assert!(
+        !coord.is_forwarding_active(),
+        "the mouse belongs to the peer, so it goes back rather than being forwarded"
+    );
+    assert!(matches!(
+        next_edge_message(&sess_b).await,
+        ControlMessage::ScreenEdgeReturn { .. }
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_drag_works_after_the_peers_mouse_was_left_here() {
+    let (id_a, sess_a, id_b, sess_b, _listener) = make_paired_sessions().await;
+    let windows = MockWindowManager::default();
+    windows.set_dragged_window(Some(WindowId(55)));
+    let mut coord = streaming_coordinator(&sess_a, id_a, id_b, windows);
+    let (drag_tx, drag_rx) = flume::unbounded();
+    coord.set_drag_stream_sender(drag_tx);
+
+    sess_b
+        .send_control(ControlMessage::ScreenEdgeEnter { x: 1900, y: 500 })
+        .unwrap();
+    step(&mut coord).await;
+    assert!(coord.is_remote_controlling_us());
+
+    assert!(hold_at_right_edge(&mut coord).await);
+    assert_eq!(drag_rx.try_recv().ok().map(|d| d.0), Some(WindowId(55)));
+    assert!(coord.is_forwarding_active());
+    assert!(matches!(
+        next_edge_message(&sess_b).await,
+        ControlMessage::ScreenEdgeEnter { .. }
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn viewer_dragged_back_is_returned_instead_of_streamed() {
+    let (id_a, sess_a, id_b, _sess_b, _listener) = make_paired_sessions().await;
+    let windows = MockWindowManager::new(vec![app_window(id_a, 70, "Viewer")]);
+    windows.set_own_dragged_window(Some(WindowId(70)));
+    let mut coord = streaming_coordinator(&sess_a, id_a, id_b, windows);
+    let (drag_tx, drag_rx) = flume::unbounded();
+    let (return_tx, return_rx) = flume::unbounded();
+    coord.set_drag_stream_sender(drag_tx);
+    coord.set_viewer_return_sender(return_tx);
+    coord.set_viewer_windows(&[(WindowId(70), WindowId(9))].into());
+
+    assert!(hold_at_right_edge(&mut coord).await);
+    assert_eq!(return_rx.try_recv().ok(), Some(WindowId(70)));
+    assert!(drag_rx.try_recv().is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn streamed_app_is_listed_once() {
+    let (id_a, sess_a, id_b, sess_b, _listener) = make_paired_sessions().await;
+    let titles = |coord: &SessionCoordinator| -> Vec<(PeerId, String)> {
+        let mut all: Vec<_> = coord
+            .switcher()
+            .aggregator()
+            .query("")
+            .into_iter()
+            .map(|w| (w.peer_id, w.title.clone()))
+            .collect();
+        all.sort_by(|a, b| a.1.cmp(&b.1));
+        all
+    };
+
+    // PC that shows the app: its viewer is listed under the app's name, the source is not.
+    let windows = MockWindowManager::new(vec![app_window(id_a, 70, "Viewer")]);
+    let mut viewer_pc = streaming_coordinator(&sess_a, id_a, id_b, windows);
+    sess_b
+        .send_control(ControlMessage::WindowListSnapshot {
+            peer_id: id_b,
+            windows: vec![
+                app_window(id_b, 9, "Calculator"),
+                app_window(id_b, 10, "Notes"),
+            ],
+        })
+        .unwrap();
+    step(&mut viewer_pc).await;
+    viewer_pc.set_viewer_windows(&[(WindowId(70), WindowId(9))].into());
+    assert_eq!(
+        titles(&viewer_pc),
+        [
+            (id_a, "Calculator".to_string()),
+            (id_b, "Notes".to_string())
+        ]
+    );
+    viewer_pc.set_viewer_windows(&[].into());
+    assert_eq!(titles(&viewer_pc).len(), 3);
+
+    // PC that runs the app: the source is hidden for as long as it is streamed.
+    let windows = MockWindowManager::new(vec![app_window(id_b, 9, "Calculator")]);
+    let mut source_pc = streaming_coordinator(&sess_b, id_b, id_a, windows);
+    source_pc.sync_local_windows().unwrap();
+    source_pc.register_outbound_stream(1, StreamTarget::Window(WindowId(9)));
+    assert!(!titles(&source_pc).iter().any(|(p, _)| *p == id_b));
+    source_pc.unregister_outbound_stream(1);
+    assert!(titles(&source_pc).iter().any(|(p, _)| *p == id_b));
 }

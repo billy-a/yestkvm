@@ -12,6 +12,7 @@ use kvm_ipc::{DiagnosticsSnapshot, OverlayIpcEvent};
 use kvm_proto::{
     CoalescerPump, ControlMessage, FocusOutcome, HybridSession, SessionEvent, TransportSession,
 };
+use kvm_stream::ScreenRect;
 use kvm_window_mgr::WindowManager;
 use kvm_window_mgr::mock::MockWindowManager;
 use std::collections::HashMap;
@@ -60,6 +61,15 @@ pub struct SessionCoordinator {
     extended_display_active: bool,
     drag_edge_since: Option<(WindowId, Instant)>,
     outbound_streams: HashMap<u64, StreamTarget>,
+    /// Non-modifier keys a stream viewer is holding down, as `(scan_code, virtual_key)`.
+    stream_keys: Vec<(u32, u32)>,
+    viewer_return_tx: Option<flume::Sender<WindowId>>,
+    drag_held: bool,
+    /// Virtual monitors on this PC. Nobody sees them here, so the local cursor must not stay there.
+    virtual_rects: Vec<ScreenRect>,
+    last_visible_cursor: Option<(i32, i32)>,
+    last_hidden_cursor: Option<(i32, i32)>,
+    last_viewer_mouse: Option<Instant>,
 }
 
 impl SessionCoordinator {
@@ -168,6 +178,13 @@ impl SessionCoordinator {
             extended_display_active: false,
             drag_edge_since: None,
             outbound_streams: HashMap::new(),
+            stream_keys: Vec::new(),
+            viewer_return_tx: None,
+            drag_held: false,
+            virtual_rects: Vec::new(),
+            last_visible_cursor: None,
+            last_hidden_cursor: None,
+            last_viewer_mouse: None,
         })
     }
 
@@ -199,7 +216,7 @@ impl SessionCoordinator {
                     || w.title.contains("Yest KVM Extended Display")
                     || w.title.contains("Yest KVM Stream")
             });
-            if !is_viewer {
+            if !is_viewer && !self.switcher.viewer_sources().contains_key(&window_id) {
                 let _ = tx.try_send(());
             }
         }
@@ -248,14 +265,34 @@ impl SessionCoordinator {
 
     pub fn register_outbound_stream(&mut self, stream_id: u64, target: StreamTarget) {
         self.outbound_streams.insert(stream_id, target);
+        self.hide_streamed_sources();
     }
 
     pub fn unregister_outbound_stream(&mut self, stream_id: u64) {
-        self.outbound_streams.remove(&stream_id);
+        if self.outbound_streams.remove(&stream_id).is_some() {
+            self.hide_streamed_sources();
+            self.release_stream_input();
+        }
+    }
+
+    /// Releases every key and button that stream viewers are holding on this PC.
+    fn release_stream_input(&mut self) {
+        for (scan_code, virtual_key) in std::mem::take(&mut self.stream_keys) {
+            if let Err(e) = self.emulation.emit(EmulatedInputEvent::Key {
+                scan_code,
+                virtual_key,
+                pressed: false,
+            }) {
+                tracing::warn!("failed releasing a streamed key: {e}");
+            }
+        }
+        self.release_local_inbound_modifiers();
     }
 
     pub fn clear_outbound_streams(&mut self) {
+        self.release_stream_input();
         self.outbound_streams.clear();
+        self.hide_streamed_sources();
         self.extended_display_active = false;
     }
 
@@ -487,7 +524,22 @@ impl SessionCoordinator {
 
     /// Enumerates local physical displays and broadcasts `MonitorTopologySync` to the peer.
     pub fn sync_local_monitors(&mut self) -> Result<Vec<MonitorRect>, String> {
-        let monitors = self.switcher.list_local_monitors()?;
+        let mut monitors = self.switcher.list_local_monitors()?;
+        // The virtual monitor belongs to the stream, not to the KVM edge layout.
+        let virtual_outputs: Vec<_> = kvm_stream::probe_display_outputs()
+            .into_iter()
+            .filter(|o| o.is_virtual)
+            .collect();
+        self.set_virtual_rects(
+            virtual_outputs
+                .iter()
+                .map(|o| (o.x, o.y, o.x + o.width, o.y + o.height))
+                .collect(),
+        );
+        let virtual_ids: Vec<String> = virtual_outputs.into_iter().map(|o| o.monitor_id).collect();
+        if monitors.iter().any(|m| !virtual_ids.contains(&m.id)) {
+            monitors.retain(|m| !virtual_ids.contains(&m.id));
+        }
         let local_peer = self.switcher.local_peer_id();
         self.topology
             .set_peer_monitors(local_peer, monitors.clone());
@@ -513,65 +565,206 @@ impl SessionCoordinator {
         Ok(count)
     }
 
+    /// `(left, top, right, bottom)` of every virtual monitor on this PC.
+    pub fn virtual_rects(&self) -> &[ScreenRect] {
+        &self.virtual_rects
+    }
+
+    pub fn set_virtual_rects(&mut self, rects: Vec<ScreenRect>) {
+        self.virtual_rects = rects;
+    }
+
+    fn on_virtual_monitor(&self, x: i32, y: i32) -> bool {
+        self.virtual_rects
+            .iter()
+            .any(|r| x >= r.0 && x < r.2 && y >= r.1 && y < r.3)
+    }
+
+    /// The peer clicking in a parked app moves this PC's cursor onto the virtual monitor. Bring it
+    /// back once it moves without the peer's input, which means someone is using the mouse here.
+    fn bring_cursor_back(&mut self, x: i32, y: i32) {
+        const PEER_ACTIVE: Duration = Duration::from_millis(250);
+        let moved = self.last_hidden_cursor.replace((x, y)) != Some((x, y));
+        let peer_active = self.inbound_mouse_buttons.any_pressed()
+            || self
+                .last_viewer_mouse
+                .is_some_and(|t| t.elapsed() < PEER_ACTIVE);
+        if !moved || peer_active {
+            return;
+        }
+        if let Some((x, y)) = self
+            .last_visible_cursor
+            .or_else(|| self.topology.primary_center(self.switcher.local_peer_id()))
+        {
+            let _ = self
+                .emulation
+                .emit(EmulatedInputEvent::MouseMoveAbs { x, y });
+        }
+    }
+
+    /// A window that may be handed to the peer: any local app, or a viewer going back home.
+    fn dragged_window(&self) -> Option<WindowId> {
+        if !self.window_streaming_enabled {
+            return None;
+        }
+        self.switcher.dragged_viewer().or_else(|| {
+            self.drag_to_stream_enabled
+                .then(|| self.switcher.active_drag_window())
+                .flatten()
+        })
+    }
+
+    /// Hands a window held at the linked edge for 50 ms to the peer, and the mouse with it.
+    fn process_window_drag(
+        &mut self,
+        window: WindowId,
+        x: i32,
+        y: i32,
+    ) -> Option<(ScreenEdge, EdgeTransition)> {
+        const HOLD: Duration = Duration::from_millis(50);
+        const INWARD_PX: i32 = 64;
+        let at_edge = self
+            .topology
+            .detect_edge_crossing_at(self.switcher.local_peer_id(), x, y, 3)
+            .filter(|(_, t)| t.target_peer == self.session.peer_id());
+        let Some((edge, transition)) = at_edge else {
+            self.drag_edge_since = None;
+            return None;
+        };
+        match self.drag_edge_since {
+            Some((held, since)) if held == window => {
+                if since.elapsed() < HOLD {
+                    return None;
+                }
+            }
+            _ => {
+                self.drag_edge_since = Some((window, Instant::now()));
+                return None;
+            }
+        }
+        self.drag_edge_since = None;
+
+        // Leave the edge before ending the drag, or Windows snaps the window to half the screen.
+        let (ix, iy) = match edge {
+            ScreenEdge::Left => (x + INWARD_PX, y),
+            ScreenEdge::Right => (x - INWARD_PX, y),
+            ScreenEdge::Top => (x, y + INWARD_PX),
+            ScreenEdge::Bottom => (x, y - INWARD_PX),
+        };
+        let _ = self
+            .emulation
+            .emit(EmulatedInputEvent::MouseMoveAbs { x: ix, y: iy });
+        self.switcher.cancel_drag_and_clamp(window);
+        let by_peer = self.remote_controlling_us && self.inbound_mouse_buttons.any_pressed();
+        tracing::info!(?window, by_peer, "window dragged to the other PC");
+        self.edge_detector.mark_returned();
+        self.remote_controlling_us = false;
+        self.entered_at = None;
+        if by_peer {
+            self.release_local_inbound_modifiers();
+            self.park_local_cursor();
+            let _ = self.session.send_control(ControlMessage::ScreenEdgeReturn {
+                edge,
+                x: transition.x,
+                y: transition.y,
+            });
+        } else {
+            // The real release is swallowed once input goes to the peer, which would leave the
+            // button down here.
+            let _ = self.emulation.emit(EmulatedInputEvent::MouseButton {
+                button: 1,
+                pressed: false,
+            });
+            let _ = self.pump.flush_now();
+            let _ = self.session.send_control(ControlMessage::ScreenEdgeEnter {
+                x: transition.x,
+                y: transition.y,
+            });
+            self.set_forwarding_active(true);
+            self.park_local_cursor();
+        }
+        if self.switcher.viewer_sources().contains_key(&window) {
+            if let Some(tx) = &self.viewer_return_tx {
+                let _ = tx.try_send(window);
+            }
+        } else if let Some(tx) = &self.drag_stream_tx {
+            let _ = tx.try_send((window, transition.x, transition.y));
+        }
+        Some((edge, transition))
+    }
+
+    /// Whether a window arriving from the peer should still follow the cursor.
+    pub const fn is_drag_held(&self) -> bool {
+        self.drag_held
+    }
+
+    fn end_drag(&mut self) {
+        self.drag_held = false;
+        if let Some(tx) = &self.drag_release_tx {
+            let _ = tx.try_send(());
+        }
+    }
+
+    pub fn set_viewer_return_sender(&mut self, tx: flume::Sender<WindowId>) {
+        self.viewer_return_tx = Some(tx);
+    }
+
+    /// Records which local viewer windows show which peer windows.
+    pub fn set_viewer_windows(&mut self, viewers: &HashMap<WindowId, WindowId>) {
+        let peer = self.session.peer_id();
+        let sources: HashMap<_, _> = viewers
+            .iter()
+            .map(|(viewer, source)| (*viewer, (peer, *source)))
+            .collect();
+        if &sources == self.switcher.viewer_sources() {
+            return;
+        }
+        self.switcher.set_viewer_sources(sources);
+        self.hide_streamed_sources();
+        let _ = self.sync_local_windows();
+    }
+
+    /// A streamed app is listed once, as its window on the PC where it is shown.
+    fn hide_streamed_sources(&mut self) {
+        let local = self.switcher.local_peer_id();
+        let hidden = self
+            .outbound_streams
+            .values()
+            .filter_map(|t| match t {
+                StreamTarget::Window(id) => Some((local, *id)),
+                StreamTarget::Display { .. } => None,
+            })
+            .chain(self.switcher.viewer_sources().values().copied())
+            .collect();
+        self.switcher.set_hidden_windows(hidden);
+    }
+
     /// Evaluates cursor position for screen-edge transition to the connected remote peer.
     pub fn process_local_cursor_pos(
         &mut self,
         cursor_x: i32,
         cursor_y: i32,
     ) -> Option<(ScreenEdge, EdgeTransition)> {
+        if self.on_virtual_monitor(cursor_x, cursor_y) {
+            self.drag_edge_since = None;
+            self.bring_cursor_back(cursor_x, cursor_y);
+            return None;
+        }
+        self.last_hidden_cursor = None;
+        self.last_visible_cursor = Some((cursor_x, cursor_y));
         if self.forwarding_active || self.extended_display_active || self.cursor_locked {
             self.drag_edge_since = None;
             return None;
         }
-        let local_peer = self.switcher.local_peer_id();
-        if self.window_streaming_enabled
-            && self.drag_to_stream_enabled
-            && let Some(drag_wid) = self.switcher.active_drag_window()
-        {
-            if let Some((edge, transition)) = self
-                .topology
-                .detect_edge_crossing_at(local_peer, cursor_x, cursor_y, 3)
-                && transition.target_peer == self.session.peer_id()
-            {
-                let already_streaming = self
-                    .outbound_streams
-                    .values()
-                    .any(|t| *t == StreamTarget::Window(drag_wid));
-                if !already_streaming {
-                    let now = Instant::now();
-                    let triggered = match self.drag_edge_since {
-                        Some((prev_wid, since)) if prev_wid == drag_wid => {
-                            now.saturating_duration_since(since) >= Duration::from_millis(50)
-                        }
-                        _ => {
-                            self.drag_edge_since = Some((drag_wid, now));
-                            false
-                        }
-                    };
-                    if triggered {
-                        self.drag_edge_since = None;
-                        self.switcher.cancel_drag_and_clamp(drag_wid);
-                        if let Some(tx) = &self.drag_stream_tx {
-                            let _ = tx.try_send((drag_wid, transition.x, transition.y));
-                        }
-                        self.edge_detector.mark_returned();
-                        let _ = self.pump.flush_now();
-                        let _ = self.session.send_control(ControlMessage::ScreenEdgeEnter {
-                            x: transition.x,
-                            y: transition.y,
-                        });
-                        self.remote_controlling_us = false;
-                        self.entered_at = None;
-                        self.set_forwarding_active(true);
-                        self.park_local_cursor();
-                        return Some((edge, transition));
-                    }
-                }
-                return None;
-            }
+        if let Some(window) = self.dragged_window() {
+            return self.process_window_drag(window, cursor_x, cursor_y);
+        }
+        // The peer's own movement decides when it goes back; see `check_return_edge`.
+        if self.remote_controlling_us {
             self.drag_edge_since = None;
             return None;
         }
+        let local_peer = self.switcher.local_peer_id();
         self.drag_edge_since = None;
         if self.switcher.any_mouse_button_held() {
             return None;
@@ -789,6 +982,8 @@ impl SessionCoordinator {
                     let _ = self
                         .session
                         .send_control(ControlMessage::MouseButton { button, pressed });
+                } else if button == 1 && !pressed && self.drag_held {
+                    self.end_drag();
                 }
             }
             CapturedInputEvent::MouseWheel { delta_x, delta_y } => {
@@ -930,11 +1125,8 @@ impl SessionCoordinator {
             ControlMessage::MouseButton { button, pressed } => {
                 self.last_input_activity = Instant::now();
                 self.inbound_mouse_buttons.set_pressed(button, pressed);
-                if button == 1
-                    && !pressed
-                    && let Some(tx) = &self.drag_release_tx
-                {
-                    let _ = tx.try_send(());
+                if button == 1 && !pressed {
+                    self.end_drag();
                 }
                 if let Err(err) = self
                     .emulation
@@ -963,6 +1155,7 @@ impl SessionCoordinator {
                 self.forwarding_active = false;
                 self.capture.set_forwarding_active(false);
                 self.remote_controlling_us = true;
+                self.drag_held = true;
                 self.entered_at = Some(Instant::now());
                 self.edge_detector.mark_returned();
             }
@@ -973,6 +1166,7 @@ impl SessionCoordinator {
                 self.park_local_cursor();
             }
             ControlMessage::ScreenEdgeReturn { edge: _, x, y } => {
+                self.drag_held = self.outbound_mouse_buttons.any_pressed();
                 self.set_forwarding_active(false);
                 self.remote_controlling_us = false;
                 self.entered_at = None;
@@ -1124,6 +1318,15 @@ impl SessionCoordinator {
 
     fn handle_window_stream_input(&mut self, target: &StreamTarget, event: StreamInputEvent) {
         self.last_input_activity = Instant::now();
+        if matches!(
+            event,
+            StreamInputEvent::MouseMoveAbs { .. }
+                | StreamInputEvent::MouseDelta { .. }
+                | StreamInputEvent::MouseButton { .. }
+                | StreamInputEvent::MouseWheel { .. }
+        ) {
+            self.last_viewer_mouse = Some(self.last_input_activity);
+        }
         let needs_focus = matches!(
             event,
             StreamInputEvent::FocusRequest
@@ -1171,7 +1374,15 @@ impl SessionCoordinator {
                     .emulation
                     .emit(EmulatedInputEvent::MouseMoveDelta { dx, dy });
             }
+            StreamInputEvent::ReleaseAll => self.release_stream_input(),
+            StreamInputEvent::Resize { width, height } => {
+                if let StreamTarget::Window(id) = target {
+                    let size = (width.min(16_384) as i32, height.min(16_384) as i32);
+                    kvm_stream::resize_parked_window(id.0, size, &self.virtual_rects);
+                }
+            }
             StreamInputEvent::MouseButton { button, pressed } => {
+                self.inbound_mouse_buttons.set_pressed(button, pressed);
                 let _ = self
                     .emulation
                     .emit(EmulatedInputEvent::MouseButton { button, pressed });
@@ -1188,6 +1399,11 @@ impl SessionCoordinator {
             } => {
                 if let Some(mod_key) = vk_to_modifier(virtual_key) {
                     self.inbound_modifiers.set_pressed(mod_key, pressed);
+                } else {
+                    self.stream_keys.retain(|k| *k != (scan_code, virtual_key));
+                    if pressed {
+                        self.stream_keys.push((scan_code, virtual_key));
+                    }
                 }
                 let _ = self.emulation.emit(EmulatedInputEvent::Key {
                     scan_code,

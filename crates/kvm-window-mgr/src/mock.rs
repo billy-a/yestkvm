@@ -14,6 +14,7 @@ pub struct MockWindowManager {
     capture_rects: Mutex<HashMap<WindowId, (i32, i32, i32, i32)>>,
     foreground_window: Mutex<Option<WindowId>>,
     dragged_window: Mutex<Option<WindowId>>,
+    own_dragged_window: Mutex<Option<WindowId>>,
     monitors: Mutex<Vec<MonitorRect>>,
     cursor: Mutex<Option<(i32, i32)>>,
     mouse_button_held: Mutex<bool>,
@@ -30,6 +31,7 @@ impl MockWindowManager {
             capture_rects: Mutex::new(HashMap::new()),
             foreground_window: Mutex::new(None),
             dragged_window: Mutex::new(None),
+            own_dragged_window: Mutex::new(None),
             monitors: Mutex::new(Vec::new()),
             cursor: Mutex::new(None),
             mouse_button_held: Mutex::new(false),
@@ -72,6 +74,13 @@ impl MockWindowManager {
     pub fn set_dragged_window(&self, window_id: Option<WindowId>) {
         *self
             .dragged_window
+            .lock()
+            .expect("mock drag mutex poisoned") = window_id;
+    }
+
+    pub fn set_own_dragged_window(&self, window_id: Option<WindowId>) {
+        *self
+            .own_dragged_window
             .lock()
             .expect("mock drag mutex poisoned") = window_id;
     }
@@ -188,6 +197,13 @@ impl WindowManager for MockWindowManager {
     fn active_drag_window(&self) -> Option<WindowId> {
         *self
             .dragged_window
+            .lock()
+            .expect("mock drag mutex poisoned")
+    }
+
+    fn active_own_drag_window(&self) -> Option<WindowId> {
+        *self
+            .own_dragged_window
             .lock()
             .expect("mock drag mutex poisoned")
     }

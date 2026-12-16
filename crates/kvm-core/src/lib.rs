@@ -13,7 +13,7 @@ pub use topology::{
 };
 pub use types::{
     DisplayOutputInfo, DpiScale, KvmState, MonitorRect, PeerId, ScreenEdge, StreamInputEvent,
-    StreamSpawnMode, StreamTarget, WindowId, WindowInfo,
+    StreamSpawnMode, StreamTarget, VddState, WindowId, WindowInfo,
 };
 
 #[cfg(test)]

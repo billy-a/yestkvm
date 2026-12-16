@@ -5,6 +5,10 @@ pub mod session;
 pub mod transport;
 
 #[cfg(target_os = "windows")]
+pub mod vdd_display;
+#[cfg(target_os = "windows")]
+pub mod vdd_driver;
+#[cfg(target_os = "windows")]
 mod win_capture;
 #[cfg(target_os = "windows")]
 mod win_codec;
@@ -12,7 +16,8 @@ mod win_codec;
 mod win_viewer;
 
 pub use kvm_core::{
-    DisplayOutputInfo, PeerId, StreamInputEvent, StreamSpawnMode, StreamTarget, WindowId,
+    DisplayOutputInfo, PeerId, ScreenEdge, StreamInputEvent, StreamSpawnMode, StreamTarget,
+    VddState, WindowId,
 };
 pub use session::{
     SelfTestReport, WindowStreamReceiverHandle, WindowStreamSenderHandle,
@@ -166,29 +171,106 @@ pub fn probe_display_outputs() -> Vec<DisplayOutputInfo> {
     }
 }
 
-/// Reports whether a Virtual Display Driver (`IddCx`) is active or installed on this PC.
-pub fn detect_vdd_status(outputs: &[DisplayOutputInfo]) -> (bool, String) {
+/// Current virtual monitor state from the live display paths and Plug and Play.
+pub fn vdd_state() -> VddState {
     #[cfg(target_os = "windows")]
     {
-        win_capture::detect_vdd_status(outputs)
+        vdd_display::vdd_state_from(&vdd_display::active_paths(), vdd_driver::driver_presence())
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = outputs;
-        (false, "Virtual Display Driver is Windows-only".into())
+        VddState::NotInstalled
     }
 }
 
-/// Installs Virtual Display Driver cleanly via WinGet (`--scope user`) if missing and launches
-/// VDD Control elevated via Win32 `ShellExecuteW` without spawning PowerShell.
-pub fn install_and_launch_vdd() -> Result<String, String> {
+/// Downloads and installs the signed Virtual Display Driver (one UAC prompt).
+pub fn install_vdd_driver() -> Result<String, String> {
     #[cfg(target_os = "windows")]
     {
-        win_capture::install_and_launch_vdd()
+        vdd_driver::install_driver()
     }
     #[cfg(not(target_os = "windows"))]
     {
         Err("Virtual Display Driver installation is Windows-only.".into())
+    }
+}
+
+/// Elevated half of [`install_vdd_driver`]; only meaningful from an administrator process.
+pub fn install_vdd_driver_elevated(inf: &std::path::Path) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        vdd_driver::install_driver_elevated(inf)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = inf;
+        Err("Virtual Display Driver installation is Windows-only.".into())
+    }
+}
+
+/// Extends the desktop onto the virtual monitor and returns its GDI name.
+/// `want` is the preferred `(width, height, refresh)`.
+pub fn extend_virtual_display(want: Option<(u32, u32, u32)>) -> Result<String, String> {
+    #[cfg(target_os = "windows")]
+    {
+        vdd_display::extend_virtual_display(want)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = want;
+        Err("Virtual displays are Windows-only.".into())
+    }
+}
+
+/// Moves windows off the virtual monitor and detaches it. Returns `(moved, stuck)`.
+pub fn detach_virtual_display() -> Result<(usize, usize), String> {
+    #[cfg(target_os = "windows")]
+    {
+        vdd_display::detach_virtual_display()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Ok((0, 0))
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub use vdd_display::{
+    SavedPlacement, ScreenRect, park_window, resize_parked_window, unpark_window, window_in_rects,
+};
+
+#[cfg(not(target_os = "windows"))]
+mod no_parking {
+    pub type ScreenRect = (i32, i32, i32, i32);
+    #[derive(Clone, Copy)]
+    pub struct SavedPlacement(());
+    pub fn window_in_rects(_window: u64, _rects: &[ScreenRect]) -> Option<bool> {
+        None
+    }
+    pub fn park_window(_window: u64, _rect: ScreenRect) -> Result<SavedPlacement, String> {
+        Err("Virtual displays are Windows-only.".into())
+    }
+    pub fn unpark_window(_window: u64, _saved: Option<SavedPlacement>) -> Result<(), String> {
+        Ok(())
+    }
+    pub fn resize_parked_window(_window: u64, _size: (i32, i32), _rects: &[ScreenRect]) {}
+}
+#[cfg(not(target_os = "windows"))]
+pub use no_parking::{
+    SavedPlacement, ScreenRect, park_window, resize_parked_window, unpark_window, window_in_rects,
+};
+
+/// Signals whenever Windows reports a display layout change. Never fires elsewhere.
+pub fn watch_display_changes() -> flume::Receiver<()> {
+    #[cfg(target_os = "windows")]
+    {
+        vdd_display::watch_display_changes()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let (tx, rx) = flume::bounded(1);
+        std::mem::forget(tx);
+        rx
     }
 }
 
@@ -274,6 +356,15 @@ pub fn map_client_point_to_norm(
         .round()
         .clamp(0.0, 65535.0) as u16;
     Some((u, v))
+}
+
+/// Clamps a client point into `viewport` so a captured drag keeps tracking past its edges.
+pub fn clamp_to_viewport(px: i32, py: i32, viewport: (i32, i32, i32, i32)) -> (i32, i32) {
+    let (vx, vy, vw, vh) = viewport;
+    (
+        px.clamp(vx, vx + vw.max(1) - 1),
+        py.clamp(vy, vy + vh.max(1) - 1),
+    )
 }
 
 /// Generates 32 cryptographically random bytes for a per-window video stream session key.
@@ -366,6 +457,14 @@ mod tests {
             map_client_point_to_norm(1399, 899, vp),
             Some((65535, 65535))
         );
+    }
+
+    #[test]
+    fn captured_drag_outside_viewport_clamps_to_edges() {
+        let vp = (200, 0, 1200, 900);
+        assert_eq!(clamp_to_viewport(10, -5, vp), (200, 0));
+        assert_eq!(clamp_to_viewport(5000, 5000, vp), (1399, 899));
+        assert_eq!(clamp_to_viewport(300, 40, vp), (300, 40));
     }
 
     #[test]

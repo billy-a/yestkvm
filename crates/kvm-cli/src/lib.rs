@@ -887,7 +887,7 @@ fn handle_stream_cli(mut args: std::vec::IntoIter<String>) -> i32 {
         Some(other) => {
             eprintln!("Unknown stream subcommand '{other}'.");
             eprintln!(
-                "Usage: yestkvm stream <status|on [preset]|off|drag <on|off>|list|start <id_or_title>|stop [id]|self-test [ms]|display <list|start [id]|self-test [ms]>|vdd <status|install>>"
+                "Usage: yestkvm stream <status|on [preset]|off|drag <on|off>|list|start <id_or_title>|stop [id]|self-test [ms]|display <list|start [id]|self-test [ms]>|vdd <status|install|extend|detach>>"
             );
             2
         }
@@ -910,8 +910,8 @@ fn handle_stream_display_cli(mut args: std::vec::IntoIter<String>) -> i32 {
                     ),
                     _ => {
                         let outs = kvm_stream::probe_display_outputs();
-                        let (ok, txt) = kvm_stream::detect_vdd_status(&outs);
-                        (outs, ok, txt)
+                        let state = kvm_stream::vdd_state();
+                        (outs, state.is_installed(), state.summary().to_string())
                     }
                 };
             println!("vdd_installed: {vdd_installed} ({vdd_status})");
@@ -988,35 +988,95 @@ fn handle_stream_display_cli(mut args: std::vec::IntoIter<String>) -> i32 {
     }
 }
 
+/// Sends a virtual display request to the daemon; `None` when no daemon is running.
+fn vdd_daemon_request(request: IpcRequest) -> Option<i32> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("build CLI runtime");
+    match rt.block_on(query_daemon(request)) {
+        Ok(IpcResponse::Ok { message }) => {
+            println!("{message}");
+            Some(0)
+        }
+        Ok(IpcResponse::Error(err)) => {
+            eprintln!("Error: {err}");
+            Some(1)
+        }
+        Ok(other) => {
+            println!("daemon_response: {other:?}");
+            Some(0)
+        }
+        Err(_) => None,
+    }
+}
+
+fn report(result: Result<String, String>) -> i32 {
+    match result {
+        Ok(msg) => {
+            println!("{msg}");
+            0
+        }
+        Err(err) => {
+            eprintln!("Error: {err}");
+            1
+        }
+    }
+}
+
 fn handle_stream_vdd_cli(mut args: std::vec::IntoIter<String>) -> i32 {
     match args.next().as_deref() {
         Some("status") | None => {
-            let outputs = kvm_stream::probe_display_outputs();
-            let (installed, summary) = kvm_stream::detect_vdd_status(&outputs);
-            println!("vdd_installed: {installed}");
-            println!("status: {summary}");
-            println!("displays: {}", outputs.len());
-            println!(
-                "install_cmd: winget install --id=VirtualDrivers.Virtual-Display-Driver -e --scope user"
-            );
+            let state = kvm_stream::vdd_state();
+            println!("vdd_state: {state:?}");
+            println!("status: {}", state.summary());
+            for d in kvm_stream::probe_display_outputs() {
+                println!(
+                    "{:<14} {}x{} {}Hz @ {},{} DPI={}% primary={} virtual={} [{}]",
+                    d.monitor_id,
+                    d.width,
+                    d.height,
+                    d.refresh_hz,
+                    d.x,
+                    d.y,
+                    d.dpi_scale,
+                    d.is_primary,
+                    d.is_virtual,
+                    d.adapter_name
+                );
+            }
             0
         }
-        Some("install") => {
-            println!("Installing Virtual Display Driver via WinGet (user scope)...");
-            match kvm_stream::install_and_launch_vdd() {
-                Ok(msg) => {
-                    println!("{msg}");
-                    0
-                }
-                Err(err) => {
-                    eprintln!("Error: {err}");
-                    1
-                }
-            }
+        Some("install") => report(kvm_stream::install_vdd_driver()),
+        // Internal: the elevated half of `install`.
+        Some("install-driver") => {
+            let inf = args.next().unwrap_or_default();
+            report(
+                kvm_stream::install_vdd_driver_elevated(std::path::Path::new(&inf))
+                    .map(|()| "driver installed".into()),
+            )
+        }
+        Some("extend") => {
+            vdd_daemon_request(IpcRequest::ExtendVirtualDisplay).unwrap_or_else(|| {
+                // No daemon: only change the Windows layout, without streaming.
+                report(
+                    kvm_stream::extend_virtual_display(None)
+                        .map(|gdi| format!("Extended onto {gdi} (no stream; daemon not running).")),
+                )
+            })
+        }
+        Some("detach") => {
+            vdd_daemon_request(IpcRequest::DetachVirtualDisplay).unwrap_or_else(|| {
+                report(kvm_stream::detach_virtual_display().map(|(moved, stuck)| {
+                    format!(
+                        "Virtual monitor detached. Windows moved: {moved}, not movable: {stuck}."
+                    )
+                }))
+            })
         }
         Some(other) => {
             eprintln!("Unknown 'stream vdd' subcommand '{other}'.");
-            eprintln!("Usage: yestkvm stream vdd <status|install>");
+            eprintln!("Usage: yestkvm stream vdd <status|install|extend|detach>");
             2
         }
     }

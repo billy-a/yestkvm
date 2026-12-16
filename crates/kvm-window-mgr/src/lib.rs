@@ -165,6 +165,11 @@ pub trait WindowManager: Send + Sync {
         None
     }
 
+    /// Like [`Self::active_drag_window`], for windows that belong to this process.
+    fn active_own_drag_window(&self) -> Option<WindowId> {
+        None
+    }
+
     /// Queries the screen-space `(x, y, width, height)` of `window_id`'s client area.
     fn window_client_rect(&self, _window_id: WindowId) -> Option<(i32, i32, i32, i32)> {
         None

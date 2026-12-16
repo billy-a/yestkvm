@@ -665,6 +665,7 @@ async fn setup_center_ipc_roundtrips_state_connect_pairing_and_disconnect() {
                         active_streams: vec![],
                         vdd_installed: false,
                         vdd_status_text: String::new(),
+                        vdd_state: Default::default(),
                         display_outputs: vec![],
                     }))
                 }

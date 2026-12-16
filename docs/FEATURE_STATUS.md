@@ -23,7 +23,7 @@ This matrix reflects the verified state of `yestkvm` as of this revision, follow
 | Standard OS-native `Alt+Tab` when controlling active PC | **Implemented** | `unified_alt_tab` defaults to `false` so Windows native `Alt+Tab` runs cleanly on whichever PC currently owns input. |
 | Mixed-DPI proportional edge mapping & sub-pixel `DpiDeltaScaler` | **Implemented** | `MonitorTopology` + `DpiDeltaScaler` in `crates/kvm-core/src/topology.rs`. Corner deadzone (8 px) + re-arm hysteresis (16 px). |
 | Multi-monitor per PC & configurable edge directions (Left/Right/Top/Bottom) | **Partial** | Supports reciprocal monitor-edge linking for 2 connected PCs; persistent `preferred_edge`; >2 simultaneous peers is **Planned**. |
-| Automated Windows resolution / DPI change hot-reload mid-session | **Partial** | Manual refresh (`RefreshDisplayOutputs` / `ResyncMonitors`) works; automatic `WM_DISPLAYCHANGE` push listener is **Planned**. |
+| Automated Windows resolution / DPI change hot-reload mid-session | **Partial** | A hidden window listens for `WM_DISPLAYCHANGE` and re-syncs the monitor list and the streamed virtual display rectangle. Not yet verified live mid-session. |
 | `Ctrl+Alt+Del` (Secure Attention Sequence) remote injection | **Unsupported** | Blocked by Windows kernel security boundary (`SendInput` cannot invoke SAS). Documented honestly. |
 | Controlling elevated (Admin) windows from an unelevated daemon | **Unsupported** | Blocked by Windows UIPI; surfaces `ElevatedDenied`. Run `yestkvm` as Administrator on target PC when Admin control is required. |
 | Cross-layout IME / dead-key translation parity across mixed OS locales | **Partial** | Raw scan codes and VKs pass cleanly when active PC handles IME; cross-OS macOS/Linux backend parity is **Planned**. |
@@ -48,9 +48,11 @@ This matrix reflects the verified state of `yestkvm` as of this revision, follow
 | Capability | Status | Implementation Integrity Notes |
 |---|---|---|
 | Bidirectional shared clipboard (UTF-8 text + PNG image, loop-safe) | **Implemented** | `crates/kvm-daemon/src/clipboard.rs` (16 KiB chunking, SHA-256 loop guard, toggleable); file clipboard & direction filters are **Planned**. |
-| Unified cross-PC `Alt+Tab` overlay switcher | **Experimental** | Off by default (`unified_alt_tab: false`). Can be enabled explicitly in Settings or Tray to search windows across both PCs. |
+| Unified cross-PC `Alt+Tab` overlay switcher | **Experimental** | Off by default (`unified_alt_tab: false`). Can be enabled explicitly in Settings or Tray to search windows across both PCs. A streamed app is listed once, on the PC where it is shown. |
 | Per-window H.264 video streaming & drag-window-to-edge stream | **Experimental** | Off by default (`window_streaming_enabled: false`). Opens a streamed remote DXGI viewer (`Yest KVM Streamed Window`), not a native local window. |
-| Remote display streaming (`Extend` / `Mirror` + optional IddCx VDD) | **Experimental** | Renders remote display in a taskbar-safe maximized DXGI viewer (`Yest KVM Remote Display Viewer`), not a native OS multi-monitor desktop. |
+| Remote display streaming (`Extend` / `Mirror`) | **Experimental** | Renders remote display in a taskbar-safe maximized DXGI viewer (`Yest KVM Remote Display Viewer`), not a native OS multi-monitor desktop. |
+| Apps on the virtual monitor (`stream vdd`, Settings) | **Experimental** | The virtual monitor is a hidden place on this PC for apps used from the peer. An app dragged to the linked edge moves there and opens on the peer as its own window; closing that window, a refusal, Detach, disconnect or quit brings it back. An app can be dragged from either PC with either mouse, and dragging the streamed window back to the edge also returns it; both are covered by tests with mock windows only. Resizing the window on the peer resizes the app. Verified on one PC with two daemons, except the mouse drag itself; not yet on two PCs. Both PCs share one cursor and focus on the host. Menus need Windows 11 24H2 and are cut off at the app window edge. At most 4 apps at once. Elevated windows cannot be moved. |
+| Virtual Display Driver installation | **Experimental** | Official WinGet package, then the signed `MttVDD.inf` through SetupAPI after one administrator prompt. No scripts. Not yet run on a PC without the driver. |
 | File drag-and-drop transfer with progress & resume | **Planned** | Not yet implemented; never fakes file drops as window moves. |
 | Audio, Microphone, USB, Gamepad, Printer redirection | **Planned** | Decoupled from core KVM; zero dependency on peripherals for mouse/keyboard operation. |
 | macOS / Linux host & capture parity | **Planned** | Core protocol and logic compile cross-platform; Win32 backends are implemented and tested on Windows. |
@@ -65,14 +67,14 @@ This matrix reflects the verified state of `yestkvm` as of this revision, follow
 - `kvm-proto`: Authenticated fast datagrams, spoofed UDP rejection, `ReplayGuard`, focus priority preemption, single/multi-chunk AEAD cipher roundtrips.
 - `kvm-discovery`: Symmetric TOFU code derivation, keystore persistence, pinned peer management.
 - `kvm-input-capture` & `kvm-input-emulation`: Lock-free panic chord detection (`ScrollLock x2`, `Ctrl+Alt+Backspace`), raw mouse decoding, synthetic `SendInput` `YESTKVM_INJECT_TAG` builders.
-- `kvm-stream`: Annex-B H.264 parsing, encoder/decoder loopback (`MfH264Encoder`/`MfH264Decoder`), video cipher, `LatestFrameSlot`, local OS shortcut bypass logic in `win_viewer`.
+- `kvm-stream`: Annex-B H.264 parsing, encoder/decoder loopback (`MfH264Encoder`/`MfH264Decoder`), video cipher, `LatestFrameSlot`, local OS shortcut bypass logic in `win_viewer`. Virtual display classification and placement, INF lookup and WinGet result handling, decoder following a resolution change.
 - `kvm-daemon` integration tests (`phase1a_loopback`, `phase1b_unified_alttab`, `phase1c_polish_and_edge`, `phase3_window_stream`):
   - Encrypted TOFU & pinned Noise IK pairing and spoof rejection.
   - Modifier + held mouse button release on forced disconnect and edge transitions.
   - Click-safe outbound and return edge blocking while mouse buttons are held.
   - `cursor_locked` edge blocking and safe remote leave.
   - Unified switcher focus, UIPI `ElevatedDenied` handling, clipboard loop prevention, drag-to-edge dwell & clamp, extended-display pause & local focus fullscreen exit.
-- `kvm-ui` & `kvm-cli`: PowerShell VDD installer safety checks, input parsing, tray icon generation, CLI subcommands (`lock`, `unlock`, `stream`, `p2p`).
+- `kvm-ui` & `kvm-cli`: launch mode parsing, input parsing, tray icon generation, CLI subcommands (`lock`, `unlock`, `stream`, `p2p`).
 
 ### Manual Dual-PC Verification Checklist (Rule K)
 
@@ -82,4 +84,6 @@ Before releasing builds, verify on two real Windows PCs (`PC1` + `PC2`):
 2. **Click-Safe Drag Near Edge:** Drag a scrollbar or highlight text up against the linked monitor edge -> verify control does NOT accidentally jump to `PC2` while mouse button is down.
 3. **Cursor Lock & Reclaim:** Toggle `Lock cursor to this PC` (Tray / Settings / `yestkvm lock`) and press `Ctrl+Alt+Backspace` while controlling `PC2` -> verify immediate local ownership recovery.
 4. **Native Alt+Tab Default:** Verify clean default install keeps `Unified Alt+Tab` OFF and `Alt+Tab` switches native windows on whichever PC owns input.
-5. **VDD & Viewer Safety (Experimental):** Test `Install VDD` in Settings on a clean user-scoped Windows session (confirm no WinGet `0x8A15007D` admin context error) and verify Display Viewer opens maximized above the taskbar and passes `Win` / `Alt+Tab` / `Alt+F4` locally when Game Lock is off.
+5. **Viewer Safety (Experimental):** Verify the Display Viewer opens maximized above the taskbar and passes `Win` / `Alt+Tab` / `Alt+F4` locally when Game Lock is off.
+6. **Apps on the other PC:** Turn on Window & display streaming on both PCs, connect, press `Turn on` for the virtual monitor on `PC1`, drag a browser to the `PC2` edge. Confirm only the browser opens on `PC2`, then click, type, open a menu and resize it there. Close it on `PC2` and confirm it returns to its old place on `PC1`. Drag it over again, then drag its window back from `PC2`. Drag an app of `PC2` to `PC1`, once with each mouse. While one is streaming, open Unified Alt+Tab on both PCs and confirm it is listed once. Repeat and unplug the network instead.
+7. **Driver Install:** On a PC without the driver, press `Install driver`, approve the prompt and confirm the driver shows under Display adapters.

@@ -34,6 +34,7 @@ pub struct UnifiedSwitcherEngine {
     pending_icons: HashMap<[u8; 32], PendingIconTransfer>,
     requested_icons: HashSet<[u8; 32]>,
     thumbnails_enabled: bool,
+    viewer_sources: HashMap<WindowId, (PeerId, WindowId)>,
     overlay: OverlaySessionState,
 }
 
@@ -55,6 +56,7 @@ impl UnifiedSwitcherEngine {
             pending_icons: HashMap::new(),
             requested_icons: HashSet::new(),
             thumbnails_enabled: true,
+            viewer_sources: HashMap::new(),
             overlay: OverlaySessionState::new(),
         }
     }
@@ -234,6 +236,16 @@ impl UnifiedSwitcherEngine {
 
         for win in &mut windows {
             win.peer_id = self.local_peer_id;
+            // Show the streamed app's own name and icon instead of ours.
+            if let Some(source) = self
+                .viewer_sources
+                .get(&win.window_id)
+                .and_then(|(peer, id)| self.aggregator.get(*peer, *id))
+            {
+                win.title.clone_from(&source.title);
+                win.app_name.clone_from(&source.app_name);
+                win.icon_hash = source.icon_hash;
+            }
             if let Some(thash) = win.thumbnail_hash {
                 self.known_window_thumbs.insert(win.window_id, thash);
             } else if let Some(&cached_thumb) = self.known_window_thumbs.get(&win.window_id)
@@ -518,6 +530,26 @@ impl UnifiedSwitcherEngine {
 
     pub fn cancel_overlay(&mut self) {
         self.overlay.cancel();
+    }
+
+    /// Local viewer windows and the peer window each one shows.
+    pub fn set_viewer_sources(&mut self, sources: HashMap<WindowId, (PeerId, WindowId)>) {
+        self.viewer_sources = sources;
+    }
+
+    pub fn viewer_sources(&self) -> &HashMap<WindowId, (PeerId, WindowId)> {
+        &self.viewer_sources
+    }
+
+    pub fn set_hidden_windows(&mut self, hidden: HashSet<(PeerId, WindowId)>) {
+        self.aggregator.set_hidden(hidden);
+    }
+
+    /// One of our own viewer windows being dragged by its title bar.
+    pub fn dragged_viewer(&self) -> Option<WindowId> {
+        self.window_mgr
+            .active_own_drag_window()
+            .filter(|id| self.viewer_sources.contains_key(id))
     }
 
     pub fn active_drag_window(&self) -> Option<WindowId> {

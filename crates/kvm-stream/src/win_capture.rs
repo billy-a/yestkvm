@@ -1,8 +1,7 @@
 //! Per-window & per-monitor GPU capture via `Windows.Graphics.Capture` (`WGC`) with GDI fallback.
 
+use crate::vdd_display;
 use kvm_core::{DisplayOutputInfo, DpiScale};
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
@@ -26,9 +25,8 @@ use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SA
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleDC, CreateDIBSection,
-    DIB_RGB_COLORS, DISPLAY_DEVICEW, DeleteDC, DeleteObject, EnumDisplayDevicesW,
-    EnumDisplayMonitors, GetDC, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW, ReleaseDC, SRCCOPY,
-    SelectObject,
+    DIB_RGB_COLORS, DeleteDC, DeleteObject, EnumDisplayMonitors, GetDC, GetMonitorInfoW, HDC,
+    HMONITOR, MONITORINFOEXW, ReleaseDC, SRCCOPY, SelectObject,
 };
 use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
 use windows::Win32::System::WinRT::Direct3D11::{
@@ -37,39 +35,15 @@ use windows::Win32::System::WinRT::Direct3D11::{
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
-use windows::Win32::UI::Shell::ShellExecuteW;
-use windows::Win32::UI::WindowsAndMessaging::{
-    GetClientRect, GetWindowRect, IsIconic, IsWindow, SW_SHOWNORMAL,
-};
-use windows::core::{BOOL, IInspectable, Interface, PCWSTR, w};
+use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, GetWindowRect, IsIconic, IsWindow};
+use windows::core::{BOOL, IInspectable, Interface};
 
 const PW_RENDERFULLCONTENT: PRINT_WINDOW_FLAGS = PRINT_WINDOW_FLAGS(2);
 const MONITOR_PRIMARY_FLAG: u32 = 1;
-const VDD_WINGET_ID: &str = "VirtualDrivers.Virtual-Display-Driver";
-const WINGET_UPDATE_NOT_APPLICABLE: i32 = 0x8A15_002Bu32 as i32;
-const WINGET_ALREADY_INSTALLED: i32 = 0x8A15_0061u32 as i32;
-const WINGET_ADMIN_USER_SCOPE_BLOCKED: i32 = 0x8A15_007Du32 as i32;
 
 fn utf16_slice_to_string(buf: &[u16]) -> String {
     let nul = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
     String::from_utf16_lossy(&buf[..nul]).trim().to_string()
-}
-
-fn is_virtual_adapter_name(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    [
-        "virtual display",
-        "mttvdd",
-        "iddsample",
-        "sudomaker",
-        "parsec",
-        "spacedesk",
-        "virtual monitor",
-        "indirect display",
-        "vdd",
-    ]
-    .iter()
-    .any(|kw| lower.contains(kw))
 }
 
 struct EnumMonitorEntry {
@@ -109,6 +83,7 @@ unsafe extern "system" fn enum_display_outputs_proc(
             96
         };
 
+    // SAFETY: `lparam` is the vector owned by the synchronous enumeration below.
     let list = unsafe { &mut *vec_ptr };
     let decoded_id = utf16_slice_to_string(&mi.szDevice);
     let monitor_id = if decoded_id.is_empty() {
@@ -116,69 +91,23 @@ unsafe extern "system" fn enum_display_outputs_proc(
     } else {
         decoded_id
     };
-
-    let mut adapter_name = String::new();
-    let mut is_virtual = false;
-    let mut dev_idx = 0u32;
-    loop {
-        let mut dd = DISPLAY_DEVICEW {
-            cb: std::mem::size_of::<DISPLAY_DEVICEW>() as u32,
-            ..Default::default()
-        };
-        // SAFETY: Enumerates Windows GDI display adapters safely.
-        if !unsafe { EnumDisplayDevicesW(PCWSTR::null(), dev_idx, &raw mut dd, 0) }.as_bool() {
-            break;
-        }
-        dev_idx += 1;
-        if utf16_slice_to_string(&dd.DeviceName).eq_ignore_ascii_case(&monitor_id) {
-            adapter_name = utf16_slice_to_string(&dd.DeviceString);
-            is_virtual = is_virtual_adapter_name(&adapter_name);
-
-            let mut dev_name_w: Vec<u16> = monitor_id.encode_utf16().chain(Some(0)).collect();
-            let mut mon_dev = DISPLAY_DEVICEW {
-                cb: std::mem::size_of::<DISPLAY_DEVICEW>() as u32,
-                ..Default::default()
-            };
-            // SAFETY: Queries attached monitor descriptor string for this GDI device.
-            if unsafe { EnumDisplayDevicesW(PCWSTR(dev_name_w.as_ptr()), 0, &raw mut mon_dev, 0) }
-                .as_bool()
-            {
-                let mon_str = utf16_slice_to_string(&mon_dev.DeviceString);
-                if is_virtual_adapter_name(&mon_str) {
-                    is_virtual = true;
-                }
-                if !mon_str.is_empty()
-                    && !mon_str.eq_ignore_ascii_case("Generic PnP Monitor")
-                    && !mon_str.eq_ignore_ascii_case(&adapter_name)
-                {
-                    if adapter_name.is_empty() {
-                        adapter_name = mon_str;
-                    } else {
-                        adapter_name = format!("{adapter_name} ({mon_str})");
-                    }
-                }
-            }
-            let _ = &mut dev_name_w;
-            break;
-        }
-    }
-    if adapter_name.is_empty() {
-        adapter_name = monitor_id.clone();
-    }
-
     let rc = mi.monitorInfo.rcMonitor;
     list.push(EnumMonitorEntry {
         hmonitor,
         info: DisplayOutputInfo {
+            // Filled from the display configuration after enumeration.
+            adapter_name: monitor_id.clone(),
             monitor_id,
-            adapter_name,
             x: rc.left,
             y: rc.top,
             width: (rc.right - rc.left).max(1),
             height: (rc.bottom - rc.top).max(1),
             dpi_scale: DpiScale::from_dpi(dpi).0,
             is_primary: (mi.monitorInfo.dwFlags & MONITOR_PRIMARY_FLAG) != 0,
-            is_virtual,
+            is_virtual: false,
+            friendly_name: String::new(),
+            device_path: String::new(),
+            refresh_hz: 0,
         },
         rect: rc,
     });
@@ -186,6 +115,7 @@ unsafe extern "system" fn enum_display_outputs_proc(
 }
 
 fn enumerate_monitors_with_handles() -> Vec<EnumMonitorEntry> {
+    let _dpi = vdd_display::DpiAware::enter();
     let mut entries = Vec::<EnumMonitorEntry>::new();
     let ptr: *mut Vec<EnumMonitorEntry> = &raw mut entries;
     // SAFETY: `ptr` lives for the synchronous duration of `EnumDisplayMonitors`.
@@ -197,6 +127,20 @@ fn enumerate_monitors_with_handles() -> Vec<EnumMonitorEntry> {
             LPARAM(ptr as isize),
         );
     }
+    // Indirect (virtual) monitors render through the physical GPU, so only the CCD target
+    // information can tell them apart.
+    let paths = vdd_display::active_paths();
+    for entry in &mut entries {
+        if let Some(src) = vdd_display::classify_source(&paths, &entry.info.monitor_id) {
+            entry.info.is_virtual = src.virtual_only;
+            if !src.friendly.is_empty() {
+                entry.info.adapter_name = src.friendly.clone();
+            }
+            entry.info.friendly_name = src.friendly;
+            entry.info.device_path = src.device_path;
+            entry.info.refresh_hz = src.refresh_hz;
+        }
+    }
     entries
 }
 
@@ -206,261 +150,6 @@ pub fn probe_display_outputs() -> Vec<DisplayOutputInfo> {
         .into_iter()
         .map(|e| e.info)
         .collect()
-}
-
-fn collect_exe_files_bounded(dir: &Path, depth: u8, out: &mut Vec<PathBuf>) {
-    if depth > 3 || !dir.is_dir() {
-        return;
-    }
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
-    paths.sort();
-    for path in paths {
-        if path.is_dir() {
-            collect_exe_files_bounded(&path, depth + 1, out);
-        } else if path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
-        {
-            out.push(path);
-        }
-    }
-}
-
-fn find_vdd_control_exe_in_roots(roots: &[PathBuf]) -> Option<PathBuf> {
-    let mut exes = Vec::new();
-    for root in roots {
-        collect_exe_files_bounded(root, 0, &mut exes);
-    }
-    if let Some(preferred) = exes.iter().find(|path| {
-        let lower = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        (lower.contains("vdd") && lower.contains("control"))
-            || lower.contains("virtualdrivercontrol")
-    }) {
-        return Some(preferred.clone());
-    }
-    exes.into_iter().find(|path| {
-        let lower = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        !(lower.starts_with("devcon")
-            || lower.starts_with("nefcon")
-            || lower.starts_with("unins")
-            || lower.starts_with("vc_redist"))
-    })
-}
-
-/// Locates an extracted `VDD Control` executable installed via WinGet or local fallback folder.
-pub fn find_vdd_control_exe() -> Option<PathBuf> {
-    let local_app_data = std::env::var_os("LOCALAPPDATA")?;
-    let base = PathBuf::from(local_app_data);
-    let mut roots = Vec::new();
-    let winget_pkgs = base.join(r"Microsoft\WinGet\Packages");
-    if let Ok(entries) = std::fs::read_dir(winget_pkgs) {
-        let mut matches: Vec<PathBuf> = entries
-            .flatten()
-            .filter_map(|entry| {
-                let name = entry.file_name();
-                name.to_str()
-                    .is_some_and(|s| s.starts_with(VDD_WINGET_ID))
-                    .then(|| entry.path())
-            })
-            .collect();
-        matches.sort();
-        roots.extend(matches);
-    }
-    roots.push(base.join(r"YestKVM\VDD-Control"));
-    find_vdd_control_exe_in_roots(&roots)
-}
-
-fn has_vdd_control_package() -> bool {
-    find_vdd_control_exe().is_some()
-}
-
-fn resolve_winget_executable() -> PathBuf {
-    if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
-        let candidate = PathBuf::from(local_app_data)
-            .join("Microsoft")
-            .join("WindowsApps")
-            .join("winget.exe");
-        if candidate.exists() {
-            return candidate;
-        }
-    }
-    PathBuf::from("winget.exe")
-}
-
-fn launch_vdd_control_elevated(exe_path: &Path) -> Result<(), String> {
-    let exe_w: Vec<u16> = exe_path
-        .to_string_lossy()
-        .encode_utf16()
-        .chain(Some(0))
-        .collect();
-    let dir_w: Option<Vec<u16>> = exe_path.parent().map(|dir| {
-        dir.to_string_lossy()
-            .encode_utf16()
-            .chain(Some(0))
-            .collect()
-    });
-    let dir_pcwstr = dir_w
-        .as_ref()
-        .map_or(PCWSTR::null(), |buf| PCWSTR(buf.as_ptr()));
-    // SAFETY: Null-terminated UTF-16 strings stay valid across synchronous `ShellExecuteW` call.
-    let res = unsafe {
-        ShellExecuteW(
-            None,
-            w!("runas"),
-            PCWSTR(exe_w.as_ptr()),
-            PCWSTR::null(),
-            dir_pcwstr,
-            SW_SHOWNORMAL,
-        )
-    };
-    let code = res.0 as isize;
-    if code > 32 {
-        Ok(())
-    } else if code == 5 {
-        Err("UAC prompt was cancelled. Click Install VDD to try again.".into())
-    } else {
-        Err(format!(
-            "Failed opening VDD Control cleanly (Win32 ShellExecute code {code})."
-        ))
-    }
-}
-
-fn classify_winget_install_result(code: Option<i32>, output_hint: &str) -> Result<(), String> {
-    match code {
-        Some(0) | Some(WINGET_UPDATE_NOT_APPLICABLE) | Some(WINGET_ALREADY_INSTALLED) => Ok(()),
-        Some(WINGET_ADMIN_USER_SCOPE_BLOCKED) => Err(
-            "Yest KVM is running as Administrator, so WinGet blocks user-scope installs. Reopen Yest KVM normally (non-Admin) and click Install VDD."
-                .into(),
-        ),
-        other => {
-            let line = output_hint
-                .lines()
-                .map(str::trim)
-                .rfind(|l| {
-                    !l.is_empty()
-                        && !matches!(*l, "-" | "\\" | "|" | "/")
-                        && l.chars().any(char::is_alphanumeric)
-                })
-                .unwrap_or_default();
-            if line.is_empty() {
-                Err(format!("WinGet VDD install failed (exit code: {other:?})."))
-            } else {
-                Err(format!(
-                    "WinGet VDD install failed (exit code: {other:?}): {line}"
-                ))
-            }
-        }
-    }
-}
-
-/// Installs Virtual Display Driver directly via WinGet (user scope, no PowerShell) and opens
-/// the signed VDD Control utility elevated via Win32 `ShellExecuteW("runas")`.
-pub fn install_and_launch_vdd() -> Result<String, String> {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-    if let Some(exe) = find_vdd_control_exe() {
-        launch_vdd_control_elevated(&exe)?;
-        return Ok(
-            "VDD Control opened. Click Install Driver inside VDD Control, turn on Extend in Display Settings, then click Refresh."
-                .into(),
-        );
-    }
-
-    let winget_exe = resolve_winget_executable();
-    let out = Command::new(&winget_exe)
-        .args([
-            "install",
-            "--id=VirtualDrivers.Virtual-Display-Driver",
-            "-e",
-            "--scope",
-            "user",
-            "--accept-package-agreements",
-            "--accept-source-agreements",
-        ])
-        .stdin(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .map_err(|e| {
-            format!("Could not run winget ({e}). Install App Installer from Microsoft Store or run winget install --id={VDD_WINGET_ID} -e --scope user.")
-        })?;
-
-    let mut combined = String::from_utf8_lossy(&out.stdout).into_owned();
-    if !out.stderr.is_empty() {
-        if !combined.is_empty() {
-            combined.push('\n');
-        }
-        combined.push_str(&String::from_utf8_lossy(&out.stderr));
-    }
-    classify_winget_install_result(out.status.code(), &combined)?;
-
-    if let Some(exe) = find_vdd_control_exe() {
-        launch_vdd_control_elevated(&exe)?;
-        Ok(
-            "VDD Control installed and opened. Click Install Driver inside VDD Control, turn on Extend in Display Settings, then click Refresh."
-                .into(),
-        )
-    } else {
-        Ok(
-            "Virtual Display Driver package installed via WinGet. Open VDD Control from Start Menu to install the driver, then click Refresh."
-                .into(),
-        )
-    }
-}
-
-/// Reports whether a Virtual Display Driver (`IddCx` / `VirtualDrivers/Virtual-Display-Driver`) is active or installed.
-pub fn detect_vdd_status(outputs: &[DisplayOutputInfo]) -> (bool, String) {
-    if let Some(v) = outputs.iter().find(|o| o.is_virtual) {
-        return (
-            true,
-            format!("Active: {} ({}x{})", v.adapter_name, v.width, v.height),
-        );
-    }
-    let known_dirs = [
-        r"C:\VirtualDisplayDriver",
-        r"C:\IddSampleDriver",
-        r"C:\Program Files\Virtual Display Driver",
-        r"C:\ProgramData\VirtualDisplayDriver",
-    ];
-    if known_dirs.iter().any(|p| std::path::Path::new(p).exists()) {
-        return (
-            true,
-            "Installed. Turn on Extend in Windows Display Settings.".into(),
-        );
-    }
-    if has_vdd_control_package() {
-        return (
-            false,
-            "VDD Control downloaded. Click Install VDD to open it, install the driver, then click Refresh."
-                .into(),
-        );
-    }
-    if outputs.len() > 1 {
-        (
-            false,
-            format!(
-                "{} displays found. Install VDD to add a virtual monitor.",
-                outputs.len()
-            ),
-        )
-    } else {
-        (
-            false,
-            "Not installed. Click Install VDD to add a virtual second monitor.".into(),
-        )
-    }
 }
 
 /// Initializes WinRT multithreaded apartment on the current thread safely.
@@ -579,6 +268,8 @@ pub struct WgcWindowCapture {
     closed: Arc<AtomicBool>,
     frame_ready: Arc<(Mutex<bool>, Condvar)>,
     reusable_tex: Option<(u32, u32, ID3D11Texture2D)>,
+    /// Kept alive so the `Closed` subscription keeps firing.
+    _item: Option<GraphicsCaptureItem>,
 }
 
 impl WgcWindowCapture {
@@ -601,7 +292,8 @@ impl WgcWindowCapture {
             Arc::clone(&closed),
             Arc::clone(&frame_ready),
         ) {
-            Ok((winrt_device, frame_pool, session, pool_size)) => Ok(Self {
+            Ok((item, winrt_device, frame_pool, session, pool_size)) => Ok(Self {
+                _item: Some(item),
                 device,
                 context,
                 source: CaptureSource::Window(hwnd),
@@ -620,6 +312,7 @@ impl WgcWindowCapture {
                     context,
                     source: CaptureSource::Window(hwnd),
                     frame_pool: None,
+                    _item: None,
                     session: None,
                     winrt_device: None,
                     pool_size: SizeInt32 {
@@ -663,7 +356,8 @@ impl WgcWindowCapture {
             Arc::clone(&closed),
             Arc::clone(&frame_ready),
         ) {
-            Ok((winrt_device, frame_pool, session, pool_size)) => Ok(Self {
+            Ok((item, winrt_device, frame_pool, session, pool_size)) => Ok(Self {
+                _item: Some(item),
                 device,
                 context,
                 source: CaptureSource::Monitor { rect: mon_rect },
@@ -682,6 +376,7 @@ impl WgcWindowCapture {
                     context,
                     source: CaptureSource::Monitor { rect: mon_rect },
                     frame_pool: None,
+                    _item: None,
                     session: None,
                     winrt_device: None,
                     pool_size: SizeInt32 {
@@ -703,6 +398,7 @@ impl WgcWindowCapture {
         frame_ready: Arc<(Mutex<bool>, Condvar)>,
     ) -> Result<
         (
+            GraphicsCaptureItem,
             IDirect3DDevice,
             Direct3D11CaptureFramePool,
             GraphicsCaptureSession,
@@ -725,6 +421,7 @@ impl WgcWindowCapture {
         frame_ready: Arc<(Mutex<bool>, Condvar)>,
     ) -> Result<
         (
+            GraphicsCaptureItem,
             IDirect3DDevice,
             Direct3D11CaptureFramePool,
             GraphicsCaptureSession,
@@ -748,6 +445,7 @@ impl WgcWindowCapture {
         frame_ready: Arc<(Mutex<bool>, Condvar)>,
     ) -> Result<
         (
+            GraphicsCaptureItem,
             IDirect3DDevice,
             Direct3D11CaptureFramePool,
             GraphicsCaptureSession,
@@ -808,11 +506,14 @@ impl WgcWindowCapture {
         // Suppress yellow capture border on Windows 11 Build 22000+ (best effort).
         let _ = session.SetIsBorderRequired(false);
         let _ = session.SetIsCursorCaptureEnabled(capture_cursor);
+        // Menus and drop-downs are separate windows. Windows 11 24H2 can include them; older
+        // builds stream the app without them.
+        let _ = session.SetIncludeSecondaryWindows(true);
         session
             .StartCapture()
             .map_err(|e| format!("GraphicsCaptureSession::StartCapture: {e}"))?;
 
-        Ok((winrt_device, frame_pool, session, size))
+        Ok((item, winrt_device, frame_pool, session, size))
     }
 
     pub fn d3d11_device(&self) -> &ID3D11Device {
@@ -1076,58 +777,5 @@ impl Drop for WgcWindowCapture {
         if let Some(pool) = self.frame_pool.take() {
             let _ = pool.Close();
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn find_vdd_control_exe_prefers_control_and_skips_helpers() {
-        let base = std::env::temp_dir().join(format!("yestkvm_vdd_test_{}", std::process::id()));
-        let nested = base.join("sub");
-        let _ = std::fs::remove_dir_all(&base);
-        std::fs::create_dir_all(&nested).unwrap();
-
-        std::fs::write(base.join("devcon.exe"), b"").unwrap();
-        std::fs::write(base.join("nefconw.exe"), b"").unwrap();
-        std::fs::write(nested.join("HelperTool.exe"), b"").unwrap();
-        let expected = nested.join("VDD Control.exe");
-        std::fs::write(&expected, b"").unwrap();
-
-        let found = find_vdd_control_exe_in_roots(std::slice::from_ref(&base));
-        assert_eq!(found.as_ref(), Some(&expected));
-
-        let _ = std::fs::remove_file(&expected);
-        let fallback_helper = nested.join("HelperTool.exe");
-        assert_eq!(
-            find_vdd_control_exe_in_roots(std::slice::from_ref(&base)).as_ref(),
-            Some(&fallback_helper)
-        );
-
-        let _ = std::fs::remove_file(&fallback_helper);
-        assert_eq!(
-            find_vdd_control_exe_in_roots(std::slice::from_ref(&base)),
-            None
-        );
-
-        let _ = std::fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn classify_winget_install_result_handles_success_and_error_codes() {
-        assert!(classify_winget_install_result(Some(0), "").is_ok());
-        assert!(classify_winget_install_result(Some(WINGET_UPDATE_NOT_APPLICABLE), "").is_ok());
-        assert!(classify_winget_install_result(Some(WINGET_ALREADY_INSTALLED), "").is_ok());
-
-        let admin_err = classify_winget_install_result(Some(WINGET_ADMIN_USER_SCOPE_BLOCKED), "")
-            .expect_err("admin context blocked should error");
-        assert!(admin_err.contains("Administrator"));
-
-        let other_err =
-            classify_winget_install_result(Some(1), "-\nDownloading...\nNo package found.")
-                .expect_err("non-zero failure");
-        assert!(other_err.contains("No package found."));
     }
 }

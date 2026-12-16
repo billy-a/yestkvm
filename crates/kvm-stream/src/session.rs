@@ -132,6 +132,7 @@ impl WindowStreamSenderHandle {
                         target,
                         enc_w,
                         enc_h,
+                        (max_w, max_h),
                         target_fps,
                         bitrate_kbps,
                         stop_cap.clone(),
@@ -249,6 +250,7 @@ fn run_windows_capture_encode_loop(
     target: StreamTarget,
     enc_w: u32,
     enc_h: u32,
+    max_dims: (u32, u32),
     target_fps: u32,
     bitrate_kbps: u32,
     stop: Arc<AtomicBool>,
@@ -296,6 +298,8 @@ fn run_windows_capture_encode_loop(
     let _ = init_tx.send(Ok(()));
 
     let interval = Duration::from_micros(1_000_000 / u64::from(target_fps.max(1)));
+    let (mut enc_w, mut enc_h) = (enc_w, enc_h);
+    let mut resize_pending: Option<((u32, u32), Instant)> = None;
     let start = Instant::now();
     let mut seq = 1u64;
     let mut fps_window_start = Instant::now();
@@ -325,6 +329,35 @@ fn run_windows_capture_encode_loop(
             }
         };
         last_encode_at = Instant::now();
+
+        // Follow resolution changes once the new size has settled, so a live window drag
+        // does not rebuild the encoder on every frame.
+        let wanted = align_and_clamp_dimensions(src_w, src_h, max_dims.0, max_dims.1);
+        if wanted == (enc_w, enc_h) {
+            resize_pending = None;
+        } else {
+            match resize_pending {
+                Some((size, since))
+                    if size == wanted && since.elapsed() >= Duration::from_millis(300) =>
+                {
+                    (enc_w, enc_h) = wanted;
+                    resize_pending = None;
+                    encoder = MfH264Encoder::new(
+                        enc_w,
+                        enc_h,
+                        target_fps,
+                        bitrate_kbps,
+                        d3d_mgr.as_ref(),
+                        true,
+                    )?;
+                    encoder.force_keyframe();
+                    stats.width.store(enc_w, Ordering::Release);
+                    stats.height.store(enc_h, Ordering::Release);
+                }
+                Some((size, _)) if size == wanted => {}
+                _ => resize_pending = Some((wanted, Instant::now())),
+            }
+        }
 
         let need_cpu = !encoder.uses_d3d_samples();
         let (nv12_tex, nv12_cpu) =
@@ -600,6 +633,20 @@ impl WindowStreamReceiverHandle {
                 decode_thread: Some(decode_thread),
                 net_task: Some(net_task),
             })
+        }
+    }
+
+    /// Local window showing this stream.
+    pub fn viewer_window(&self) -> Option<WindowId> {
+        #[cfg(target_os = "windows")]
+        {
+            Some(self.viewer_control.window())
+                .filter(|w| *w != 0)
+                .map(WindowId)
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            None
         }
     }
 

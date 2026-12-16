@@ -144,7 +144,7 @@ When remote streaming or Unified Alt+Tab is explicitly enabled:
 #### Cross-Computer Window Dragging (Streaming)
 
 - Opt-in only (`window_streaming_enabled` + `drag_to_stream_enabled`).
-- When dragged to a linked edge for the hold dwell (50 ms), opens a remote DXGI stream viewer window rather than faking a native OS window migration.
+- When dragged to a linked edge for the hold dwell (50 ms), opens a remote DXGI stream viewer window rather than faking a native OS window migration. If the virtual monitor is on, the real window is moved there so it leaves the local screen, and returns when the viewer closes or is dragged back to the linked edge. The same applies when the window is dragged with the peer's mouse.
 - Preserve size/aspect ratio where possible.
 - Handle unsupported applications gracefully.
 - Do not implement a visual-only fake window transfer.

@@ -30,8 +30,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, HHOOK, HWND_MESSAGE, KBDLLHOOKSTRUCT, LLKHF_ALTDOWN, LLKHF_EXTENDED,
     LLKHF_INJECTED, LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT, PostThreadMessageW, RegisterClassW,
     SM_MOUSEPRESENT, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL,
-    WH_MOUSE_LL, WINDOW_EX_STYLE, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN,
-    WM_SYSKEYUP, WNDCLASSW, WS_OVERLAPPED,
+    WH_MOUSE_LL, WINDOW_EX_STYLE, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONUP, WM_QUIT,
+    WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSW, WS_OVERLAPPED,
 };
 use windows::core::{PCWSTR, w};
 
@@ -473,6 +473,14 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPA
     if state.forwarding_active.load(Ordering::Acquire) {
         // Suppress local cursor movement/clicks while Raw Input (`WM_INPUT`) delivers 8000Hz deltas.
         return WindowsInputCapture::swallow_result();
+    }
+
+    // A window dragged back from the peer follows the cursor until the button goes up here.
+    if wparam.0 as u32 == WM_LBUTTONUP {
+        let _ = state.events_tx.try_send(CapturedInputEvent::MouseButton {
+            button: 1,
+            pressed: false,
+        });
     }
 
     // SAFETY: Default pass-through when controlling local PC.

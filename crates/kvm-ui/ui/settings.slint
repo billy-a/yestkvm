@@ -515,6 +515,7 @@ export component SettingsWindow inherits Window {
     in property <[LocalWindowRow]> local-stream-windows: [];
     in property <[ActiveStreamRow]> active-streams: [];
     in property <bool> vdd-installed: false;
+    in property <bool> vdd-extended: false;
     in property <string> vdd-status-text: "Checking displays...";
     in property <[DisplayOutputRow]> display-outputs: [];
     in-out property <int> active-tab: 0;
@@ -567,6 +568,8 @@ export component SettingsWindow inherits Window {
     callback stop-window-stream(string);
     callback stop-all-window-streams();
     callback install-vdd();
+    callback extend-vdd();
+    callback detach-vdd();
     callback open-display-settings();
     callback refresh-displays();
     callback connect-peer(string);
@@ -1277,7 +1280,7 @@ export component SettingsWindow inherits Window {
                                 Text {
                                     text: root.active-streams.length > 0
                                         ? root.active-streams.length + " active · F11 fullscreen · Ctrl+Alt+D close · Ctrl+Alt+G mouse lock"
-                                        : (root.has-connected-peer ? "Stream single apps below, or extend a virtual display above" : "Connect to another PC first to start streaming");
+                                        : (root.has-connected-peer ? "Drag an app to the edge next to the other PC, or pick one below" : "Connect to another PC first to start streaming");
                                     color: root.active-streams.length > 0 ? Theme.accent : Theme.ink-muted;
                                     font-size: 11px;
                                     vertical-alignment: center;
@@ -1338,8 +1341,8 @@ export component SettingsWindow inherits Window {
 
                                             WinButton {
                                                 y: (parent.height - self.height) / 2;
-                                                label: disp.is-primary && !disp.is-virtual ? "Mirror" : "Extend";
-                                                variant: disp.is-virtual ? "primary" : "secondary";
+                                                label: disp.is-primary && !disp.is-virtual ? "Mirror" : "Show whole screen";
+                                                variant: "secondary";
                                                 disabled: !root.has-connected-peer;
                                                 clicked => { root.start-display-stream(disp.monitor-id); }
                                             }
@@ -2334,7 +2337,7 @@ export component SettingsWindow inherits Window {
                                 background: Theme.border-subtle;
                             }
 
-                            // Row 4: Virtual Display Driver (IddCx) Setup for True 1-PC 2-Monitor Extended Mode
+                            // Row 4: Virtual Display Driver (IddCx) Setup for apps sent to the other PC
                             HorizontalLayout {
                                 padding-left: 14px;
                                 padding-right: 14px;
@@ -2347,16 +2350,16 @@ export component SettingsWindow inherits Window {
                                     alignment: center;
                                     spacing: 1px;
                                     Text {
-                                        text: "Virtual Display Driver (IddCx)";
+                                        text: "Virtual monitor for sent apps";
                                         color: Theme.ink-primary;
                                         font-size: 13px;
                                         font-weight: 500;
                                     }
                                     Text {
                                         text: root.vdd-status-text;
-                                        color: root.vdd-installed ? Theme.success : Theme.ink-secondary;
+                                        color: root.vdd-extended ? Theme.success : Theme.ink-secondary;
                                         font-size: 11px;
-                                        overflow: elide;
+                                        wrap: word-wrap;
                                     }
                                 }
 
@@ -2370,9 +2373,17 @@ export component SettingsWindow inherits Window {
                                     }
                                     WinButton {
                                         y: (parent.height - self.height) / 2;
-                                        label: root.vdd-installed ? "Reinstall" : "Install VDD";
+                                        label: !root.vdd-installed ? "Install driver" : (root.vdd-extended ? "Turn off" : "Turn on");
                                         variant: "secondary";
-                                        clicked => { root.install-vdd(); }
+                                        clicked => {
+                                            if (!root.vdd-installed) {
+                                                root.install-vdd();
+                                            } else if (root.vdd-extended) {
+                                                root.detach-vdd();
+                                            } else {
+                                                root.extend-vdd();
+                                            }
+                                        }
                                     }
                                     WinButton {
                                         y: (parent.height - self.height) / 2;

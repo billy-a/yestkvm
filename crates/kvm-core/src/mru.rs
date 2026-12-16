@@ -1,12 +1,14 @@
 use crate::types::{PeerId, WindowId, WindowInfo};
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Aggregates active windows across all paired peers in Most-Recently-Used (MRU) order.
 #[derive(Clone, Debug, Default)]
 pub struct UnifiedWindowAggregator {
     windows: HashMap<(PeerId, WindowId), WindowInfo>,
+    /// Left out of [`Self::query`]: apps already listed through their window on the other PC.
+    hidden: HashSet<(PeerId, WindowId)>,
 }
 
 impl UnifiedWindowAggregator {
@@ -20,6 +22,17 @@ impl UnifiedWindowAggregator {
         for info in entries {
             self.windows.insert((peer_id, info.window_id), info);
         }
+    }
+
+    pub fn set_hidden(&mut self, hidden: HashSet<(PeerId, WindowId)>) {
+        self.hidden = hidden;
+    }
+
+    fn listed(&self) -> impl Iterator<Item = &WindowInfo> {
+        self.windows
+            .iter()
+            .filter(|(key, _)| !self.hidden.contains(key))
+            .map(|(_, win)| win)
     }
 
     /// Removes all windows belonging to a disconnected or unpaired peer.
@@ -69,7 +82,7 @@ impl UnifiedWindowAggregator {
     pub fn query(&self, filter: &str) -> Vec<&WindowInfo> {
         let needle = filter.trim();
         if needle.is_empty() {
-            let mut all: Vec<&WindowInfo> = self.windows.values().collect();
+            let mut all: Vec<&WindowInfo> = self.listed().collect();
             all.sort_by(|a, b| {
                 b.last_active_ms
                     .cmp(&a.last_active_ms)
@@ -84,8 +97,7 @@ impl UnifiedWindowAggregator {
         let mut utf32_buf = Vec::new();
 
         let mut scored: Vec<(u32, &WindowInfo)> = self
-            .windows
-            .values()
+            .listed()
             .filter_map(|win| {
                 let haystack = format!("{} {} {}", win.title, win.app_name, win.peer_name);
                 utf32_buf.clear();

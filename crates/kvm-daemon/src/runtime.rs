@@ -9,7 +9,7 @@ use crate::{
 use kvm_core::{
     DisplayOutputInfo, DpiDeltaScaler, DpiScale, EdgeDetector, LockFreeDeltaCoalescer, MonitorLink,
     MonitorRect, MonitorTopology, NetworkQuality, PeerId, ScreenEdge, StreamInputEvent,
-    StreamSpawnMode, StreamTarget, UnifiedWindowAggregator, WindowId, WindowInfo,
+    StreamSpawnMode, StreamTarget, UnifiedWindowAggregator, VddState, WindowId, WindowInfo,
 };
 use kvm_discovery::{
     DeviceIdentity, DiscoveryEvent, InMemorySecretStore, MdnsPeerDiscovery, NetworkProfileStatus,
@@ -22,8 +22,8 @@ use kvm_input_emulation::mock::MockInputEmulation;
 use kvm_input_emulation::{EmulatedInputEvent, InputEmulation};
 use kvm_ipc::{
     ActiveStreamIpcItem, DEFAULT_IPC_ENDPOINT, DaemonConfigSummary, DiagnosticsSnapshot,
-    DiscoveredPeerItem, IpcRequest, IpcResponse, IpcServer, OverlayIpcEvent, PeerMonitorItem,
-    PeerSummary, PendingPairingInfo, SetupStateSnapshot,
+    DiscoveredPeerItem, IpcClient, IpcRequest, IpcResponse, IpcServer, OverlayIpcEvent,
+    PeerMonitorItem, PeerSummary, PendingPairingInfo, SetupStateSnapshot,
 };
 use kvm_proto::{
     ControlMessage, FocusOutcome, HybridConfig, HybridListener, HybridSession, IconCache,
@@ -31,8 +31,9 @@ use kvm_proto::{
 };
 use kvm_stream::{
     StreamCapabilities, StreamQualityPreset, WindowStreamReceiverHandle, WindowStreamSenderHandle,
-    align_and_clamp_dimensions, derive_stream_auth_token, detect_vdd_status, encode_video_preamble,
-    generate_stream_key, probe_display_outputs, probe_local_stream_capabilities,
+    align_and_clamp_dimensions, derive_stream_auth_token, detach_virtual_display,
+    encode_video_preamble, extend_virtual_display, generate_stream_key, probe_display_outputs,
+    probe_local_stream_capabilities, vdd_state, watch_display_changes,
 };
 use kvm_window_mgr::mock::MockWindowManager;
 use kvm_window_mgr::{FocusResult, WindowManager};
@@ -879,6 +880,10 @@ enum DaemonCommand {
         reply: oneshot::Sender<usize>,
     },
     ResyncMonitors,
+    /// Closes every app shown from the virtual monitor and returns the number brought back.
+    ReturnParkedWindows {
+        reply: oneshot::Sender<usize>,
+    },
 }
 
 enum StandbyCommand {
@@ -934,9 +939,10 @@ struct IpcSnapshotState {
     p2p_status_text: String,
     stream_cap: StreamCapabilities,
     active_streams: Vec<ActiveStreamIpcItem>,
-    vdd_installed: bool,
-    vdd_status_text: String,
+    vdd_state: VddState,
     display_outputs: Vec<DisplayOutputInfo>,
+    /// Peer whose extended display should come back after an unexpected drop.
+    resume_extend_peer: Option<PeerId>,
     cmd_tx: Option<mpsc::Sender<DaemonCommand>>,
     standby_tx: Option<mpsc::Sender<StandbyCommand>>,
 }
@@ -952,7 +958,7 @@ impl IpcSnapshotState {
         stream_cap: StreamCapabilities,
     ) -> Self {
         let display_outputs = probe_display_outputs();
-        let (vdd_installed, vdd_status_text) = detect_vdd_status(&display_outputs);
+        let vdd_state = vdd_state();
         let p2p_status_text =
             format_p2p_status_summary(false, &p2p_local_cap, None, config.p2p_active, false, None);
         Self {
@@ -983,9 +989,9 @@ impl IpcSnapshotState {
             p2p_status_text,
             stream_cap,
             active_streams: Vec::new(),
-            vdd_installed,
-            vdd_status_text,
+            vdd_state,
             display_outputs,
+            resume_extend_peer: None,
             cmd_tx: None,
             standby_tx: None,
         }
@@ -1110,8 +1116,9 @@ fn build_setup_state(state: &IpcSnapshotState, store: &dyn SecretStore) -> Setup
         stream_capability_text: state.stream_cap.summary.clone(),
         stream_hw_encoder: state.stream_cap.hw_encoder,
         active_streams: state.active_streams.clone(),
-        vdd_installed: state.vdd_installed,
-        vdd_status_text: state.vdd_status_text.clone(),
+        vdd_installed: state.vdd_state.is_installed(),
+        vdd_status_text: state.vdd_state.summary().to_string(),
+        vdd_state: state.vdd_state,
         display_outputs: state.display_outputs.clone(),
     }
 }
@@ -1286,6 +1293,7 @@ fn spawn_local_ipc_server(
                                             state_ref.lock().expect("ipc snapshot mutex");
                                         guard.user_disconnected = true;
                                         guard.last_connected_addr = None;
+                                        guard.resume_extend_peer = None;
                                         guard.cmd_tx.clone()
                                     };
                                     if let Some(tx) = cmd_tx {
@@ -1694,32 +1702,31 @@ fn spawn_local_ipc_server(
                                     let _ = conn.send(&resp).await;
                                 }
                                 Ok(IpcRequest::RefreshDisplayOutputs) => {
-                                    let outputs =
-                                        tokio::task::spawn_blocking(probe_display_outputs)
-                                            .await
-                                            .unwrap_or_default();
-                                    let (vdd_installed, vdd_status_text) =
-                                        detect_vdd_status(&outputs);
-                                    let cmd_tx = {
-                                        let mut guard =
-                                            state_ref.lock().expect("ipc snapshot mutex");
-                                        guard.display_outputs = outputs.clone();
-                                        guard.vdd_installed = vdd_installed;
-                                        guard.vdd_status_text = vdd_status_text.clone();
-                                        guard.cmd_tx.clone()
-                                    };
-                                    if let Some(tx) = cmd_tx {
-                                        let _ = tx.send(DaemonCommand::ResyncMonitors).await;
-                                    }
+                                    let (count, state) = refresh_display_state(&state_ref).await;
                                     let _ = conn
                                         .send(&IpcResponse::Ok {
                                             message: format!(
-                                                "{} display(s) · {}",
-                                                outputs.len(),
-                                                vdd_status_text
+                                                "{count} display(s). {}",
+                                                state.summary()
                                             ),
                                         })
                                         .await;
+                                }
+                                Ok(IpcRequest::ExtendVirtualDisplay) => {
+                                    let resp = match turn_on_virtual_display(&state_ref).await {
+                                        Ok(message) => IpcResponse::Ok { message },
+                                        Err(err) => IpcResponse::Error(err),
+                                    };
+                                    refresh_display_state(&state_ref).await;
+                                    let _ = conn.send(&resp).await;
+                                }
+                                Ok(IpcRequest::DetachVirtualDisplay) => {
+                                    let resp = match stop_and_detach(&state_ref).await {
+                                        Ok(message) => IpcResponse::Ok { message },
+                                        Err(err) => IpcResponse::Error(err),
+                                    };
+                                    refresh_display_state(&state_ref).await;
+                                    let _ = conn.send(&resp).await;
                                 }
                                 Ok(IpcRequest::StopWindowStream { stream_id }) => {
                                     let cmd_tx = {
@@ -1988,12 +1995,26 @@ fn spawn_local_ipc_server(
                                             store_ref.lock().expect("secret store mutex");
                                         PinnedPeerStore::remove_peer(guard.as_mut(), &peer_id)
                                     };
+                                    // An unpaired peer must not keep controlling this PC.
+                                    let active_tx = matches!(removed, Ok(true))
+                                        .then(|| {
+                                            let guard =
+                                                state_ref.lock().expect("ipc snapshot mutex");
+                                            (guard.connected_peer == Some(peer_id))
+                                                .then(|| guard.cmd_tx.clone())
+                                                .flatten()
+                                        })
+                                        .flatten();
+                                    if let Some(tx) = active_tx {
+                                        let _ = tx.send(DaemonCommand::Disconnect).await;
+                                    }
                                     let resp = match removed {
                                         Ok(true) => {
                                             let mut guard =
                                                 state_ref.lock().expect("ipc snapshot mutex");
                                             guard.user_disconnected = true;
                                             guard.last_connected_addr = None;
+                                            guard.resume_extend_peer = None;
                                             IpcResponse::Ok {
                                                 message: format!(
                                                     "unpaired peer {}",
@@ -2155,7 +2176,25 @@ async fn async_main(args: DaemonArgs, shutdown_flag: Arc<AtomicBool>, shutdown: 
             .collect();
     }
 
+    // A previous run that was killed can leave the virtual monitor extended with windows on it.
+    // Skip when another instance is already serving, since it may be streaming right now.
+    if vdd_marker_set() && IpcClient::connect(DEFAULT_IPC_ENDPOINT).await.is_err() {
+        release_virtual_display().await;
+    }
+
     let ipc_state = Arc::new(Mutex::new(initial_state));
+    let display_changes = watch_display_changes();
+    {
+        let state = Arc::clone(&ipc_state);
+        tokio::spawn(async move {
+            refresh_display_state(&state).await;
+            while display_changes.recv_async().await.is_ok() {
+                tokio::time::sleep(Duration::from_millis(600)).await;
+                while display_changes.try_recv().is_ok() {}
+                refresh_display_state(&state).await;
+            }
+        });
+    }
     let (overlay_bcast_tx, _) = broadcast::channel::<OverlayIpcEvent>(64);
     spawn_local_ipc_server(
         Arc::clone(&ipc_state),
@@ -2866,6 +2905,8 @@ struct PendingOutboundOffer {
     stream_id: u64,
     target: StreamTarget,
     is_extended_virtual: bool,
+    /// Monitor device path when the target is a display.
+    display_path: Option<String>,
     title: String,
     app_name: String,
     enc_w: u32,
@@ -2903,6 +2944,149 @@ enum StreamAsyncEvent {
     },
 }
 
+/// Present while Yest KVM is the one that extended onto the virtual monitor, so a crash or a
+/// forced kill can be cleaned up on the next start.
+fn vdd_marker_path() -> Option<PathBuf> {
+    prefs_file_path().map(|p| p.with_file_name("vdd-extended.marker"))
+}
+
+fn vdd_marker_set() -> bool {
+    vdd_marker_path().is_some_and(|p| p.exists())
+}
+
+fn set_vdd_marker(on: bool) {
+    let Some(path) = vdd_marker_path() else {
+        return;
+    };
+    let result = if on {
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        std::fs::write(&path, b"extended by yestkvm")
+    } else if path.exists() {
+        std::fs::remove_file(&path)
+    } else {
+        Ok(())
+    };
+    if let Err(err) = result {
+        tracing::warn!(%err, "could not update the virtual display marker");
+    }
+}
+
+async fn detach_virtual_display_blocking() -> Result<(usize, usize), String> {
+    let result = tokio::task::spawn_blocking(detach_virtual_display)
+        .await
+        .map_err(|e| format!("detach task failed: {e}"))?;
+    if result.is_ok() {
+        set_vdd_marker(false);
+    }
+    result
+}
+
+/// Detaches the virtual monitor only if Yest KVM attached it.
+async fn release_virtual_display() {
+    if vdd_marker_set() {
+        match detach_virtual_display_blocking().await {
+            Ok((moved, stuck)) => tracing::info!(moved, stuck, "virtual display detached"),
+            Err(err) => tracing::warn!(%err, "virtual display detach failed"),
+        }
+    }
+}
+
+/// Adds the virtual monitor, where apps sent to the peer live. Nothing is shown on the peer until
+/// an app is moved there.
+async fn turn_on_virtual_display(state: &Arc<Mutex<IpcSnapshotState>>) -> Result<String, String> {
+    let want = {
+        let guard = state.lock().expect("ipc snapshot mutex");
+        if guard.cmd_tx.is_none() {
+            return Err("Connect to the other PC first.".into());
+        }
+        if !guard.config.window_streaming_enabled {
+            return Err("Turn on Window & display streaming on both PCs first.".into());
+        }
+        // As large as the peer's main monitor, so a maximized app fills it.
+        guard
+            .monitors
+            .iter()
+            .filter(|m| m.peer_id != guard.local_peer_id)
+            .min_by_key(|m| (m.monitor.x != 0) || (m.monitor.y != 0))
+            .map(|m| (m.monitor.width as u32, m.monitor.height as u32, 60))
+    };
+    tokio::task::spawn_blocking(move || extend_virtual_display(want))
+        .await
+        .map_err(|e| format!("extend task failed: {e}"))??;
+    set_vdd_marker(true);
+    Ok("Ready. Drag an app to the edge next to the other PC to use it there.".into())
+}
+
+/// Explicit Detach: bring the apps back first, then remove the monitor.
+async fn stop_and_detach(state: &Arc<Mutex<IpcSnapshotState>>) -> Result<String, String> {
+    let cmd_tx = {
+        let mut guard = state.lock().expect("ipc snapshot mutex");
+        guard.resume_extend_peer = None;
+        guard.cmd_tx.clone()
+    };
+    let mut returned = 0;
+    if let Some(tx) = cmd_tx {
+        let (reply, done) = oneshot::channel();
+        if tx
+            .send(DaemonCommand::ReturnParkedWindows { reply })
+            .await
+            .is_ok()
+        {
+            returned = done.await.unwrap_or(0);
+        }
+    }
+    let (moved, stuck) = detach_virtual_display_blocking().await?;
+    let moved = moved + returned;
+    Ok(if stuck > 0 {
+        format!(
+            "Virtual monitor detached. Moved {moved} window(s); {stuck} elevated window(s) were left to Windows."
+        )
+    } else {
+        format!("Virtual monitor detached. Moved {moved} window(s) back.")
+    })
+}
+
+/// Re-reads displays and the virtual monitor state, then updates the KVM monitor layout.
+async fn refresh_display_state(state: &Arc<Mutex<IpcSnapshotState>>) -> (usize, VddState) {
+    let (outputs, vdd) = tokio::task::spawn_blocking(|| (probe_display_outputs(), vdd_state()))
+        .await
+        .unwrap_or_default();
+    let count = outputs.len();
+    let cmd_tx = {
+        let mut guard = state.lock().expect("ipc snapshot mutex");
+        guard.vdd_state = vdd;
+        guard.display_outputs = outputs;
+        if guard.cmd_tx.is_none() {
+            let local = guard.local_peer_id;
+            let virtual_ids: Vec<String> = guard
+                .display_outputs
+                .iter()
+                .filter(|o| o.is_virtual)
+                .map(|o| o.monitor_id.clone())
+                .collect();
+            if let Ok(monitors) =
+                create_platform_window_mgr(local, &guard.config.display_name).list_monitors()
+            {
+                guard.monitors = monitors
+                    .into_iter()
+                    .filter(|m| !virtual_ids.contains(&m.id))
+                    .map(|monitor| PeerMonitorItem {
+                        peer_id: local,
+                        monitor,
+                    })
+                    .collect();
+            }
+        }
+        guard.cmd_tx.clone()
+    };
+    if let Some(tx) = cmd_tx {
+        let _ = tx.send(DaemonCommand::ResyncMonitors).await;
+    }
+    (count, vdd)
+}
+
 async fn connect_video_socket(
     remote_ip: IpAddr,
     port: u16,
@@ -2930,6 +3114,12 @@ async fn await_broker_socket(rx: oneshot::Receiver<TcpStream>) -> Result<TcpStre
         .map_err(|_| "Video stream broker cancelled before peer connected".to_string())
 }
 
+struct ParkedWindow {
+    /// `None` when the window opened on the virtual monitor by itself.
+    came_from: Option<kvm_stream::SavedPlacement>,
+    since: Instant,
+}
+
 struct ActiveVideoStreams {
     next_id: u64,
     is_initiator: bool,
@@ -2941,6 +3131,14 @@ struct ActiveVideoStreams {
     pending_outbound: HashMap<u64, PendingOutboundOffer>,
     senders: HashMap<u64, WindowStreamSenderHandle>,
     outbound_extended_ids: HashSet<u64>,
+    /// Outbound display streams: stream ID to monitor device path.
+    display_paths: HashMap<u64, String>,
+    /// Inbound extended-display viewers.
+    inbound_extended_ids: HashSet<u64>,
+    /// Windows sitting on the virtual monitor, each shown on the peer as its own window.
+    parked: HashMap<WindowId, ParkedWindow>,
+    /// Windows on the virtual monitor that must not be offered again until they leave it.
+    not_offered: HashSet<WindowId>,
     receivers: HashMap<u64, WindowStreamReceiverHandle>,
     drag_released_seq: u64,
     async_tx: mpsc::Sender<StreamAsyncEvent>,
@@ -2977,6 +3175,10 @@ impl ActiveVideoStreams {
             pending_outbound: HashMap::new(),
             senders: HashMap::new(),
             outbound_extended_ids: HashSet::new(),
+            display_paths: HashMap::new(),
+            inbound_extended_ids: HashSet::new(),
+            parked: HashMap::new(),
+            not_offered: HashSet::new(),
             receivers: HashMap::new(),
             drag_released_seq: 0,
             async_tx,
@@ -3001,8 +3203,217 @@ impl ActiveVideoStreams {
             }
     }
 
-    fn has_outbound_extended_display(&self) -> bool {
+    /// Screen-edge switching pauses while an extended display is streaming in either direction.
+    fn has_extended_display(&self) -> bool {
         !self.outbound_extended_ids.is_empty()
+            || self
+                .inbound_extended_ids
+                .iter()
+                .any(|id| self.receivers.contains_key(id))
+    }
+
+    /// Moves a window about to be shown on the peer onto the virtual monitor, off this screen.
+    /// Without a virtual monitor it stays where it is and is streamed from there.
+    fn park(&mut self, window_id: WindowId, coordinator: &SessionCoordinator) {
+        let Some(rect) = coordinator.virtual_rects().first().copied() else {
+            return;
+        };
+        if self.parked.contains_key(&window_id)
+            && kvm_stream::window_in_rects(window_id.0, &[rect]) == Some(true)
+        {
+            return;
+        }
+        match kvm_stream::park_window(window_id.0, rect) {
+            Ok(saved) => {
+                // When moved again after the app slipped off, the first position is the real one.
+                let came_from = self
+                    .parked
+                    .get(&window_id)
+                    .and_then(|p| p.came_from)
+                    .or(Some(saved));
+                self.parked.insert(
+                    window_id,
+                    ParkedWindow {
+                        came_from,
+                        since: Instant::now(),
+                    },
+                );
+            }
+            Err(err) => tracing::warn!(%err, ?window_id, "window stays on this screen"),
+        }
+    }
+
+    fn send_home(&mut self, window_id: WindowId) -> bool {
+        let Some(parked) = self.parked.remove(&window_id) else {
+            return false;
+        };
+        // Skipped until it has left the virtual monitor, in case it cannot be moved.
+        self.not_offered.insert(window_id);
+        match kvm_stream::unpark_window(window_id.0, parked.came_from) {
+            Ok(()) => {
+                tracing::info!(?window_id, "app returned to this screen");
+                true
+            }
+            Err(err) => {
+                tracing::debug!(%err, ?window_id, "app not returned");
+                false
+            }
+        }
+    }
+
+    fn stop_window(&mut self, window_id: WindowId, coordinator: &mut SessionCoordinator) {
+        let target = StreamTarget::Window(window_id);
+        let ids: Vec<u64> = self
+            .pending_outbound
+            .values()
+            .filter(|p| p.target == target)
+            .map(|p| p.stream_id)
+            .chain(
+                self.senders
+                    .iter()
+                    .filter(|(_, s)| !s.stats().is_display && s.stats().window_id == window_id)
+                    .map(|(id, _)| *id),
+            )
+            .collect();
+        for id in ids {
+            let _ = self.stop_matching(Some(id), coordinator, true);
+        }
+    }
+
+    fn return_parked_windows(&mut self, coordinator: &mut SessionCoordinator) -> usize {
+        let virtual_displays: Vec<u64> = self.display_paths.keys().copied().collect();
+        for id in virtual_displays {
+            let _ = self.stop_matching(Some(id), coordinator, true);
+        }
+        let ids: Vec<WindowId> = self.parked.keys().copied().collect();
+        ids.into_iter()
+            .filter(|id| {
+                self.stop_window(*id, coordinator);
+                self.send_home(*id)
+            })
+            .count()
+    }
+
+    /// Keeps apps on the virtual monitor and their windows on the peer in step: an app that shows
+    /// up there is streamed, one that leaves is not, and one whose stream ended (closed on the
+    /// peer, refused, failed) comes back to this screen.
+    fn sync_parked_windows(&mut self, coordinator: &mut SessionCoordinator) {
+        const SETTLE: Duration = Duration::from_secs(2);
+        let rects = coordinator.virtual_rects().to_vec();
+        if rects.is_empty() && self.parked.is_empty() {
+            return;
+        }
+        let dragging = coordinator.switcher().any_mouse_button_held();
+        let parked: Vec<(WindowId, Instant)> =
+            self.parked.iter().map(|(id, p)| (*id, p.since)).collect();
+        for (id, since) in parked {
+            if !self.is_target_active(&StreamTarget::Window(id)) {
+                if self.send_home(id) {
+                    // Otherwise it comes back behind whatever else is open.
+                    let _ = coordinator.switcher().focus_local(id, false);
+                }
+            } else if !dragging && kvm_stream::window_in_rects(id.0, &rects) == Some(false) {
+                if since.elapsed() < SETTLE {
+                    // The app was still handling the drag and put itself back under the cursor.
+                    if let Some(rect) = rects.first()
+                        && let Err(err) = kvm_stream::park_window(id.0, *rect)
+                    {
+                        tracing::debug!(%err, window_id = ?id, "app left the virtual monitor");
+                    }
+                } else {
+                    self.stop_window(id, coordinator);
+                    self.parked.remove(&id);
+                }
+            }
+        }
+        self.not_offered
+            .retain(|id| kvm_stream::window_in_rects(id.0, &rects) == Some(true));
+        if !self.enabled || dragging || !self.display_paths.is_empty() {
+            return;
+        }
+        for id in coordinator.switcher().local_window_ids() {
+            if self.parked.contains_key(&id)
+                || self.not_offered.contains(&id)
+                || self.is_target_active(&StreamTarget::Window(id))
+                || kvm_stream::window_in_rects(id.0, &rects) != Some(true)
+            {
+                continue;
+            }
+            self.parked.insert(
+                id,
+                ParkedWindow {
+                    came_from: None,
+                    since: Instant::now(),
+                },
+            );
+            if let Err(err) =
+                self.start_outbound_window(id, StreamSpawnMode::NormalWindow, coordinator)
+            {
+                tracing::debug!(%err, window_id = ?id, "app on the virtual monitor not streamed");
+                let _ = self.send_home(id);
+            }
+        }
+    }
+
+    /// Local viewer windows and the peer window each one shows.
+    fn viewer_windows(&self) -> HashMap<WindowId, WindowId> {
+        self.receivers
+            .values()
+            .filter_map(|r| {
+                let stats = r.stats();
+                (!stats.is_display)
+                    .then(|| r.viewer_window())
+                    .flatten()
+                    .map(|viewer| (viewer, stats.window_id))
+            })
+            .collect()
+    }
+
+    /// Closes a viewer that was dragged back; the PC that owns the app then shows it again.
+    fn return_viewer(&mut self, viewer: WindowId, coordinator: &mut SessionCoordinator) {
+        let id = self
+            .receivers
+            .iter()
+            .find(|(_, r)| r.viewer_window() == Some(viewer))
+            .map(|(id, _)| *id);
+        if let Some(id) = id {
+            let _ = self.stop_matching(Some(id), coordinator, true);
+        }
+    }
+
+    fn virtual_stream_id(&self, device_path: &str) -> Option<u64> {
+        self.display_paths
+            .iter()
+            .find(|(_, path)| path.as_str() == device_path)
+            .map(|(id, _)| *id)
+            .or_else(|| {
+                self.pending_outbound
+                    .values()
+                    .find(|p| p.display_path.as_deref() == Some(device_path))
+                    .map(|p| p.stream_id)
+            })
+    }
+
+    /// Re-reads monitor rectangles so input keeps landing correctly after a layout change.
+    fn refresh_display_rects(&mut self, coordinator: &mut SessionCoordinator) {
+        if self.display_paths.is_empty() {
+            return;
+        }
+        let outputs = probe_display_outputs();
+        for (stream_id, path) in &self.display_paths {
+            if let Some(o) = outputs.iter().find(|o| &o.device_path == path) {
+                coordinator.register_outbound_stream(
+                    *stream_id,
+                    StreamTarget::Display {
+                        monitor_id: o.monitor_id.clone(),
+                        rect_x: o.x,
+                        rect_y: o.y,
+                        rect_w: o.width,
+                        rect_h: o.height,
+                    },
+                );
+            }
+        }
     }
 
     fn exit_all_viewer_fullscreen(&self) {
@@ -3073,6 +3484,13 @@ impl ActiveVideoStreams {
         if info.app_name.eq_ignore_ascii_case("yestkvm") && info.title.contains("Yest KVM") {
             return Err("Skipping self Yest KVM control window.".into());
         }
+        if coordinator
+            .switcher()
+            .viewer_sources()
+            .contains_key(&window_id)
+        {
+            return Err("That window already runs on the other PC.".into());
+        }
         let (src_w, src_h) = coordinator
             .switcher()
             .window_capture_rect(window_id)
@@ -3113,6 +3531,12 @@ impl ActiveVideoStreams {
         .ok_or_else(|| format!("Display output '{monitor_id}' not found."))?;
 
         let is_extended_display = outputs.len() > 1 && (chosen.is_virtual || !chosen.is_primary);
+        if chosen.is_virtual
+            && let Some(id) = self.virtual_stream_id(&chosen.device_path)
+        {
+            return Ok(id);
+        }
+        let virtual_path = (chosen.is_virtual).then(|| chosen.device_path.clone());
         let spawn_mode = if is_extended_display {
             StreamSpawnMode::BorderlessFullscreen
         } else {
@@ -3130,7 +3554,7 @@ impl ActiveVideoStreams {
             rect_w: chosen.width,
             rect_h: chosen.height,
         };
-        self.start_outbound_target(
+        let stream_id = self.start_outbound_target(
             target,
             WindowId(0),
             spawn_mode,
@@ -3140,7 +3564,12 @@ impl ActiveVideoStreams {
             chosen.width.max(64) as u32,
             chosen.height.max(64) as u32,
             coordinator,
-        )
+        )?;
+        if let Some(pending) = self.pending_outbound.get_mut(&stream_id) {
+            // Only the virtual monitor has a path here: it is the one detached automatically.
+            pending.display_path = virtual_path;
+        }
+        Ok(stream_id)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3194,6 +3623,7 @@ impl ActiveVideoStreams {
                 stream_id,
                 target: target.clone(),
                 is_extended_virtual,
+                display_path: None,
                 title: title.clone(),
                 app_name: app_name.clone(),
                 enc_w,
@@ -3251,11 +3681,14 @@ impl ActiveVideoStreams {
             Some(self.ended_tx.clone()),
         )?;
         coordinator.register_outbound_stream(pending.stream_id, pending.target);
+        if let Some(path) = pending.display_path {
+            self.display_paths.insert(pending.stream_id, path);
+        }
         if pending.is_extended_virtual {
             self.outbound_extended_ids.insert(pending.stream_id);
         }
         self.senders.insert(pending.stream_id, handle);
-        coordinator.set_extended_display_active(self.has_outbound_extended_display());
+        coordinator.set_extended_display_active(self.has_extended_display());
         Ok(())
     }
 
@@ -3368,13 +3801,13 @@ impl ActiveVideoStreams {
                 connect_port,
             } => {
                 if !accepted {
+                    let msg = reason.unwrap_or_else(|| "Peer declined window stream offer.".into());
                     if let Some(pending) = self.pending_outbound.remove(&stream_id)
                         && pending.broker_registered
                         && let Some(broker) = &self.broker
                     {
                         broker.cancel(stream_id);
                     }
-                    let msg = reason.unwrap_or_else(|| "Peer declined window stream offer.".into());
                     tracing::warn!(stream_id, %msg, "outbound window stream rejected");
                     if let Ok(mut guard) = ipc_state.lock() {
                         guard.last_error = Some(msg);
@@ -3426,12 +3859,13 @@ impl ActiveVideoStreams {
                 if let Some(mut s) = self.senders.remove(&stream_id) {
                     s.stop();
                     self.outbound_extended_ids.remove(&stream_id);
+                    self.display_paths.remove(&stream_id);
                     coordinator.unregister_outbound_stream(stream_id);
                 }
                 if let Some(mut r) = self.receivers.remove(&stream_id) {
                     r.stop();
                 }
-                coordinator.set_extended_display_active(self.has_outbound_extended_display());
+                coordinator.set_extended_display_active(self.has_extended_display());
             }
             ControlMessage::WindowStreamKeyframeReq { stream_id } => {
                 if let Some(sender) = self.senders.get(&stream_id) {
@@ -3490,6 +3924,11 @@ impl ActiveVideoStreams {
                 Ok(sock) => {
                     let sid = offer.stream_id;
                     let missed_drag_release = self.drag_released_seq > offer.offer_drag_seq;
+                    if offer.is_display
+                        && matches!(offer.spawn_mode, StreamSpawnMode::BorderlessFullscreen)
+                    {
+                        self.inbound_extended_ids.insert(sid);
+                    }
                     match WindowStreamReceiverHandle::start(
                         sid,
                         offer.window_id,
@@ -3506,7 +3945,7 @@ impl ActiveVideoStreams {
                         Some(self.ended_tx.clone()),
                     ) {
                         Ok(receiver) => {
-                            if missed_drag_release {
+                            if missed_drag_release || !coordinator.is_drag_held() {
                                 receiver.finish_drag_follow();
                             }
                             if let Some(rx) = receiver.take_input_receiver() {
@@ -3523,6 +3962,7 @@ impl ActiveVideoStreams {
                                     .ok();
                             }
                             self.receivers.insert(sid, receiver);
+                            coordinator.set_extended_display_active(self.has_extended_display());
                         }
                         Err(err) => {
                             tracing::error!(sid, %err, "failed starting inbound DXGI stream viewer");
@@ -3562,6 +4002,7 @@ impl ActiveVideoStreams {
         if let Some(mut s) = self.senders.remove(&stream_id) {
             s.stop();
             self.outbound_extended_ids.remove(&stream_id);
+            self.display_paths.remove(&stream_id);
             coordinator.unregister_outbound_stream(stream_id);
             stopped_any = true;
         }
@@ -3570,7 +4011,7 @@ impl ActiveVideoStreams {
             stopped_any = true;
         }
         if stopped_any {
-            coordinator.set_extended_display_active(self.has_outbound_extended_display());
+            coordinator.set_extended_display_active(self.has_extended_display());
             tracing::info!(stream_id, %reason, "window stream ended; notifying peer");
             let _ = coordinator.send_control_message(ControlMessage::WindowStreamStop {
                 stream_id,
@@ -3618,6 +4059,7 @@ impl ActiveVideoStreams {
             if let Some(mut s) = self.senders.remove(&id) {
                 s.stop();
                 self.outbound_extended_ids.remove(&id);
+                self.display_paths.remove(&id);
                 coordinator.unregister_outbound_stream(id);
                 if notify_peer {
                     let _ = coordinator.send_control_message(ControlMessage::WindowStreamStop {
@@ -3646,7 +4088,7 @@ impl ActiveVideoStreams {
                 count += 1;
             }
         }
-        coordinator.set_extended_display_active(self.has_outbound_extended_display());
+        coordinator.set_extended_display_active(self.has_extended_display());
         count
     }
 }
@@ -3773,6 +4215,8 @@ async fn run_active_session(
     coordinator.set_drag_stream_sender(drag_stream_tx);
     let (drag_release_tx, drag_release_rx) = flume::unbounded::<()>();
     coordinator.set_drag_release_tx(drag_release_tx);
+    let (viewer_return_tx, viewer_return_rx) = flume::unbounded::<WindowId>();
+    coordinator.set_viewer_return_sender(viewer_return_tx);
     let (exit_fs_tx, exit_fs_rx) = flume::unbounded::<()>();
     coordinator.set_exit_fullscreen_tx(exit_fs_tx);
     coordinator.set_unified_alt_tab(current_unified);
@@ -3852,6 +4296,28 @@ async fn run_active_session(
     );
     let mut windows_dirty = false;
     let mut last_window_sync = Instant::now();
+
+    let resume_extended = {
+        let mut guard = ipc_state.lock().expect("ipc snapshot mutex");
+        let resume = guard.resume_extend_peer == Some(remote_peer_id);
+        if resume {
+            guard.resume_extend_peer = None;
+        }
+        resume && guard.config.window_streaming_enabled
+    };
+    if resume_extended {
+        let state = Arc::clone(ipc_state);
+        tokio::spawn(async move {
+            // Wait for the peer monitor list so the resolution can be matched again.
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            if let Err(err) = turn_on_virtual_display(&state).await {
+                tracing::warn!(%err, "could not turn the virtual monitor back on");
+                if let Ok(mut guard) = state.lock() {
+                    guard.last_error = Some(err);
+                }
+            }
+        });
+    }
 
     let mut clipboard_tick = tokio::time::interval(Duration::from_millis(250));
     clipboard_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -4287,6 +4753,11 @@ async fn run_active_session(
                     }
                     DaemonCommand::ResyncMonitors => {
                         let _ = coordinator.sync_local_monitors();
+                        video_streams.refresh_display_rects(&mut coordinator);
+                    }
+                    DaemonCommand::ReturnParkedWindows { reply } => {
+                        let count = video_streams.return_parked_windows(&mut coordinator);
+                        let _ = reply.send(count);
                     }
                     DaemonCommand::StopWindowStream { stream_id, reply } => {
                         let count = video_streams.stop_matching(stream_id, &mut coordinator, true);
@@ -4315,6 +4786,9 @@ async fn run_active_session(
                 );
             }
             Ok((drag_wid, cx, cy)) = drag_stream_rx.recv_async() => {
+                // Dragged again while already shown on the peer: reopen it at the cursor.
+                video_streams.stop_window(drag_wid, &mut coordinator);
+                video_streams.park(drag_wid, &coordinator);
                 if let Err(err) = video_streams.start_outbound_window(
                     drag_wid,
                     StreamSpawnMode::DragAtCursor {
@@ -4325,6 +4799,9 @@ async fn run_active_session(
                 ) {
                     tracing::debug!(%err, ?drag_wid, "drag-to-edge stream trigger skipped");
                 }
+            }
+            Ok(viewer) = viewer_return_rx.recv_async() => {
+                video_streams.return_viewer(viewer, &mut coordinator);
             }
             Ok(()) = drag_release_rx.recv_async() => {
                 video_streams.finish_all_drag_follows();
@@ -4374,7 +4851,7 @@ async fn run_active_session(
                     tracing::debug!(%err, "clipboard poll skipped");
                 }
             }
-            _ = edge_tick.tick(), if !coordinator.topology().links().is_empty() && !coordinator.is_forwarding_active() && !coordinator.is_remote_controlling_us() => {
+            _ = edge_tick.tick(), if !coordinator.topology().links().is_empty() && !coordinator.is_forwarding_active() => {
                 #[cfg(target_os = "windows")]
                 if let Some((cx, cy)) = kvm_window_mgr::windows::cursor_pos() {
                     let _ = coordinator.process_local_cursor_pos(cx, cy);
@@ -4413,6 +4890,8 @@ async fn run_active_session(
                 }
             }
             _ = ipc_sync_tick.tick() => {
+                video_streams.sync_parked_windows(&mut coordinator);
+                coordinator.set_viewer_windows(&video_streams.viewer_windows());
                 sync_ipc_snapshot(
                     ipc_state,
                     &coordinator,
@@ -4426,7 +4905,14 @@ async fn run_active_session(
     }
 
     let _ = video_streams.stop_matching(None, &mut coordinator, true);
+    let _ = video_streams.return_parked_windows(&mut coordinator);
     coordinator.clear_outbound_streams();
+    let resume_later = !shutdown_flag.load(Ordering::Acquire) && vdd_marker_set();
+    release_virtual_display().await;
+    if let Ok(mut guard) = ipc_state.lock() {
+        guard.resume_extend_peer =
+            (resume_later && !guard.user_disconnected).then_some(remote_peer_id);
+    }
 
     if let Ok(mut guard) = ipc_state.lock() {
         guard.cmd_tx = None;
@@ -4529,7 +5015,8 @@ fn handle_daemon_command(
         | DaemonCommand::StartWindowStream { .. }
         | DaemonCommand::StartDisplayStream { .. }
         | DaemonCommand::StopWindowStream { .. }
-        | DaemonCommand::ResyncMonitors => {}
+        | DaemonCommand::ResyncMonitors
+        | DaemonCommand::ReturnParkedWindows { .. } => {}
     }
 }
 

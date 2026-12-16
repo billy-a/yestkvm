@@ -621,7 +621,7 @@ impl WindowManager for WindowsWindowManager {
                     pid != 0 && pid != GetCurrentProcessId()
                 }
             };
-            if valid {
+            if valid && !is_border_resize(hwnd) {
                 return Some(WindowId(raw));
             }
             return None;
@@ -665,8 +665,9 @@ impl WindowManager for WindowsWindowManager {
         let mut fb = FALLBACK_DRAG.lock().ok()?;
         match *fb {
             Some((prev_hwnd, prev_l, prev_t, prev_w, prev_h, confirmed))
-                if prev_hwnd == hwnd_raw && prev_w == w && prev_h == h =>
+                if prev_hwnd == hwnd_raw && (confirmed || (prev_w == w && prev_h == h)) =>
             {
+                // A confirmed drag survives a size change, such as leaving a snapped layout.
                 let moved = (wr.left - prev_l).abs() >= 2 || (wr.top - prev_t).abs() >= 2;
                 let now_confirmed = confirmed || moved;
                 *fb = Some((hwnd_raw, wr.left, wr.top, w, h, now_confirmed));
@@ -677,6 +678,22 @@ impl WindowManager for WindowsWindowManager {
                 None
             }
         }
+    }
+
+    fn active_own_drag_window(&self) -> Option<WindowId> {
+        let raw = DRAGGED_HWND.load(Ordering::Acquire);
+        if raw == 0 {
+            return None;
+        }
+        let hwnd = Self::to_hwnd(WindowId(raw));
+        // SAFETY: Key state and owner queries only.
+        let ours = unsafe {
+            let mut pid = 0u32;
+            let _ = GetWindowThreadProcessId(hwnd, Some(&raw mut pid));
+            (GetAsyncKeyState(i32::from(VK_LBUTTON.0)) as u16 & 0x8000) != 0
+                && pid == GetCurrentProcessId()
+        };
+        (ours && !is_border_resize(hwnd)).then_some(WindowId(raw))
     }
 
     fn window_client_rect(&self, window_id: WindowId) -> Option<(i32, i32, i32, i32)> {
@@ -1204,6 +1221,33 @@ type FallbackDragState = (usize, i32, i32, i32, i32, bool);
 static WATCHER_TX: AtomicPtr<flume::Sender<WindowChangeEvent>> =
     AtomicPtr::new(std::ptr::null_mut());
 static DRAGGED_HWND: AtomicU64 = AtomicU64::new(0);
+/// Window rectangle when the current move or resize began.
+static DRAG_START: Mutex<Option<(i32, i32, i32, i32)>> = Mutex::new(None);
+
+fn window_rect(hwnd: HWND) -> Option<(i32, i32, i32, i32)> {
+    let mut r = RECT::default();
+    // SAFETY: Reads the rectangle into a local.
+    unsafe { GetWindowRect(hwnd, &raw mut r) }
+        .is_ok()
+        .then_some((r.left, r.top, r.right, r.bottom))
+}
+
+/// Windows reports moving and resizing with the same event.
+fn is_border_resize(hwnd: HWND) -> bool {
+    let start = DRAG_START.lock().ok().and_then(|s| *s);
+    match (start, window_rect(hwnd)) {
+        (Some(start), Some(now)) => resized_by_border(start, now),
+        _ => false,
+    }
+}
+
+/// Resizing changes the size but leaves one side fixed on each axis; moving does not.
+fn resized_by_border(start: (i32, i32, i32, i32), now: (i32, i32, i32, i32)) -> bool {
+    let size = |r: (i32, i32, i32, i32)| (r.2 - r.0, r.3 - r.1);
+    size(start) != size(now)
+        && (start.0 == now.0 || start.2 == now.2)
+        && (start.1 == now.1 || start.3 == now.3)
+}
 static FALLBACK_DRAG: Mutex<Option<FallbackDragState>> = Mutex::new(None);
 
 /// Event-driven Win32 window change watcher (`SetWinEventHook` on a lightweight `GetMessageW` thread).
@@ -1281,7 +1325,8 @@ impl WindowsWindowWatcher {
                         Some(win_event_proc),
                         0,
                         0,
-                        WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+                        // Our own viewer windows can be dragged back, so they count too.
+                        WINEVENT_OUTOFCONTEXT,
                     )
                 };
 
@@ -1382,6 +1427,9 @@ unsafe extern "system" fn win_event_proc(
         return;
     }
     if event == EVENT_SYSTEM_MOVESIZESTART {
+        if let Ok(mut start) = DRAG_START.lock() {
+            *start = window_rect(hwnd);
+        }
         DRAGGED_HWND.store(WindowsWindowManager::from_hwnd(hwnd).0, Ordering::Release);
         return;
     } else if event == EVENT_SYSTEM_MOVESIZEEND {
@@ -1417,6 +1465,20 @@ unsafe extern "system" fn win_event_proc(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn border_resize_is_not_a_window_drag() {
+        let start = (100, 100, 900, 700);
+        assert!(!super::resized_by_border(start, start));
+        assert!(!super::resized_by_border(start, (400, 180, 1200, 780)));
+        assert!(super::resized_by_border(start, (100, 100, 1400, 700)));
+        assert!(super::resized_by_border(start, (0, 100, 900, 700)));
+        // Dragging a maximized window restores its smaller size.
+        assert!(!super::resized_by_border(
+            (-8, -8, 1928, 1048),
+            (500, 20, 1300, 620)
+        ));
+    }
 
     #[test]
     fn windows_window_manager_lists_without_hanging() {

@@ -48,6 +48,8 @@ enum UiCommand {
     StartDisplayStream(String),
     RefreshDisplayOutputs,
     InstallVdd,
+    ExtendVdd,
+    DetachVdd,
     StopWindowStream(Option<u64>),
     ConnectPeer(String),
     DisconnectPeer,
@@ -376,7 +378,8 @@ impl IsolatedDaemonGuard {
                 }
             });
         }
-        for _ in 0..15 {
+        // Quitting may still be moving windows off the virtual monitor and detaching it.
+        for _ in 0..400 {
             if let Ok(Some(_)) = child.try_wait() {
                 return;
             }
@@ -676,11 +679,17 @@ fn apply_setup_snapshot(
     s.set_stream_capability_text(snap.stream_capability_text.as_str().into());
     s.set_stream_hw_encoder(snap.stream_hw_encoder);
     s.set_vdd_installed(snap.vdd_installed);
+    s.set_vdd_extended(snap.vdd_state == kvm_core::VddState::ExtendedActive);
     s.set_vdd_status_text(snap.vdd_status_text.as_str().into());
     let disp_rows: Vec<DisplayOutputRow> = snap
         .display_outputs
         .iter()
         .map(|d| {
+            let name = if d.friendly_name.is_empty() {
+                &d.adapter_name
+            } else {
+                &d.friendly_name
+            };
             let role = if d.is_virtual {
                 "Virtual Display"
             } else if d.is_primary {
@@ -690,10 +699,10 @@ fn apply_setup_snapshot(
             };
             DisplayOutputRow {
                 monitor_id: d.monitor_id.as_str().into(),
-                title: format!("{} ({} · {})", d.monitor_id, d.adapter_name, role).into(),
+                title: format!("{} ({} · {})", d.monitor_id, name, role).into(),
                 detail: format!(
-                    "{}x{} @ {},{} · {}% DPI",
-                    d.width, d.height, d.x, d.y, d.dpi_scale
+                    "{}x{} {} Hz @ {},{} · {}% DPI",
+                    d.width, d.height, d.refresh_hz, d.x, d.y, d.dpi_scale
                 )
                 .into(),
                 is_virtual: d.is_virtual,
@@ -951,6 +960,25 @@ fn set_settings_banner(
             s.set_banner_is_error(is_error);
         }
     });
+}
+
+async fn apply_latest_snapshot(
+    client: &mut IpcClient,
+    weak_settings: &slint::Weak<SettingsWindow>,
+    cache: &Arc<Mutex<UiCache>>,
+    settings_visible: &Arc<AtomicBool>,
+) {
+    if let Ok(IpcResponse::SetupState(snap)) = client.request(&IpcRequest::GetSetupState).await {
+        let weak_s = weak_settings.clone();
+        let cache = Arc::clone(cache);
+        let visible = Arc::clone(settings_visible);
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(s) = weak_s.upgrade() {
+                let mut guard = cache.lock().expect("ui cache mutex");
+                apply_setup_snapshot(&s, &snap, &mut guard, &visible);
+            }
+        });
+    }
 }
 
 async fn send_ipc_command(
@@ -1316,39 +1344,56 @@ async fn send_ipc_command(
                 }
             }
         }
+        // Driver install and display changes take seconds; run them beside the command loop.
         UiCommand::InstallVdd => {
-            let res = tokio::task::spawn_blocking(kvm_stream::install_and_launch_vdd).await;
-            if let Ok(mut guard) = cache.lock() {
-                guard.vdd_install_in_flight = false;
-            }
-            match res {
-                Ok(Ok(msg)) => {
-                    if let Ok(mut client) = IpcClient::connect(DEFAULT_IPC_ENDPOINT).await {
-                        let _ = client.request(&IpcRequest::RefreshDisplayOutputs).await;
-                        if let Ok(IpcResponse::SetupState(snap)) =
-                            client.request(&IpcRequest::GetSetupState).await
-                        {
-                            let weak_s = weak_settings.clone();
-                            let cache_ref = Arc::clone(cache);
-                            let vis_ref = Arc::clone(settings_visible);
-                            let _ = slint::invoke_from_event_loop(move || {
-                                if let Some(s) = weak_s.upgrade() {
-                                    let mut guard = cache_ref.lock().expect("ui cache mutex");
-                                    apply_setup_snapshot(&s, &snap, &mut guard, &vis_ref);
-                                }
-                            });
-                        }
-                    }
-                    set_settings_banner(weak_settings, cache, msg, false);
+            let (settings, cache, visible) = (
+                weak_settings.clone(),
+                Arc::clone(cache),
+                Arc::clone(settings_visible),
+            );
+            tokio::spawn(async move {
+                let res = tokio::task::spawn_blocking(kvm_stream::install_vdd_driver).await;
+                if let Ok(mut guard) = cache.lock() {
+                    guard.vdd_install_in_flight = false;
                 }
-                Ok(Err(err)) => set_settings_banner(weak_settings, cache, err, true),
-                Err(err) => set_settings_banner(
-                    weak_settings,
-                    cache,
-                    format!("VDD installer task failed: {err}"),
-                    true,
-                ),
-            }
+                let (message, is_error) = match res {
+                    Ok(Ok(msg)) => (msg, false),
+                    Ok(Err(err)) => (err, true),
+                    Err(err) => (format!("VDD installer task failed: {err}"), true),
+                };
+                if let Ok(mut client) = IpcClient::connect(DEFAULT_IPC_ENDPOINT).await {
+                    let _ = client.request(&IpcRequest::RefreshDisplayOutputs).await;
+                    apply_latest_snapshot(&mut client, &settings, &cache, &visible).await;
+                }
+                set_settings_banner(&settings, &cache, message, is_error);
+            });
+        }
+        cmd @ (UiCommand::ExtendVdd | UiCommand::DetachVdd) => {
+            let request = if matches!(cmd, UiCommand::ExtendVdd) {
+                IpcRequest::ExtendVirtualDisplay
+            } else {
+                IpcRequest::DetachVirtualDisplay
+            };
+            let (settings, cache, visible) = (
+                weak_settings.clone(),
+                Arc::clone(cache),
+                Arc::clone(settings_visible),
+            );
+            tokio::spawn(async move {
+                let Ok(mut client) = IpcClient::connect(DEFAULT_IPC_ENDPOINT).await else {
+                    return;
+                };
+                match client.request(&request).await {
+                    Ok(IpcResponse::Ok { message }) => {
+                        set_settings_banner(&settings, &cache, message, false);
+                    }
+                    Ok(IpcResponse::Error(err)) => {
+                        set_settings_banner(&settings, &cache, err, true);
+                    }
+                    _ => {}
+                }
+                apply_latest_snapshot(&mut client, &settings, &cache, &visible).await;
+            });
         }
         UiCommand::StopWindowStream(stream_id) => {
             if let Ok(mut client) = IpcClient::connect(DEFAULT_IPC_ENDPOINT).await {
@@ -2272,10 +2317,24 @@ fn main() {
             set_settings_banner(
                 &weak_s,
                 &cache_ref,
-                "Installing Virtual Display Driver via WinGet...".into(),
+                "Installing Virtual Display Driver. Approve the administrator prompt.".into(),
                 false,
             );
             let _ = tx.send(UiCommand::InstallVdd);
+        }
+    });
+
+    settings.on_extend_vdd({
+        let tx = cmd_tx.clone();
+        move || {
+            let _ = tx.send(UiCommand::ExtendVdd);
+        }
+    });
+
+    settings.on_detach_vdd({
+        let tx = cmd_tx.clone();
+        move || {
+            let _ = tx.send(UiCommand::DetachVdd);
         }
     });
 

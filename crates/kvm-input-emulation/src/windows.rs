@@ -52,16 +52,18 @@ pub fn build_mouse_delta_input(dx: i32, dy: i32) -> INPUT {
     }
 }
 
+/// Normalizes a pixel offset for `MOUSEEVENTF_ABSOLUTE`. Windows maps back with
+/// `floor(norm * span / 65536)`, so round up to land on the exact pixel.
+fn normalize_abs(offset: i32, span: i32) -> i32 {
+    let span = i64::from(span.max(1));
+    let offset = i64::from(offset).clamp(0, span - 1);
+    ((offset * 65536 + span - 1) / span).min(65535) as i32
+}
+
 /// Builds a normalized `0..=65535` absolute virtual-desktop mouse move event.
 pub fn build_mouse_abs_input(x: i32, y: i32, vx: i32, vy: i32, vw: i32, vh: i32) -> INPUT {
-    let safe_w = vw.max(1) as f64;
-    let safe_h = vh.max(1) as f64;
-    let norm_x = ((((x - vx) as f64) / safe_w) * 65535.0)
-        .round()
-        .clamp(0.0, 65535.0) as i32;
-    let norm_y = ((((y - vy) as f64) / safe_h) * 65535.0)
-        .round()
-        .clamp(0.0, 65535.0) as i32;
+    let norm_x = normalize_abs(x.saturating_sub(vx), vw);
+    let norm_y = normalize_abs(y.saturating_sub(vy), vh);
 
     INPUT {
         r#type: INPUT_MOUSE,
@@ -377,6 +379,65 @@ mod tests {
             assert_eq!(meta_rel[0].Anonymous.ki.wVk, VK_LWIN);
             assert!((meta_rel[0].Anonymous.ki.dwFlags.0 & KEYEVENTF_EXTENDEDKEY.0) != 0);
             assert!((meta_rel[0].Anonymous.ki.dwFlags.0 & KEYEVENTF_KEYUP.0) != 0);
+        }
+    }
+}
+
+#[cfg(test)]
+mod abs_tests {
+    use super::*;
+
+    #[test]
+    fn absolute_coordinates_round_trip_to_the_same_pixel() {
+        for span in [1920, 2560, 4480, 7040] {
+            for offset in 0..span {
+                let norm = i64::from(normalize_abs(offset, span));
+                assert_eq!(norm * i64::from(span) / 65536, i64::from(offset), "{span}");
+            }
+        }
+    }
+
+    /// Moves the real cursor; run on demand with `--ignored` after changing the layout.
+    #[test]
+    #[ignore = "moves the real cursor"]
+    fn live_cursor_lands_on_the_requested_pixel() {
+        use windows::Win32::Foundation::POINT;
+        use windows::Win32::UI::HiDpi::{
+            DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
+        };
+        use windows::Win32::UI::Input::KeyboardAndMouse::SendInput;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetCursorPos, GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+            SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+        };
+        // SAFETY: Test-only Win32 queries and input injection.
+        unsafe {
+            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let (vx, vy, vw, vh) = (
+                GetSystemMetrics(SM_XVIRTUALSCREEN),
+                GetSystemMetrics(SM_YVIRTUALSCREEN),
+                GetSystemMetrics(SM_CXVIRTUALSCREEN),
+                GetSystemMetrics(SM_CYVIRTUALSCREEN),
+            );
+            println!("virtual desktop {vw}x{vh} at {vx},{vy}");
+            let mut missed = Vec::new();
+            for (x, y) in [
+                (vx, vy),
+                (vx + vw / 2 + 1, vy + 10),
+                (vx + vw - 1, vy + 10),
+                (vx + vw - 7, vy + vh / 3),
+            ] {
+                let input = build_mouse_abs_input(x, y, vx, vy, vw, vh);
+                SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
+                std::thread::sleep(std::time::Duration::from_millis(60));
+                let mut pt = POINT::default();
+                GetCursorPos(&raw mut pt).unwrap();
+                println!("wanted {x},{y} got {},{}", pt.x, pt.y);
+                if (pt.x, pt.y) != (x, y) {
+                    missed.push((x, y, pt.x, pt.y));
+                }
+            }
+            assert!(missed.is_empty(), "{missed:?}");
         }
     }
 }

@@ -1,6 +1,6 @@
 pub mod transport;
 
-use kvm_core::{DisplayOutputInfo, MonitorLink, MonitorRect, WindowId, WindowInfo};
+use kvm_core::{DisplayOutputInfo, MonitorLink, MonitorRect, VddState, WindowId, WindowInfo};
 pub use kvm_core::{PeerId, ScreenEdge};
 use kvm_proto::FocusOutcome;
 use serde::{Deserialize, Serialize};
@@ -233,6 +233,8 @@ pub struct SetupStateSnapshot {
     #[serde(default)]
     pub vdd_status_text: String,
     #[serde(default)]
+    pub vdd_state: VddState,
+    #[serde(default)]
     pub display_outputs: Vec<DisplayOutputInfo>,
 }
 
@@ -275,6 +277,10 @@ pub enum IpcRequest {
         monitor_id: String,
     },
     RefreshDisplayOutputs,
+    /// Extend onto the virtual monitor and stream it to the connected PC.
+    ExtendVirtualDisplay,
+    /// Stop the virtual-monitor stream, bring its windows back, and detach it.
+    DetachVirtualDisplay,
     StopWindowStream {
         stream_id: Option<u64>,
     },
@@ -503,6 +509,7 @@ mod tests {
             active_streams: vec![],
             vdd_installed: false,
             vdd_status_text: String::new(),
+            vdd_state: VddState::Detached,
             display_outputs: vec![DisplayOutputInfo {
                 monitor_id: r"\\.\DISPLAY1".into(),
                 adapter_name: "AMD Radeon".into(),
@@ -513,6 +520,9 @@ mod tests {
                 dpi_scale: 150,
                 is_primary: true,
                 is_virtual: false,
+                friendly_name: "VDD by MTT".into(),
+                device_path: String::new(),
+                refresh_hz: 60,
             }],
         }));
         assert_eq!(

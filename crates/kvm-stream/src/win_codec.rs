@@ -405,9 +405,11 @@ impl D3D11VideoColorConverter {
                         true,
                         Some(&raw const dst_rect),
                     );
-                    if vc.VideoProcessorBlt(&processor, &ov, 0, &[stream]).is_ok() {
-                        gpu_converted = true;
-                    }
+                    let mut streams = [stream];
+                    let blt = vc.VideoProcessorBlt(&processor, &ov, 0, &streams);
+                    // The struct field is `ManuallyDrop`, so release the input view ourselves.
+                    std::mem::ManuallyDrop::drop(&mut streams[0].pInputSurface);
+                    gpu_converted = blt.is_ok();
                 }
             }
         }
@@ -696,7 +698,11 @@ impl D3D11VideoColorConverter {
                         true,
                         Some(&raw const target_rect),
                     );
-                    if vc.VideoProcessorBlt(&processor, &ov, 0, &[stream]).is_ok() {
+                    let mut streams = [stream];
+                    let blt = vc.VideoProcessorBlt(&processor, &ov, 0, &streams);
+                    // The struct field is `ManuallyDrop`, so release the input view ourselves.
+                    std::mem::ManuallyDrop::drop(&mut streams[0].pInputSurface);
+                    if blt.is_ok() {
                         return Ok(());
                     }
                 }
@@ -1699,5 +1705,31 @@ mod tests {
             "expected encoded/decoded frames from MF H.264 loopback (enc='{}', aus={total_aus}, decoded={total_decoded})",
             enc.encoder_name()
         );
+    }
+
+    #[test]
+    fn mf_h264_decoder_follows_a_resolution_change() {
+        let mut dec = MfH264Decoder::new(256, 144, None).expect("Microsoft H.264 decoder");
+        let mut pts = 0i64;
+        for (w, h) in [(256u32, 144u32), (640, 480)] {
+            let mut enc = MfH264Encoder::new(w, h, 30, 1500, None, false)
+                .expect("Microsoft Software H.264 encoder");
+            enc.force_keyframe();
+            let mut nv12 = vec![96u8; (w * h * 3 / 2) as usize];
+            nv12[(w * h) as usize..].fill(128);
+            let mut last = None;
+            for _ in 0..16 {
+                pts += 333_333;
+                for (au, _) in enc.encode(None, Some(&nv12), pts).expect("encode") {
+                    for frame in dec.decode(&au, pts).expect("decode") {
+                        last = Some(match frame {
+                            DecodedVideoFrame::GpuTexture { crop, .. }
+                            | DecodedVideoFrame::CpuNv12 { crop, .. } => (crop.2, crop.3),
+                        });
+                    }
+                }
+            }
+            assert_eq!(last, Some((w as i32, h as i32)));
+        }
     }
 }
