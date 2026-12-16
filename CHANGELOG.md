@@ -11,8 +11,13 @@ Use the same version on both PCs. A PC on beta.1 disconnects when it receives a 
   custom cursor, as it does on the PC that runs the app.
 - **A taskbar button for each streamed app**, with the app's own icon and a small Yest KVM logo in the corner.
 
+### Fixed
+- **The mouse can cross to the other PC again after closing a streamed app.** Moving back quickly while the app was
+  closing could leave each PC with its own cursor.
+- **Disconnect stays disconnected.** The other PC took it for a lost connection and reconnected a few seconds later.
+
 ### Known limits
-- The cursor and the icons have been tested on one PC, not yet between two.
+- These changes have been tested on one PC and in simulation, not yet between two.
 
 ## [0.1.0-beta.1]
 

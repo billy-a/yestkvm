@@ -268,6 +268,8 @@ pub enum ControlMessage {
         stream_id: u64,
         cursor: StreamCursor,
     },
+    /// The user disconnected on the sending PC, so the receiver should not try to reconnect.
+    SessionEnd,
 }
 
 impl ControlMessage {
@@ -289,6 +291,7 @@ impl ControlMessage {
             | Self::WindowStreamKeyframeReq { .. }
             | Self::WindowStreamInput { .. }
             | Self::WindowStreamCursor { .. }
+            | Self::SessionEnd
             | Self::Heartbeat { .. }
             | Self::Ping { .. }
             | Self::Pong { .. } => ControlPriority::Critical,

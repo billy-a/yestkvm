@@ -38,7 +38,7 @@ This matrix reflects the verified state of `yestkvm` as of this revision, follow
 | Explicit TOFU 6-digit pairing & Noise XX/IK authenticated sessions | **Implemented** | `crates/kvm-proto`, OS `SecretStore` keystore (`unpair` revokes pinned peers cleanly). |
 | Encrypted TCP control + AEAD UDP fast input path + replay guard | **Implemented** | `ChaCha20-Poly1305`, `ReplayGuard`, strict input prioritization ahead of bulk transfers. |
 | Live telemetry (RTT, jitter, TX/RX/drops, clipboard & stream stats) | **Implemented** | Real measured counters surfaced in Diagnostics UI and `yestkvm diag`. |
-| Sleep/wake automatic transparent reconnect | **Partial** | Disconnect/timeout restores local input safely without blocking local OS; auto-reconnect daemon loop is **Partial**. |
+| Sleep/wake automatic transparent reconnect | **Partial** | Disconnect/timeout restores local input safely without blocking local OS; auto-reconnect daemon loop is **Partial**. Disconnecting by hand on either PC turns it off until someone connects again. |
 | Direct Wi-Fi P2P (`net-merge` link) | **Experimental** | Supported on capable Windows Wi-Fi Direct adapters (`crates/kvm-daemon/src/p2p.rs`); falls back to LAN cleanly. |
 
 ---

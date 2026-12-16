@@ -1326,3 +1326,21 @@ async fn switching_away_while_controlled_does_not_block_the_edge_afterwards() {
     let _ = coord_a.process_local_cursor_pos(960, 540);
     assert!(coord_a.process_local_cursor_pos(1919, 540).is_some());
 }
+
+#[tokio::test]
+async fn a_disconnect_by_the_user_reaches_the_other_pc() {
+    let (coord_a, _wm_a, mut coord_b, wm_b) = linked_pair().await;
+    let (tx, rx) = flume::unbounded();
+    coord_b.set_p2p_event_sender(tx);
+
+    coord_a
+        .send_control_message(kvm_proto::ControlMessage::SessionEnd)
+        .unwrap();
+    step_for(&mut coord_b, &wm_b, 6).await;
+
+    assert!(
+        rx.drain()
+            .any(|msg| msg == kvm_proto::ControlMessage::SessionEnd)
+    );
+    coord_a.close_session();
+}

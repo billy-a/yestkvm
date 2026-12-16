@@ -1355,7 +1355,8 @@ impl SessionCoordinator {
             msg @ (ControlMessage::DirectLinkCapabilitySync { .. }
             | ControlMessage::DirectLinkOffer { .. }
             | ControlMessage::DirectLinkAnswer { .. }
-            | ControlMessage::DirectLinkTeardown) => {
+            | ControlMessage::DirectLinkTeardown
+            | ControlMessage::SessionEnd) => {
                 if let Some(tx) = &self.p2p_ev_tx {
                     let _ = tx.try_send(msg);
                 }

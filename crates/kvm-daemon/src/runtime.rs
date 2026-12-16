@@ -997,6 +997,13 @@ impl IpcSnapshotState {
         }
     }
 
+    /// After a disconnect by the user, on either PC: no reconnecting until someone asks for it.
+    fn stay_disconnected(&mut self) {
+        self.user_disconnected = true;
+        self.last_connected_addr = None;
+        self.resume_extend_peer = None;
+    }
+
     fn refresh_p2p_status(&mut self) {
         let active_ep = self
             .config
@@ -1291,9 +1298,7 @@ fn spawn_local_ipc_server(
                                     let cmd_tx = {
                                         let mut guard =
                                             state_ref.lock().expect("ipc snapshot mutex");
-                                        guard.user_disconnected = true;
-                                        guard.last_connected_addr = None;
-                                        guard.resume_extend_peer = None;
+                                        guard.stay_disconnected();
                                         guard.cmd_tx.clone()
                                     };
                                     if let Some(tx) = cmd_tx {
@@ -2012,9 +2017,7 @@ fn spawn_local_ipc_server(
                                         Ok(true) => {
                                             let mut guard =
                                                 state_ref.lock().expect("ipc snapshot mutex");
-                                            guard.user_disconnected = true;
-                                            guard.last_connected_addr = None;
-                                            guard.resume_extend_peer = None;
+                                            guard.stay_disconnected();
                                             IpcResponse::Ok {
                                                 message: format!(
                                                     "unpaired peer {}",
@@ -4587,6 +4590,15 @@ async fn run_active_session(
                             }
                         }
                     }
+                    ControlMessage::SessionEnd => {
+                        tracing::info!("disconnected by the user on the other PC");
+                        ipc_state
+                            .lock()
+                            .expect("ipc snapshot mutex")
+                            .stay_disconnected();
+                        coordinator.close_session();
+                        break;
+                    }
                     ControlMessage::DirectLinkTeardown => {
                         let lan_addr = { ipc_state.lock().expect("ipc snapshot mutex").saved_lan_addr };
                         coordinator.close_session();
@@ -4814,6 +4826,13 @@ async fn run_active_session(
                     DaemonCommand::ReturnParkedWindows { reply } => {
                         let count = video_streams.return_parked_windows(&mut coordinator);
                         let _ = reply.send(count);
+                    }
+                    DaemonCommand::Disconnect => {
+                        // Closing drops whatever is still queued, so let the message leave first.
+                        let _ = coordinator.send_control_message(ControlMessage::SessionEnd);
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                        coordinator.close_session();
+                        break;
                     }
                     DaemonCommand::StopWindowStream { stream_id, reply } => {
                         let count = video_streams.stop_matching(stream_id, &mut coordinator, true);
@@ -5069,10 +5088,8 @@ fn handle_daemon_command(
         DaemonCommand::PanicReclaim => {
             coordinator.panic_reclaim();
         }
-        DaemonCommand::Disconnect => {
-            coordinator.close_session();
-        }
-        DaemonCommand::ResyncP2pCapability
+        DaemonCommand::Disconnect
+        | DaemonCommand::ResyncP2pCapability
         | DaemonCommand::SetDirectP2p { .. }
         | DaemonCommand::SetWindowStreaming { .. }
         | DaemonCommand::StartWindowStream { .. }
