@@ -85,6 +85,8 @@ jobs:
 
   macos:
     name: Build macOS ARM64 Release (Phase 2 Readiness Bundle)
+    # Off until the repository variable BUILD_MACOS is set to true.
+    if: vars.BUILD_MACOS == 'true'
     runs-on: macos-latest
     steps:
       - name: Checkout repository
@@ -133,6 +135,7 @@ jobs:
   release:
     name: Publish GitHub Release
     needs: [windows, macos]
+    if: ${{ !cancelled() && needs.windows.result == 'success' && contains(fromJSON('["success", "skipped"]'), needs.macos.result) }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -148,8 +151,11 @@ jobs:
           mkdir -p release-files
           cp artifacts/dist-windows/*.zip release-files/
           cp artifacts/dist-windows/*.msi release-files/
-          cp artifacts/dist-macos/*.tar.gz release-files/
-          cat artifacts/dist-windows/windows.sha256 artifacts/dist-macos/macos.sha256 > release-files/SHA256SUMS.txt
+          cp artifacts/dist-windows/windows.sha256 release-files/SHA256SUMS.txt
+          if [ -d artifacts/dist-macos ]; then
+            cp artifacts/dist-macos/*.tar.gz release-files/
+            cat artifacts/dist-macos/macos.sha256 >> release-files/SHA256SUMS.txt
+          fi
           cat release-files/SHA256SUMS.txt
 
       - name: Write release notes

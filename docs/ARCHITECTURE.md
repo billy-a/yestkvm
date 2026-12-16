@@ -20,7 +20,7 @@ Mice that report at 1000 to 8000 Hz would flood the network. The OS hook only ad
 
 ## Windows and macOS
 
-Everything OS-specific sits behind traits: `InputCapture`, `InputEmulation`, `WindowManager`, `ClipboardProvider`, `PeerDiscovery`, `SecretStore` and `TransportSession`. Windows has real implementations. On macOS the input parts are stubs. The shared macOS logic (Accessibility permission first, three `kAXMainAttribute` retries for Electron apps, `Option+Tab`) is tested on CI.
+Everything OS-specific sits behind traits: `InputCapture`, `InputEmulation`, `WindowManager`, `ClipboardProvider`, `PeerDiscovery`, `SecretStore` and `TransportSession`. Windows has real implementations. On macOS the input parts are stubs. The shared macOS logic (Accessibility permission first, three `kAXMainAttribute` retries for Electron apps, `Option+Tab`) has unit tests that run on any OS. macOS builds are off in CI and releases for now, see the [release guide](RELEASE_GUIDE.md).
 
 The macOS app is not signed. Its bundle files are [`Info.plist`](../packaging/macos/Info.plist) and [`Entitlements.plist`](../packaging/macos/Entitlements.plist), and it needs `xattr -cr /Applications/yestkvm.app` before the first start. The Windows installer is built from [`yestkvm.wxs`](../packaging/wix/yestkvm.wxs) with WiX v4. `uiAccess="true"` and running as `NT AUTHORITY\SYSTEM` stay disabled until releases are signed.
 

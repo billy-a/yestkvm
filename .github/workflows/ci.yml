@@ -16,7 +16,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest]
+        # macOS is off until the repository variable BUILD_MACOS is set to true.
+        os: ${{ fromJSON(vars.BUILD_MACOS == 'true' && '["windows-latest", "macos-latest"]' || '["windows-latest"]') }}
 
     steps:
       - name: Checkout repository

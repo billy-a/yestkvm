@@ -8,10 +8,14 @@ if [ -z "${changes//[[:space:]]/}" ]; then
   echo "CHANGELOG.md has no section for $ver" >&2
   exit 1
 fi
+macos="there is no macOS build in this release."
+if compgen -G "release-files/*macos*" > /dev/null; then
+  macos="the \`macos-arm64\` file is a preview for developers. It cannot share a keyboard or mouse yet."
+fi
 cat <<NOTES
 **Install:** download \`yestkvm-$ver-windows-x86_64.msi\` below and run it on both PCs (no admin needed). A portable zip is attached too. Not code-signed yet, so SmartScreen will warn: *More info > Run anyway*.
 
-**macOS:** the \`macos-arm64\` file is a preview for developers. It cannot share a keyboard or mouse yet.
+**macOS:** $macos
 $changes
 
 ---

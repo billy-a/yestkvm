@@ -30,7 +30,7 @@ Copy text or an image on one PC and you can paste it on the other.
 
 Two more things are in there, both still experimental and off by default. You can drag a window to the screen edge and use it on the other PC while it keeps running on the first. You can also have Alt+Tab list the windows of both PCs.
 
-> This is a beta, for Windows 10 and 11 only. The macOS build compiles, but it cannot share a keyboard or mouse yet. [What works and what does not](docs/FEATURE_STATUS.md) has the full list.
+> This is a beta, for Windows 10 and 11 only. There is no macOS version yet. [What works and what does not](docs/FEATURE_STATUS.md) has the full list.
 
 ## Setup
 
@@ -96,7 +96,7 @@ cargo test --workspace
 
 ## Releases
 
-GitHub Actions builds every release from this repository ([`release.yml`](.github/workflows/release.yml)). Windows gets a zip and a per-user installer. macOS gets a preview `.app`. There are also manifests for [Scoop](packaging/scoop/yestkvm.json), [WinGet](packaging/winget/yestkvm.yaml) and [Homebrew](packaging/homebrew/yestkvm.rb).
+GitHub Actions builds every release from this repository ([`release.yml`](.github/workflows/release.yml)). Each one has a zip and a per-user installer. There are also manifests for [Scoop](packaging/scoop/yestkvm.json) and [WinGet](packaging/winget/yestkvm.yaml).
 
 Yest KVM does not update itself and does not run as a system service. Both stay off until the files are signed through SignPath Foundation. The plan is in the [code signing policy](CODE_SIGNING_POLICY.md) and the [SignPath checklist](docs/SIGNPATH_CHECKLIST.md), and the [release guide](docs/RELEASE_GUIDE.md) covers how a release is made.
 

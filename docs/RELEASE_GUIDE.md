@@ -27,6 +27,10 @@
    - Inspect generated `SHA256SUMS.txt` on the GitHub Release page.
    - Replace `REPLACE_WITH_RELEASE_SHA256` placeholders in Scoop / WinGet / Homebrew manifests with the exact hashes from `SHA256SUMS.txt`.
 
+## macOS builds
+
+CI and releases only build Windows for now, because GitHub often has no free macOS runner and the whole release then fails. To build macOS again, set the repository variable: `gh variable set BUILD_MACOS --body true`.
+
 ## User Verification (`Pre-SignPath` / `Pre-Notarization`)
 
 ### Windows
