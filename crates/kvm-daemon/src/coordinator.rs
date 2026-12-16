@@ -47,6 +47,9 @@ pub struct SessionCoordinator {
     forwarding_active: bool,
     cursor_locked: bool,
     remote_controlling_us: bool,
+    /// The cursor went back to the peer, which has not confirmed it yet. Until then it may still
+    /// be sending movement meant for the time it was here.
+    returned_cursor: bool,
     entered_at: Option<Instant>,
     last_input_activity: Instant,
     return_grace: Duration,
@@ -168,6 +171,7 @@ impl SessionCoordinator {
             forwarding_active: initial_forwarding,
             cursor_locked: false,
             remote_controlling_us: false,
+            returned_cursor: false,
             entered_at: None,
             last_input_activity: Instant::now(),
             return_grace: Duration::from_millis(120),
@@ -325,6 +329,11 @@ impl SessionCoordinator {
     pub fn set_forwarding_active(&mut self, active: bool) {
         if self.forwarding_active && !active {
             self.release_remote_modifiers_and_leave();
+        }
+        if active {
+            // Only one PC controls the other; a stale flag here would block the screen edge.
+            self.remote_controlling_us = false;
+            self.entered_at = None;
         }
         self.forwarding_active = active;
         self.capture.set_forwarding_active(active);
@@ -667,13 +676,7 @@ impl SessionCoordinator {
         self.remote_controlling_us = false;
         self.entered_at = None;
         if by_peer {
-            self.release_local_inbound_modifiers();
-            self.park_local_cursor();
-            let _ = self.session.send_control(ControlMessage::ScreenEdgeReturn {
-                edge,
-                x: transition.x,
-                y: transition.y,
-            });
+            self.return_cursor(edge, &transition);
         } else {
             // The real release is swallowed once input goes to the peer, which would leave the
             // button down here.
@@ -697,6 +700,20 @@ impl SessionCoordinator {
             let _ = tx.try_send((window, transition.x, transition.y));
         }
         Some((edge, transition))
+    }
+
+    /// Gives the cursor back to the peer that is controlling this PC.
+    fn return_cursor(&mut self, edge: ScreenEdge, transition: &EdgeTransition) {
+        self.remote_controlling_us = false;
+        self.entered_at = None;
+        self.returned_cursor = true;
+        self.release_local_inbound_modifiers();
+        self.park_local_cursor();
+        let _ = self.session.send_control(ControlMessage::ScreenEdgeReturn {
+            edge,
+            x: transition.x,
+            y: transition.y,
+        });
     }
 
     /// Whether a window arriving from the peer should still follow the cursor.
@@ -832,8 +849,6 @@ impl SessionCoordinator {
             x: transition.x,
             y: transition.y,
         });
-        self.remote_controlling_us = false;
-        self.entered_at = None;
         self.set_forwarding_active(true);
         self.park_local_cursor();
         Some((edge, transition))
@@ -926,7 +941,10 @@ impl SessionCoordinator {
                             acc_dx.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
                             acc_dy.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
                         );
+                        // Moving the parked cursor could push it over an edge, and this PC would
+                        // then take over the peer with the peer's own mouse.
                         if (dx != 0 || dy != 0)
+                            && !self.returned_cursor
                             && let Err(err) = self
                                 .emulation
                                 .emit(EmulatedInputEvent::MouseMoveDelta { dx, dy })
@@ -949,15 +967,7 @@ impl SessionCoordinator {
                                 dy,
                             )
                         {
-                            self.remote_controlling_us = false;
-                            self.entered_at = None;
-                            self.release_local_inbound_modifiers();
-                            self.park_local_cursor();
-                            let _ = self.session.send_control(ControlMessage::ScreenEdgeReturn {
-                                edge,
-                                x: transition.x,
-                                y: transition.y,
-                            });
+                            self.return_cursor(edge, &transition);
                         }
                         match deferred {
                             Some(SessionEvent::Control(msg)) => {
@@ -1207,12 +1217,14 @@ impl SessionCoordinator {
                 self.forwarding_active = false;
                 self.capture.set_forwarding_active(false);
                 self.remote_controlling_us = true;
+                self.returned_cursor = false;
                 self.drag_held = true;
                 self.entered_at = Some(Instant::now());
                 self.edge_detector.mark_returned();
             }
             ControlMessage::ScreenEdgeLeave => {
                 self.remote_controlling_us = false;
+                self.returned_cursor = false;
                 self.entered_at = None;
                 self.release_local_inbound_modifiers();
                 self.park_local_cursor();
@@ -1310,6 +1322,7 @@ impl SessionCoordinator {
                 self.forwarding_active = false;
                 self.capture.set_forwarding_active(false);
                 self.remote_controlling_us = true;
+                self.returned_cursor = false;
                 self.entered_at = Some(Instant::now());
                 self.edge_detector.mark_returned();
                 self.maybe_exit_viewer_fullscreen_for_local_window(window_id);

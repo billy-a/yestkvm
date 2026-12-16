@@ -3140,6 +3140,7 @@ struct ActiveVideoStreams {
     /// Windows on the virtual monitor that must not be offered again until they leave it.
     not_offered: HashSet<WindowId>,
     receivers: HashMap<u64, WindowStreamReceiverHandle>,
+    closing: Vec<std::thread::JoinHandle<()>>,
     /// Hash of the app icon each viewer shows.
     viewer_icons: HashMap<u64, [u8; 32]>,
     drag_released_seq: u64,
@@ -3182,6 +3183,7 @@ impl ActiveVideoStreams {
             parked: HashMap::new(),
             not_offered: HashSet::new(),
             receivers: HashMap::new(),
+            closing: Vec::new(),
             viewer_icons: HashMap::new(),
             drag_released_seq: 0,
             async_tx,
@@ -3213,6 +3215,27 @@ impl ActiveVideoStreams {
                 .inbound_extended_ids
                 .iter()
                 .any(|id| self.receivers.contains_key(id))
+    }
+
+    /// Closes a stream without holding up the session loop, which also moves the cursor between
+    /// the PCs. Dropping a handle waits for its encoder, decoder and window to finish.
+    fn close_in_background(&mut self, stream: impl Send + 'static) {
+        self.closing.retain(|t| !t.is_finished());
+        if let Ok(thread) = std::thread::Builder::new()
+            .name("yestkvm-stream-close".into())
+            .spawn(move || drop(stream))
+        {
+            self.closing.push(thread);
+        }
+    }
+
+    /// Gives streams that are still closing a moment to finish before the session ends.
+    async fn wait_until_closed(&mut self, limit: Duration) {
+        let deadline = Instant::now() + limit;
+        while self.closing.iter().any(|t| !t.is_finished()) && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        self.closing.retain(|t| !t.is_finished());
     }
 
     /// Moves a window about to be shown on the peer onto the virtual monitor, off this screen.
@@ -3882,14 +3905,14 @@ impl ActiveVideoStreams {
                 {
                     broker.cancel(stream_id);
                 }
-                if let Some(mut s) = self.senders.remove(&stream_id) {
-                    s.stop();
+                if let Some(s) = self.senders.remove(&stream_id) {
+                    self.close_in_background(s);
                     self.outbound_extended_ids.remove(&stream_id);
                     self.display_paths.remove(&stream_id);
                     coordinator.unregister_outbound_stream(stream_id);
                 }
-                if let Some(mut r) = self.receivers.remove(&stream_id) {
-                    r.stop();
+                if let Some(r) = self.receivers.remove(&stream_id) {
+                    self.close_in_background(r);
                 }
                 coordinator.set_extended_display_active(self.has_extended_display());
             }
@@ -4030,15 +4053,15 @@ impl ActiveVideoStreams {
         coordinator: &mut SessionCoordinator,
     ) {
         let mut stopped_any = false;
-        if let Some(mut s) = self.senders.remove(&stream_id) {
-            s.stop();
+        if let Some(s) = self.senders.remove(&stream_id) {
+            self.close_in_background(s);
             self.outbound_extended_ids.remove(&stream_id);
             self.display_paths.remove(&stream_id);
             coordinator.unregister_outbound_stream(stream_id);
             stopped_any = true;
         }
-        if let Some(mut r) = self.receivers.remove(&stream_id) {
-            r.stop();
+        if let Some(r) = self.receivers.remove(&stream_id) {
+            self.close_in_background(r);
             stopped_any = true;
         }
         if stopped_any {
@@ -4087,8 +4110,8 @@ impl ActiveVideoStreams {
             .filter(|id| target.is_none_or(|t| t == *id))
             .collect();
         for id in sender_ids {
-            if let Some(mut s) = self.senders.remove(&id) {
-                s.stop();
+            if let Some(s) = self.senders.remove(&id) {
+                self.close_in_background(s);
                 self.outbound_extended_ids.remove(&id);
                 self.display_paths.remove(&id);
                 coordinator.unregister_outbound_stream(id);
@@ -4108,8 +4131,8 @@ impl ActiveVideoStreams {
             .filter(|id| target.is_none_or(|t| t == *id))
             .collect();
         for id in receiver_ids {
-            if let Some(mut r) = self.receivers.remove(&id) {
-                r.stop();
+            if let Some(r) = self.receivers.remove(&id) {
+                self.close_in_background(r);
                 if notify_peer {
                     let _ = coordinator.send_control_message(ControlMessage::WindowStreamStop {
                         stream_id: id,
@@ -4944,6 +4967,9 @@ async fn run_active_session(
     let _ = video_streams.stop_matching(None, &mut coordinator, true);
     let _ = video_streams.return_parked_windows(&mut coordinator);
     coordinator.clear_outbound_streams();
+    video_streams
+        .wait_until_closed(Duration::from_secs(2))
+        .await;
     let resume_later = !shutdown_flag.load(Ordering::Acquire) && vdd_marker_set();
     release_virtual_display().await;
     if let Ok(mut guard) = ipc_state.lock() {
@@ -5073,6 +5099,31 @@ mod tests {
         for ip in ips {
             assert!(ip.parse::<Ipv4Addr>().is_ok(), "expected IPv4, got {ip}");
         }
+    }
+
+    #[tokio::test]
+    async fn closing_a_stream_does_not_hold_up_the_session() {
+        struct SlowEncoder;
+        impl Drop for SlowEncoder {
+            fn drop(&mut self) {
+                std::thread::sleep(Duration::from_millis(400));
+            }
+        }
+        let mut streams = ActiveVideoStreams::new(
+            true,
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            true,
+            StreamQualityPreset::Balanced,
+            None,
+        );
+
+        let start = Instant::now();
+        streams.close_in_background(SlowEncoder);
+        assert!(start.elapsed() < Duration::from_millis(200));
+
+        streams.wait_until_closed(Duration::from_secs(5)).await;
+        assert!(start.elapsed() >= Duration::from_millis(400));
+        assert!(streams.closing.is_empty());
     }
 
     #[test]

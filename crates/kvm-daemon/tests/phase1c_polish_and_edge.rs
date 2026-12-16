@@ -1181,3 +1181,148 @@ async fn cursor_lock_pauses_edge_transitions_until_unlocked() {
     }
     assert!(!coord_b.is_remote_controlling_us());
 }
+
+/// Moves the mock cursor the way Windows would, on one 1920x1080 monitor.
+struct CursorEmu(Arc<MockWindowManager>);
+
+impl InputEmulation for CursorEmu {
+    fn emit(&mut self, event: EmulatedInputEvent) -> Result<(), EmulationError> {
+        let (x, y) = self.0.cursor_pos().unwrap_or((960, 540));
+        let next = match event {
+            EmulatedInputEvent::MouseMoveAbs { x, y } => (x, y),
+            EmulatedInputEvent::MouseMoveDelta { dx, dy } => (x + dx, y + dy),
+            _ => return Ok(()),
+        };
+        self.0
+            .set_cursor_pos(Some((next.0.clamp(0, 1919), next.1.clamp(0, 1079))));
+        Ok(())
+    }
+
+    fn release_modifiers(&mut self, _held: &[kvm_core::ModifierKey]) -> Result<(), EmulationError> {
+        Ok(())
+    }
+}
+
+/// PC-1 on the left, PC-2 on the right, one monitor each.
+async fn linked_pair() -> (
+    SessionCoordinator,
+    Arc<MockWindowManager>,
+    SessionCoordinator,
+    Arc<MockWindowManager>,
+) {
+    let (id_a, sess_a, id_b, sess_b) = make_paired_sessions().await;
+    let monitor = |id: &str| MonitorRect {
+        id: id.into(),
+        x: 0,
+        y: 0,
+        width: 1920,
+        height: 1080,
+        dpi_scale: DpiScale(100),
+    };
+    let start = |sess, id, wm: &Arc<MockWindowManager>| {
+        let mut coord = SessionCoordinator::start_full(
+            sess,
+            id,
+            Box::new(MockInputCapture::new()),
+            Box::new(CursorEmu(Arc::clone(wm))),
+            Box::new(SharedWindowMgr(Arc::clone(wm))),
+            Box::new(MockClipboardProvider::default()),
+            None,
+            NetworkQuality::Ethernet,
+            false,
+            true,
+        )
+        .unwrap();
+        coord.set_return_grace(Duration::ZERO);
+        let topology = coord.topology_mut();
+        topology.set_peer_monitors(id_a, vec![monitor("M1")]);
+        topology.set_peer_monitors(id_b, vec![monitor("M2")]);
+        for (from, from_id, edge, to, to_id) in [
+            (id_a, "M1", ScreenEdge::Right, id_b, "M2"),
+            (id_b, "M2", ScreenEdge::Left, id_a, "M1"),
+        ] {
+            topology.add_link(MonitorLink {
+                source_peer: from,
+                source_monitor_id: from_id.into(),
+                source_edge: edge,
+                target_peer: to,
+                target_monitor_id: to_id.into(),
+            });
+        }
+        coord
+    };
+    let wm_a = Arc::new(MockWindowManager::default());
+    let wm_b = Arc::new(MockWindowManager::default());
+    let coord_a = start(sess_a, id_a, &wm_a);
+    let coord_b = start(sess_b, id_b, &wm_b);
+    (coord_a, wm_a, coord_b, wm_b)
+}
+
+async fn step_for(coord: &mut SessionCoordinator, wm: &MockWindowManager, rounds: usize) {
+    for _ in 0..rounds {
+        let _ = tokio::time::timeout(Duration::from_millis(15), coord.step()).await;
+        if !coord.is_forwarding_active()
+            && let Some((x, y)) = wm.cursor_pos()
+        {
+            let _ = coord.process_local_cursor_pos(x, y);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn movement_sent_before_the_return_arrives_does_not_take_over_the_other_pc() {
+    let (mut coord_a, wm_a, mut coord_b, wm_b) = linked_pair().await;
+
+    assert!(coord_a.process_local_cursor_pos(1919, 540).is_some());
+    step_for(&mut coord_b, &wm_b, 4).await;
+    assert!(coord_b.is_remote_controlling_us());
+
+    // The mouse goes back over the left edge of PC-2 while PC-1 is busy closing a stream, so
+    // PC-1 keeps sending movement for a while after PC-2 has handed the cursor back.
+    for _ in 0..12 {
+        coord_a.coalescer().push_delta(-400, -20);
+        step_for(&mut coord_b, &wm_b, 2).await;
+    }
+    assert!(
+        !coord_b.is_forwarding_active(),
+        "PC-2 must not start controlling PC-1 with PC-1's own mouse"
+    );
+
+    step_for(&mut coord_a, &wm_a, 8).await;
+    step_for(&mut coord_b, &wm_b, 8).await;
+    assert!(!coord_a.is_forwarding_active());
+    assert!(!coord_a.is_remote_controlling_us());
+
+    // The mouse can cross again.
+    let _ = coord_a.process_local_cursor_pos(960, 540);
+    assert!(coord_a.process_local_cursor_pos(1919, 540).is_some());
+    step_for(&mut coord_b, &wm_b, 4).await;
+    let (before, _) = wm_b.cursor_pos().unwrap();
+    coord_a.coalescer().push_delta(200, 0);
+    step_for(&mut coord_b, &wm_b, 4).await;
+    assert!(coord_b.is_remote_controlling_us());
+    assert_eq!(wm_b.cursor_pos().unwrap().0, before + 200);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn switching_away_while_controlled_does_not_block_the_edge_afterwards() {
+    let (mut coord_a, wm_a, mut coord_b, wm_b) = linked_pair().await;
+    let (id_a, id_b) = (
+        coord_a.switcher().local_peer_id(),
+        coord_b.switcher().local_peer_id(),
+    );
+
+    assert!(coord_b.process_local_cursor_pos(0, 540).is_some());
+    step_for(&mut coord_a, &wm_a, 4).await;
+    assert!(coord_a.is_remote_controlling_us());
+
+    // Someone at PC-1 switches to a window on PC-2, then back to one here.
+    coord_a.focus_window_via_ipc(id_b, WindowId(20));
+    step_for(&mut coord_b, &wm_b, 4).await;
+    coord_a.focus_window_via_ipc(id_a, WindowId(10));
+    step_for(&mut coord_b, &wm_b, 4).await;
+
+    assert!(!coord_a.is_remote_controlling_us());
+    let _ = coord_a.process_local_cursor_pos(960, 540);
+    assert!(coord_a.process_local_cursor_pos(1919, 540).is_some());
+}

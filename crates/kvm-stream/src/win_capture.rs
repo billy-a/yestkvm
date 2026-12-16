@@ -29,6 +29,7 @@ use windows::Win32::Graphics::Gdi::{
     HMONITOR, MONITORINFOEXW, ReleaseDC, SRCCOPY, SelectObject,
 };
 use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
+use windows::Win32::System::Com::CoIncrementMTAUsage;
 use windows::Win32::System::WinRT::Direct3D11::{
     CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
 };
@@ -154,6 +155,13 @@ pub fn probe_display_outputs() -> Vec<DisplayOutputInfo> {
 
 /// Initializes WinRT multithreaded apartment on the current thread safely.
 pub fn ensure_winrt_mta() {
+    // When the last such thread ends, Windows unloads the capture DLL even if one of the DLL's own
+    // threads is still running, which crashes the process. This keeps it loaded.
+    static KEEP_MTA: std::sync::Once = std::sync::Once::new();
+    KEEP_MTA.call_once(|| {
+        // SAFETY: Kept for the life of the process, so the cookie is not needed.
+        let _ = unsafe { CoIncrementMTAUsage() };
+    });
     // SAFETY: `RoInitialize(RO_INIT_MULTITHREADED)` is safe to invoke redundantly per thread;
     // `RPC_E_CHANGED_MODE` or `S_FALSE` indicates an existing apartment on the thread.
     unsafe {
