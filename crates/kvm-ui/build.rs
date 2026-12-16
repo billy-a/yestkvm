@@ -21,6 +21,26 @@ fn main() {
         res.set("ProductVersion", env!("CARGO_PKG_VERSION"));
         res.set("LegalCopyright", "GPL-3.0-or-later");
         res.set_icon("assets/yest-kvm.ico");
+        // The installer only replaces an exe with a lower file version, so betas count up to the
+        // release: 0.1.0-beta.2 is 0.1.0.2 and 0.1.0 is 0.1.0.65535.
+        let part = |name: &str| std::env::var(name).unwrap_or_default();
+        let number = |name: &str| part(name).parse::<u64>().unwrap_or(0);
+        let pre = part("CARGO_PKG_VERSION_PRE");
+        let build = if pre.is_empty() {
+            65_535
+        } else {
+            pre.rsplit('.')
+                .next()
+                .and_then(|n| n.parse().ok())
+                .unwrap_or(0)
+        };
+        res.set_version_info(
+            winresource::VersionInfo::FILEVERSION,
+            number("CARGO_PKG_VERSION_MAJOR") << 48
+                | number("CARGO_PKG_VERSION_MINOR") << 32
+                | number("CARGO_PKG_VERSION_PATCH") << 16
+                | build,
+        );
         res.compile().expect("embed Windows PE version metadata");
     }
 }
