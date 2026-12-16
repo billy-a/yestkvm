@@ -57,7 +57,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{BOOL, PCWSTR, PWSTR};
 
 const ICON_TIMEOUT_MS: u32 = 50;
-const ICON_TARGET_SIZE: u32 = 32;
+/// Larger icons are scaled down to this.
+const MAX_ICON_SIZE: u32 = 48;
 
 const EVENT_SYSTEM_FOREGROUND: u32 = 0x0003;
 const EVENT_SYSTEM_MOVESIZESTART: u32 = 0x000A;
@@ -1273,7 +1274,7 @@ fn extract_hicon_bitmap(hicon: HICON) -> Option<IconBitmap> {
     let _mask_guard = GdiObjGuard(icon_info.hbmMask);
 
     let (width, height, bgra) = color_pixels(&icon_info)?;
-    bgra_to_rgba_scaled(&bgra, width, height, ICON_TARGET_SIZE)
+    bgra_to_rgba_scaled(&bgra, width, height, width.max(height).min(MAX_ICON_SIZE))
 }
 
 fn epoch_millis_now() -> u64 {

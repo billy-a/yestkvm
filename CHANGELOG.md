@@ -9,7 +9,7 @@ Use the same version on both PCs. A PC on beta.1 disconnects when it receives a 
 ### Added
 - **Streamed apps show their own cursor.** The pointer changes to text, hand, loading, resize or the app's
   custom cursor, as it does on the PC that runs the app.
-- **A taskbar button for each streamed app**, with the app's icon in the corner of the Yest KVM logo.
+- **A taskbar button for each streamed app**, with the app's own icon and a small Yest KVM logo in the corner.
 
 ### Known limits
 - The cursor and the icons have been tested on one PC, not yet between two.

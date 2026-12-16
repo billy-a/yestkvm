@@ -1,10 +1,12 @@
-//! Taskbar icon of a streamed app: the Yest KVM logo with the app's icon in the corner.
+//! Taskbar icon of a streamed app: its own icon with the Yest KVM logo in the corner.
 
 use kvm_stream::ViewerIcon;
+use kvm_window_mgr::scale_rgba;
 
 const LOGO: &[u8] = include_bytes!("../../kvm-ui/assets/yest-app-icon-48.png");
+const SIDE: usize = 48;
 const BADGE: usize = 24;
-/// Width of the see-through outline that separates the badge from the logo.
+/// Width of the see-through outline that separates the logo from the app icon.
 const GAP: usize = 2;
 
 /// Returns the taskbar icon and the plain app icon for the title bar.
@@ -13,17 +15,16 @@ pub fn stream_icons(width: u32, height: u32, rgba: &[u8]) -> Option<(ViewerIcon,
     if w == 0 || w != h || w > 256 || rgba.len() != w * h * 4 {
         return None;
     }
-    let (side, _, logo) = crate::clipboard::decode_png_rgba(LOGO).ok()?;
-    let side = side as usize;
-    let mut out = logo;
-    let badge = scale(rgba, w, BADGE);
-    let start = side - BADGE;
+    let (logo_w, logo_h, logo) = crate::clipboard::decode_png_rgba(LOGO).ok()?;
+    let badge = scale_rgba(&logo, (logo_w as usize, logo_h as usize), BADGE);
+    let mut out = scale_rgba(rgba, (w, h), SIDE);
+    let start = SIDE - BADGE;
     let badge_at = |x: usize, y: usize| {
-        (x >= start && y >= start && x < side && y < side)
+        (x >= start && y >= start && x < SIDE && y < SIDE)
             .then(|| &badge[((y - start) * BADGE + (x - start)) * 4..][..4])
     };
-    for y in start - GAP..side {
-        for x in start - GAP..side {
+    for y in start - GAP..SIDE {
+        for x in start - GAP..SIDE {
             let near = (y - GAP..=y + GAP)
                 .flat_map(|ny| (x - GAP..=x + GAP).map(move |nx| (nx, ny)))
                 .filter(|(nx, ny)| nx.abs_diff(x).pow(2) + ny.abs_diff(y).pow(2) <= GAP * GAP)
@@ -31,7 +32,7 @@ pub fn stream_icons(width: u32, height: u32, rgba: &[u8]) -> Option<(ViewerIcon,
                 .map(|px| px[3])
                 .max()
                 .unwrap_or(0);
-            let px = &mut out[(y * side + x) * 4..][..4];
+            let px = &mut out[(y * SIDE + x) * 4..][..4];
             px[3] = (u16::from(px[3]) * u16::from(255 - near) / 255) as u8;
             if let Some(badge) = badge_at(x, y)
                 && badge[3] > px[3]
@@ -40,7 +41,7 @@ pub fn stream_icons(width: u32, height: u32, rgba: &[u8]) -> Option<(ViewerIcon,
             }
         }
     }
-    Some((to_icon(side, out), to_icon(w, rgba.to_vec())))
+    Some((to_icon(SIDE, out), to_icon(w, rgba.to_vec())))
 }
 
 fn to_icon(side: usize, mut pixels: Vec<u8>) -> ViewerIcon {
@@ -53,64 +54,21 @@ fn to_icon(side: usize, mut pixels: Vec<u8>) -> ViewerIcon {
     }
 }
 
-/// Resizes a square RGBA image, averaging the source pixels under each new one.
-fn scale(rgba: &[u8], from: usize, to: usize) -> Vec<u8> {
-    let step = from as f32 / to as f32;
-    let overlap = |i: usize, cell: usize| {
-        let (lo, hi) = (i as f32 * step, (i + 1) as f32 * step);
-        (hi.min((cell + 1) as f32) - lo.max(cell as f32)).max(0.0)
-    };
-    let cells = |i: usize| {
-        let last = (((i + 1) as f32 * step).ceil() as usize).min(from);
-        (i as f32 * step) as usize..last
-    };
-    let mut out = Vec::with_capacity(to * to * 4);
-    for y in 0..to {
-        for x in 0..to {
-            // Weighted by alpha so see-through pixels do not darken the edges.
-            let (mut color, mut alpha, mut area) = ([0f32; 3], 0f32, 0f32);
-            for sy in cells(y) {
-                for sx in cells(x) {
-                    let weight = overlap(y, sy) * overlap(x, sx);
-                    let px = &rgba[(sy * from + sx) * 4..][..4];
-                    let a = weight * f32::from(px[3]);
-                    for (sum, value) in color.iter_mut().zip(px) {
-                        *sum += a * f32::from(*value);
-                    }
-                    alpha += a;
-                    area += weight;
-                }
-            }
-            for sum in color {
-                out.push(if alpha > 0.0 {
-                    (sum / alpha).round() as u8
-                } else {
-                    0
-                });
-            }
-            out.push((alpha / area).round() as u8);
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn app_icon_sits_in_the_corner_of_the_logo() {
+    fn logo_sits_in_the_corner_of_the_app_icon() {
         let red = [200, 10, 20, 255].repeat(32 * 32);
         let (taskbar, title) = stream_icons(32, 32, &red).unwrap();
         assert_eq!((taskbar.side, title.side), (48, 32));
         let at = |x: usize, y: usize| taskbar.bgra[(y * 48 + x) * 4..][..4].to_vec();
-        assert_eq!(at(47, 47), [20, 10, 200, 255]);
-        assert_eq!(at(24, 24), [20, 10, 200, 255]);
-        assert_eq!(at(23, 30)[3], 0);
-        assert_eq!(at(22, 30)[3], 0);
-        assert_eq!(at(21, 30)[3], 255);
-        // The logo itself is still there.
-        assert_eq!(at(24, 8)[3], 255);
+        assert_eq!(at(0, 0), [20, 10, 200, 255]);
+        assert_eq!(at(20, 36), [20, 10, 200, 255]);
+        // See-through outline, then the white logo tile.
+        assert_eq!(at(23, 36)[3], 0);
+        assert_eq!(at(27, 44), [255, 255, 255, 255]);
         assert_eq!(title.bgra[..4], [20, 10, 200, 255]);
     }
 

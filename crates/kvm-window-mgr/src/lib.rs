@@ -88,24 +88,67 @@ pub fn bgra_to_rgba_scaled(
         return None;
     }
 
-    let mut rgba = Vec::with_capacity((dst_size * dst_size * 4) as usize);
-    for dy in 0..dst_size {
-        let sy = (u64::from(dy) * u64::from(src_h) / u64::from(dst_size)) as usize;
-        for dx in 0..dst_size {
-            let sx = (u64::from(dx) * u64::from(src_w) / u64::from(dst_size)) as usize;
-            let idx = (sy * (src_w as usize) + sx) * 4;
-            rgba.push(bgra[idx + 2]);
-            rgba.push(bgra[idx + 1]);
-            rgba.push(bgra[idx]);
-            rgba.push(bgra[idx + 3]);
-        }
+    let mut rgba = bgra[..expected].to_vec();
+    for px in rgba.as_chunks_mut::<4>().0 {
+        px.swap(0, 2);
     }
+    let rgba = scale_rgba(&rgba, (src_w as usize, src_h as usize), dst_size as usize);
 
     Some(IconBitmap {
         width: dst_size,
         height: dst_size,
         rgba,
     })
+}
+
+/// Resizes an RGBA image to a square, averaging the source pixels under each new one.
+/// `rgba` must hold `from.0 * from.1` pixels.
+pub fn scale_rgba(rgba: &[u8], from: (usize, usize), side: usize) -> Vec<u8> {
+    if from == (side, side) {
+        return rgba.to_vec();
+    }
+    // Source cells covered by each new pixel on one axis, with how much of them.
+    let spans = |len: usize| -> Vec<Vec<(usize, f32)>> {
+        let step = len as f32 / side as f32;
+        (0..side)
+            .map(|i| {
+                let (lo, hi) = (i as f32 * step, (i + 1) as f32 * step);
+                (lo as usize..(hi.ceil() as usize).min(len))
+                    .map(|cell| (cell, hi.min((cell + 1) as f32) - lo.max(cell as f32)))
+                    .filter(|(_, weight)| *weight > 0.0)
+                    .collect()
+            })
+            .collect()
+    };
+    let (columns, rows) = (spans(from.0), spans(from.1));
+    let mut out = Vec::with_capacity(side * side * 4);
+    for row in &rows {
+        for column in &columns {
+            // Weighted by alpha so see-through pixels do not darken the edges.
+            let (mut color, mut alpha, mut area) = ([0f32; 3], 0f32, 0f32);
+            for (y, high) in row {
+                for (x, wide) in column {
+                    let px = &rgba[(y * from.0 + x) * 4..][..4];
+                    let weight = high * wide;
+                    let a = weight * f32::from(px[3]);
+                    for (sum, value) in color.iter_mut().zip(px) {
+                        *sum += a * f32::from(*value);
+                    }
+                    alpha += a;
+                    area += weight;
+                }
+            }
+            out.extend(color.map(|sum| {
+                if alpha > 0.0 {
+                    (sum / alpha).round() as u8
+                } else {
+                    0
+                }
+            }));
+            out.push((alpha / area).round() as u8);
+        }
+    }
+    out
 }
 
 /// Computes aspect-ratio-preserving thumbnail dimensions fitting inside `max_w x max_h` (clamped `>= 16x16`).
@@ -253,6 +296,19 @@ mod tests {
         assert_eq!(scaled.rgba.len(), 4 * 4 * 4);
         assert_eq!(&scaled.rgba[0..4], &[30, 20, 10, 255]);
         assert_ne!(scaled.sha256(), [0u8; 32]);
+    }
+
+    #[test]
+    fn scaling_down_averages_and_ignores_see_through_color() {
+        let rgba = [
+            [200, 0, 0, 255],
+            [100, 0, 0, 255],
+            [0, 250, 0, 0],
+            [0, 250, 0, 0],
+        ]
+        .concat();
+        assert_eq!(scale_rgba(&rgba, (2, 2), 1), [150, 0, 0, 128]);
+        assert_eq!(scale_rgba(&rgba, (2, 2), 2), rgba);
     }
 
     #[test]
