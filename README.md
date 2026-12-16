@@ -21,6 +21,7 @@
   <a href="https://github.com/billy-a/yestkvm/actions/workflows/ci.yml"><img src="https://github.com/billy-a/yestkvm/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="https://github.com/billy-a/yestkvm/releases"><img src="https://img.shields.io/github/v/release/billy-a/yestkvm?include_prereleases" alt="Latest release"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0--or--later-blue" alt="GPL-3.0-or-later"></a>
+  <a href="https://github.com/sponsors/billy-a"><img src="https://img.shields.io/badge/Sponsor-billy--a-EA4AAA?logo=githubsponsors&logoColor=white" alt="Sponsor on GitHub"></a>
 </p>
 
 If you have two PCs on your desk, you do not need two keyboards. Yest KVM lets one mouse and keyboard control both. It is free and open source, there is no account and no cloud server, and traffic between the PCs is encrypted.
