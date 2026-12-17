@@ -290,6 +290,7 @@ impl D3D11VideoColorConverter {
         dst_h: u32,
         read_cpu: bool,
     ) -> Result<(ID3D11Texture2D, Option<Vec<u8>>), String> {
+        let (src_w, src_h) = crate::encode_source_size(src_w, src_h, dst_w, dst_h);
         let nv12_tex = match &self.nv12_rt_tex {
             Some((w, h, t)) if *w == dst_w && *h == dst_h => t.clone(),
             _ => {

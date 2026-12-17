@@ -395,15 +395,34 @@ pub fn align_and_clamp_dimensions(src_w: u32, src_h: u32, max_w: u32, max_h: u32
     (even_w, even_h)
 }
 
+/// The part of a `src` sized capture that becomes a `dst` sized video frame. When `dst` only
+/// dropped the odd last row or column, that pixel is cut off rather than every pixel resampled,
+/// which would blur text.
+pub fn encode_source_size(src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> (u32, u32) {
+    let trims = |src: u32, dst: u32| src >= dst && src - dst <= 1;
+    if trims(src_w, dst_w) && trims(src_h, dst_h) {
+        (dst_w, dst_h)
+    } else {
+        (src_w, src_h)
+    }
+}
+
 /// Computes centered aspect-preserving `(x, y, w, h)` letterbox rectangle inside `(client_w, client_h)`.
+/// Video at most a few pixels smaller than the window is drawn pixel for pixel, since scaling it by
+/// such a tiny amount blurs everything.
 pub fn compute_letterbox_viewport(
     client_w: i32,
     client_h: i32,
     video_w: u32,
     video_h: u32,
 ) -> (i32, i32, i32, i32) {
+    const SLACK: i32 = 4;
     let cw = client_w.max(1);
     let ch = client_h.max(1);
+    let (vw_px, vh_px) = (video_w.max(1) as i32, video_h.max(1) as i32);
+    if (0..=SLACK).contains(&(cw - vw_px)) && (0..=SLACK).contains(&(ch - vh_px)) {
+        return ((cw - vw_px) / 2, (ch - vh_px) / 2, vw_px, vh_px);
+    }
     let vw = video_w.max(1) as f64;
     let vh = video_h.max(1) as f64;
     let scale = (f64::from(cw) / vw).min(f64::from(ch) / vh);
@@ -559,6 +578,33 @@ mod tests {
         );
         assert_eq!(align_and_clamp_dimensions(801, 603, 1920, 1080), (800, 602));
         assert_eq!(align_and_clamp_dimensions(17, 19, 1280, 720), (64, 64));
+    }
+
+    #[test]
+    fn rounding_to_even_crops_instead_of_scaling() {
+        assert_eq!(encode_source_size(801, 603, 800, 602), (800, 602));
+        assert_eq!(encode_source_size(800, 602, 800, 602), (800, 602));
+        // A real downscale still uses the whole window.
+        assert_eq!(encode_source_size(2560, 1600, 1728, 1080), (2560, 1600));
+        // Tiny windows are scaled up to the minimum size.
+        assert_eq!(encode_source_size(17, 19, 64, 64), (17, 19));
+    }
+
+    #[test]
+    fn video_almost_the_size_of_the_window_is_drawn_pixel_for_pixel() {
+        assert_eq!(
+            compute_letterbox_viewport(1001, 701, 1000, 700),
+            (0, 0, 1000, 700)
+        );
+        assert_eq!(
+            compute_letterbox_viewport(1004, 703, 1000, 700),
+            (2, 1, 1000, 700)
+        );
+        // Clearly bigger windows still scale the video up.
+        assert_eq!(
+            compute_letterbox_viewport(2000, 1400, 1000, 700),
+            (0, 0, 2000, 1400)
+        );
     }
 
     #[test]

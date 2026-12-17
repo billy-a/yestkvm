@@ -2,6 +2,15 @@
 
 Release notes are taken from the section that matches the tag, so add one before tagging.
 
+## [0.1.0-beta.10]
+
+Works with beta.9 on the other PC; both PCs get sharper text with beta.10.
+
+### Fixed
+- **Sharper text in streamed apps.** A window with an odd width or height was scaled by one pixel to fit the video,
+  which softened every pixel. The odd pixel is now cut off instead. The window on the other PC also drew the video
+  scaled by a pixel or two when its size was not an exact match; it now draws it pixel for pixel.
+
 ## [0.1.0-beta.9]
 
 Use beta.9 on both PCs. It adds a message that older versions do not know. beta.7 and beta.8 were test builds only.
