@@ -1,6 +1,7 @@
 //! Hardware-accelerated per-window video streaming (`WGC + Media Foundation H.264 + DXGI`),
 //! encrypted dedicated TCP media transport (`ChaCha20-Poly1305`), and viewer input capture.
 
+pub mod refine;
 pub mod session;
 pub mod transport;
 
@@ -169,6 +170,8 @@ impl std::fmt::Display for StreamQualityPreset {
 pub enum StreamCodec {
     H264AnnexB,
     RawRgbaTest,
+    /// Exact pixels of tiles that stopped changing, see [`refine`].
+    LosslessTiles,
 }
 
 impl StreamCodec {
@@ -176,6 +179,7 @@ impl StreamCodec {
         match self {
             Self::H264AnnexB => 1,
             Self::RawRgbaTest => 2,
+            Self::LosslessTiles => 3,
         }
     }
 
@@ -183,6 +187,7 @@ impl StreamCodec {
         match self {
             Self::H264AnnexB => "H.264",
             Self::RawRgbaTest => "RGBA",
+            Self::LosslessTiles => "PNG",
         }
     }
 }
@@ -197,6 +202,8 @@ pub struct EncodedVideoFrame {
     pub flags: u8,
     pub codec: StreamCodec,
     pub payload: Vec<u8>,
+    /// Tiles this frame changes, so the viewer stops showing their exact pixels.
+    pub changed: Vec<refine::TileStamp>,
 }
 
 /// Local OS encoder/capture readiness surfaced in Settings & CLI diagnostics.

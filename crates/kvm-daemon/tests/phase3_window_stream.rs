@@ -129,6 +129,7 @@ async fn multiplexed_video_socket_broker_authenticates_and_exchanges_frames_on_l
         flags: FRAME_FLAG_KEYFRAME,
         codec: StreamCodec::H264AnnexB,
         payload: vec![0, 0, 0, 1, 0x67, 0x42, 0xC0, 0x1E],
+        changed: Vec::new(),
     };
     write_encrypted_video_frame(&mut sender_tcp, &tx_cipher, &frame)
         .await

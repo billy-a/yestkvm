@@ -10,6 +10,7 @@ chacha20poly1305 = { workspace = true }
 flume = { workspace = true }
 getrandom = { workspace = true }
 kvm-core = { workspace = true }
+png = { workspace = true }
 postcard = { workspace = true }
 serde = { workspace = true }
 sha2 = { workspace = true }

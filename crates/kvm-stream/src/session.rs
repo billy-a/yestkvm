@@ -342,10 +342,20 @@ fn run_windows_capture_encode_loop(
     let mut last_frame = None;
     let mut last_encode_at = Instant::now();
     let mut frames_encoded = 0u64;
+    // Lossless refinement: still tiles are read back and sent as PNG next to the video.
+    let mut tracker: Option<crate::refine::TileTracker> = None;
+    let mut changed_tiles: Vec<crate::refine::TileStamp> = Vec::new();
+    let mut refiner = crate::refine::Refiner::spawn(Arc::clone(&slot), Arc::clone(&stop))?;
+    let mut last_recheck = Instant::now();
+    // Comparing tiles costs a readback per frame; a big window that repaints everything all the
+    // time can make that slow, and then refinement pauses for a while.
+    let mut slow_looks = 0u32;
+    let mut refine_paused_until: Option<Instant> = None;
 
     while !stop.load(Ordering::Acquire) {
         let iter_start = Instant::now();
         let acquired = cap.wait_and_acquire_frame(interval)?;
+        let fresh = acquired.is_some();
         let (bgra_tex, src_w, src_h) = if let Some(frame) = acquired {
             last_frame = Some(frame.clone());
             frame
@@ -417,6 +427,55 @@ fn run_windows_capture_encode_loop(
             }
         }
 
+        // Tiles map to the window only while the video is the window cropped, not scaled.
+        let now = Instant::now();
+        let refinable = crate::encode_source_size(src_w, src_h, enc_w, enc_h) == (enc_w, enc_h)
+            && refine_paused_until.is_none_or(|until| now >= until);
+        let tiles = match &mut tracker {
+            Some(t) if t.grid().width == enc_w && t.grid().height == enc_h => t,
+            _ => {
+                let first = tracker.as_ref().map_or(1, |t| t.next_generation());
+                let t = tracker.insert(crate::refine::TileTracker::new(enc_w, enc_h, now, first));
+                changed_tiles = t.all_stamps();
+                t
+            }
+        };
+        if fresh {
+            // Windows reports what was repainted, which is often far more than what changed, so
+            // repainted tiles are compared with what they showed before.
+            let dirty = cap.take_dirty_regions();
+            let mut under = tiles.tiles_under(dirty.as_deref());
+            if last_recheck.elapsed() >= crate::refine::RECHECK_EVERY {
+                last_recheck = now;
+                under.extend(tiles.exact_tiles());
+                under.sort_unstable();
+                under.dedup();
+            }
+            let region = tiles.grid().bounds(under.iter().copied());
+            let seen = match region {
+                Some(region) if refinable => cap
+                    .read_bgra_region(&bgra_tex, region)
+                    .ok()
+                    .map(|bgra| (bgra, region)),
+                _ => None,
+            };
+            let stamps = match seen {
+                Some((bgra, region)) => tiles.observe(&under, &bgra, region, now),
+                None => tiles.forget(&tiles.tiles_under(None), now),
+            };
+            crate::refine::merge_stamps(&mut changed_tiles, &stamps);
+            slow_looks = if now.elapsed() > Duration::from_millis(6) {
+                slow_looks + 1
+            } else {
+                0
+            };
+            if slow_looks >= 30 {
+                slow_looks = 0;
+                refine_paused_until = Some(now + Duration::from_secs(10));
+                tracing::info!("finding still parts of the window is slow; pausing it for 10 s");
+            }
+        }
+
         let need_cpu = !encoder.uses_d3d_samples();
         let (nv12_tex, nv12_cpu) =
             conv.convert_bgra_to_nv12(&bgra_tex, src_w, src_h, enc_w, enc_h, need_cpu)?;
@@ -453,6 +512,7 @@ fn run_windows_capture_encode_loop(
                 flags,
                 codec: StreamCodec::H264AnnexB,
                 payload,
+                changed: std::mem::take(&mut changed_tiles),
             };
             seq = seq.saturating_add(1);
             frames_encoded += 1;
@@ -461,6 +521,17 @@ fn run_windows_capture_encode_loop(
             if slot.push(frame) {
                 stats.frames_dropped.fetch_add(1, Ordering::Relaxed);
                 keyframe_requested.store(true, Ordering::Release);
+            }
+        }
+
+        if refinable && refiner.idle() && !slot.lossless_waiting() {
+            let due = tiles.take_due(now);
+            if !due.is_empty() {
+                refiner.submit(crate::refine::TileJob {
+                    width: enc_w,
+                    height: enc_h,
+                    tiles: due,
+                });
             }
         }
 
@@ -476,6 +547,25 @@ fn run_windows_capture_encode_loop(
         }
     }
     Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn show_exact_tiles(exact: &crate::win_viewer::ExactTiles, pkt: &EncodedVideoFrame) {
+    let Ok(tiles) = postcard::from_bytes::<crate::refine::LosslessTiles>(&pkt.payload) else {
+        return;
+    };
+    let grid = crate::refine::TileGrid::new(tiles.width, tiles.height);
+    let decoded = tiles
+        .tiles
+        .into_iter()
+        .filter(|t| (t.index as usize) < grid.count())
+        .filter_map(|t| {
+            let (_, _, w, h) = grid.rect(t.index);
+            let bgra = crate::refine::decode_tile(&t.png, w, h).ok()?;
+            Some((t.index, t.generation, bgra))
+        })
+        .collect();
+    exact.show(tiles.width, tiles.height, decoded);
 }
 
 /// Active inbound window or monitor stream handle (`ChaCha20-Poly1305 TCP -> MF H.264 Decoder -> DXGI Viewer`).
@@ -494,6 +584,8 @@ pub struct WindowStreamReceiverHandle {
     input_rx: Mutex<Option<flume::Receiver<StreamInputEvent>>>,
     decode_thread: Option<std::thread::JoinHandle<()>>,
     net_task: Option<tokio::task::JoinHandle<()>>,
+    #[cfg(all(test, target_os = "windows"))]
+    exact: crate::win_viewer::ExactTiles,
 }
 
 impl WindowStreamReceiverHandle {
@@ -567,6 +659,20 @@ impl WindowStreamReceiverHandle {
 
             let (dec_init_tx, dec_init_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
 
+            // Exact tiles are PNG, decoded on their own thread so video never waits on them.
+            let exact_tiles = viewer.exact_tiles();
+            #[cfg(test)]
+            let exact_for_test = exact_tiles.clone();
+            let (tiles_tx, tiles_rx) = flume::unbounded::<EncodedVideoFrame>();
+            std::thread::Builder::new()
+                .name(format!("yestkvm-stream-tiles-{stream_id}"))
+                .spawn(move || {
+                    while let Ok(pkt) = tiles_rx.recv() {
+                        show_exact_tiles(&exact_tiles, &pkt);
+                    }
+                })
+                .map_err(|e| format!("spawn stream tile thread: {e}"))?;
+
             let decode_thread = std::thread::Builder::new()
                 .name(format!("yestkvm-stream-dec-{stream_id}"))
                 .spawn(move || {
@@ -593,8 +699,13 @@ impl WindowStreamReceiverHandle {
                             Err(flume::RecvTimeoutError::Timeout) => continue,
                             Err(flume::RecvTimeoutError::Disconnected) => break,
                         };
+                        if pkt.codec == StreamCodec::LosslessTiles {
+                            let _ = tiles_tx.send(pkt);
+                            continue;
+                        }
                         stats_dec.width.store(pkt.width, Ordering::Release);
                         stats_dec.height.store(pkt.height, Ordering::Release);
+                        viewer.video_changed_tiles(pkt.width, pkt.height, &pkt.changed);
                         match dec.decode(&pkt.payload, (pkt.pts_us as i64).saturating_mul(10)) {
                             Ok(frames) => {
                                 err_streak = 0;
@@ -690,6 +801,8 @@ impl WindowStreamReceiverHandle {
                 input_rx: Mutex::new(input_rx),
                 decode_thread: Some(decode_thread),
                 net_task: Some(net_task),
+                #[cfg(test)]
+                exact: exact_for_test,
             })
         }
     }
@@ -1090,6 +1203,127 @@ mod live_quality_tests {
                 switched.height
             );
             assert!(after.frames_processed > switched.frames_processed);
+        });
+    }
+
+    /// Still text has to reach the viewer pixel for pixel while other parts keep moving.
+    /// Needs a desktop and a GPU: `cargo test -p kvm-stream -- --ignored still_text`.
+    #[test]
+    #[ignore = "opens windows and uses the real encoder"]
+    fn still_text_reaches_the_viewer_pixel_for_pixel() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (hwnd, source) = spawn_self_test_source_window().unwrap();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (tx, rx) = tokio::join!(TcpStream::connect(addr), listener.accept());
+            let (rx, _) = rx.unwrap();
+            let key = [9; 32];
+            let mut source_cap = crate::win_capture::WgcWindowCapture::open(hwnd).unwrap();
+            let mut first = None;
+            while first.is_none() {
+                first = source_cap
+                    .wait_and_acquire_frame(Duration::from_millis(50))
+                    .unwrap();
+            }
+            // The video is the window rounded down to even sizes.
+            let (_, cap_w, cap_h) = first.unwrap();
+            let (cap_w, cap_h) = (cap_w & !1, cap_h & !1);
+            let mut receiver = WindowStreamReceiverHandle::start(
+                5,
+                WindowId(hwnd),
+                false,
+                StreamSpawnMode::NormalWindow,
+                "Still text".into(),
+                "test".into(),
+                cap_w,
+                cap_h,
+                20_000,
+                key,
+                rx,
+                None,
+                None,
+            )
+            .unwrap();
+            let mut sender = WindowStreamSenderHandle::start(
+                5,
+                StreamTarget::Window(WindowId(hwnd)),
+                "Still text".into(),
+                "test".into(),
+                cap_w,
+                cap_h,
+                StreamQualityPreset::from_str_lossy("custom native 60fps 20mbps"),
+                key,
+                tx.unwrap(),
+                None,
+            )
+            .unwrap();
+            tokio::time::sleep(Duration::from_millis(3000)).await;
+
+            let shown = receiver.exact.composed();
+            // The capture pool still holds frames from when the window opened; drain it until
+            // the frames are current.
+            let mut window = None;
+            for _ in 0..20 {
+                if let Some(frame) = source_cap
+                    .wait_and_acquire_frame(Duration::from_millis(50))
+                    .unwrap()
+                {
+                    window = Some(frame);
+                }
+            }
+            sender.stop();
+            receiver.stop();
+            close_hwnd(hwnd);
+            drop(source);
+
+            let (w, h, exact, picture) = shown.expect("viewer did not show the video 1:1");
+            let (tex, src_w, src_h) = window.expect("no frame of the source window");
+            assert!(src_w >= w && src_h >= h, "{src_w}x{src_h} vs {w}x{h}");
+            let truth = source_cap.read_bgra_region(&tex, (0, 0, w, h)).unwrap();
+
+            let grid = crate::refine::TileGrid::new(w, h);
+            let bottom_row: Vec<_> = (0..grid.count() as u32)
+                .map(|i| grid.rect(i))
+                .filter(|r| r.1 + r.3 == h)
+                .collect();
+            for rect in &bottom_row {
+                assert!(
+                    exact.contains(rect),
+                    "still tile {rect:?} was not sent exactly"
+                );
+            }
+            // Tiles the bar crosses may have moved on since the viewer drew them, so only the
+            // bottom row, which never changes, is compared.
+            let stride = w as usize * 4;
+            for &(x, y, tw, th) in &bottom_row {
+                for row in y..y + th {
+                    let at = row as usize * stride + x as usize * 4;
+                    let len = tw as usize * 4;
+                    {
+                        assert_eq!(
+                            picture[at..at + len]
+                                .chunks(4)
+                                .map(|p| &p[..3])
+                                .collect::<Vec<_>>(),
+                            truth[at..at + len]
+                                .chunks(4)
+                                .map(|p| &p[..3])
+                                .collect::<Vec<_>>(),
+                            "tile at ({x}, {y}) row {row} differs from the window"
+                        );
+                    }
+                }
+            }
+            eprintln!(
+                "{w}x{h}: {} of {} tiles exact, bottom row {}",
+                exact.len(),
+                grid.count(),
+                bottom_row.len()
+            );
         });
     }
 }

@@ -2,7 +2,8 @@
 //! letterboxing, borderless fullscreen (`F11` / `Alt+Enter`), and FPS Game Mouse Lock
 //! (`Ctrl+Alt+G` using `ClipCursor` + mouse-only Raw Input).
 
-use crate::win_capture::{create_d3d11_device, ensure_winrt_mta};
+use crate::refine::{TileCanvas, TileStamp};
+use crate::win_capture::{create_bgra_texture, create_d3d11_device, ensure_winrt_mta};
 use crate::win_codec::{D3D11VideoColorConverter, DecodedVideoFrame, create_dxgi_device_manager};
 use crate::{
     StreamInputEvent, StreamSpawnMode, ViewerIcon, align_and_clamp_dimensions, clamp_to_viewport,
@@ -17,7 +18,8 @@ use std::time::Instant;
 use windows::Win32::Foundation::PROPERTYKEY;
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct3D11::{
-    ID3D11Device, ID3D11DeviceContext, ID3D11RenderTargetView, ID3D11Texture2D,
+    D3D11_BOX, D3D11_TEXTURE2D_DESC, ID3D11Device, ID3D11DeviceContext, ID3D11RenderTargetView,
+    ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
@@ -285,6 +287,281 @@ struct ViewerShared {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     swap: Mutex<SwapChainState>,
+    /// Lock after `swap` when both are needed.
+    exact: Mutex<ExactLayer>,
+}
+
+/// Exact pixels of still tiles, drawn over the video while it is shown pixel for pixel.
+#[derive(Default)]
+struct ExactLayer {
+    canvas: Option<TileCanvas>,
+    tiles: Option<ID3D11Texture2D>,
+    /// The video as last drawn pixel for pixel, so new tiles can be drawn without a new video
+    /// frame, and where it went in the window.
+    base: Option<ID3D11Texture2D>,
+    base_at: Option<(i32, i32, i32, i32)>,
+}
+
+impl ExactLayer {
+    fn canvas_for(&mut self, width: u32, height: u32) -> &mut TileCanvas {
+        let same = self
+            .canvas
+            .as_ref()
+            .is_some_and(|c| c.grid().width == width && c.grid().height == height);
+        if !same {
+            *self = Self::default();
+        }
+        self.canvas
+            .get_or_insert_with(|| TileCanvas::new(width, height))
+    }
+
+    /// Copies the exact tiles onto `backbuf`, with the picture at `(x, y)`.
+    fn overlay(&self, context: &ID3D11DeviceContext, backbuf: &ID3D11Texture2D, x: i32, y: i32) {
+        let (Some(canvas), Some(tiles)) = (&self.canvas, &self.tiles) else {
+            return;
+        };
+        for (tx, ty, tw, th) in canvas.exact_rects() {
+            let from = D3D11_BOX {
+                left: tx,
+                top: ty,
+                front: 0,
+                right: tx + tw,
+                bottom: ty + th,
+                back: 1,
+            };
+            // SAFETY: Both textures are BGRA and the tile lies inside the picture, which fits
+            // the back buffer at `(x, y)`.
+            unsafe {
+                context.CopySubresourceRegion(
+                    backbuf,
+                    0,
+                    x as u32 + tx,
+                    y as u32 + ty,
+                    0,
+                    tiles,
+                    0,
+                    Some(&raw const from),
+                );
+            }
+        }
+    }
+
+    /// Keeps the video just drawn at `viewport` and draws the exact tiles over it, when the
+    /// video is shown pixel for pixel.
+    fn draw_over_video(
+        &mut self,
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        backbuf: &ID3D11Texture2D,
+        viewport: (i32, i32, i32, i32),
+        video: (u32, u32),
+    ) {
+        self.base_at = None;
+        let Some(canvas) = &self.canvas else {
+            return;
+        };
+        let (vx, vy, vw, vh) = viewport;
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        // SAFETY: Reads the back buffer size.
+        unsafe { backbuf.GetDesc(&raw mut desc) };
+        let one_to_one = (vw as u32, vh as u32) == video
+            && (canvas.grid().width, canvas.grid().height) == video
+            && vx >= 0
+            && vy >= 0
+            && vx as u32 + video.0 <= desc.Width
+            && vy as u32 + video.1 <= desc.Height;
+        if !one_to_one {
+            return;
+        }
+        if self.base.is_none() {
+            self.base = create_bgra_texture(device, video.0, video.1).ok();
+        }
+        let Some(base) = &self.base else {
+            return;
+        };
+        let from = D3D11_BOX {
+            left: vx as u32,
+            top: vy as u32,
+            front: 0,
+            right: vx as u32 + video.0,
+            bottom: vy as u32 + video.1,
+            back: 1,
+        };
+        // SAFETY: Same format and the box lies inside the back buffer.
+        unsafe {
+            context.CopySubresourceRegion(base, 0, 0, 0, 0, backbuf, 0, Some(&raw const from))
+        };
+        self.base_at = Some(viewport);
+        self.overlay(context, backbuf, vx, vy);
+    }
+}
+
+/// Lets another thread hand decoded exact tiles to a viewer.
+#[derive(Clone)]
+pub struct ExactTiles {
+    shared: Arc<ViewerShared>,
+}
+
+impl ExactTiles {
+    /// The video as last drawn with its exact tiles over it, as `(width, height, exact tiles,
+    /// tightly packed BGRA)`; `None` while the video is not shown pixel for pixel.
+    #[cfg(test)]
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn composed(&self) -> Option<(u32, u32, Vec<(u32, u32, u32, u32)>, Vec<u8>)> {
+        use windows::Win32::Graphics::Direct3D11::{
+            D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_USAGE_STAGING,
+        };
+        let shared = &self.shared;
+        let layer = shared.exact.lock().ok()?;
+        let canvas = layer.canvas.as_ref()?;
+        let base = layer.base.as_ref()?;
+        layer.base_at?;
+        let (w, h) = (canvas.grid().width, canvas.grid().height);
+        let out = create_bgra_texture(&shared.device, w, h).ok()?;
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: w,
+            Height: h,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_STAGING,
+            BindFlags: 0,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            MiscFlags: 0,
+        };
+        let mut stage = None;
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        // SAFETY: Test-only readback of textures owned by this viewer.
+        unsafe {
+            shared.context.CopyResource(&out, base);
+            layer.overlay(&shared.context, &out, 0, 0);
+            shared
+                .device
+                .CreateTexture2D(&raw const desc, None, Some(&raw mut stage))
+                .ok()?;
+            let stage = stage?;
+            shared.context.CopyResource(&stage, &out);
+            shared
+                .context
+                .Map(&stage, 0, D3D11_MAP_READ, 0, Some(&raw mut mapped))
+                .ok()?;
+            let mut bytes = Vec::with_capacity((w * h * 4) as usize);
+            for row in 0..h as usize {
+                let line = std::slice::from_raw_parts(
+                    mapped
+                        .pData
+                        .cast::<u8>()
+                        .add(row * mapped.RowPitch as usize),
+                    w as usize * 4,
+                );
+                bytes.extend_from_slice(line);
+            }
+            shared.context.Unmap(&stage, 0);
+            Some((w, h, canvas.exact_rects(), bytes))
+        }
+    }
+
+    /// Shows the exact pixels of tiles `(index, generation, bgra)` of a `width` x `height`
+    /// video, unless newer video replaced them already.
+    pub fn show(&self, width: u32, height: u32, tiles: Vec<(u32, u32, Vec<u8>)>) {
+        let shared = &self.shared;
+        let Ok(swap) = shared.swap.lock() else {
+            return;
+        };
+        let Ok(mut layer) = shared.exact.lock() else {
+            return;
+        };
+        let Some(canvas) = layer.canvas.as_mut() else {
+            return;
+        };
+        if (canvas.grid().width, canvas.grid().height) != (width, height) {
+            return;
+        }
+        let grid = canvas.grid();
+        let accepted: Vec<_> = tiles
+            .into_iter()
+            .filter(|(index, generation, _)| canvas.accept(*index, *generation))
+            .collect();
+        if accepted.is_empty() {
+            return;
+        }
+        if layer.tiles.is_none() {
+            layer.tiles = create_bgra_texture(&shared.device, width, height).ok();
+        }
+        let Some(tex) = &layer.tiles else {
+            return;
+        };
+        for (index, _, bgra) in &accepted {
+            let (x, y, w, h) = grid.rect(*index);
+            if bgra.len() < (w * h * 4) as usize {
+                continue;
+            }
+            let to = D3D11_BOX {
+                left: x,
+                top: y,
+                front: 0,
+                right: x + w,
+                bottom: y + h,
+                back: 1,
+            };
+            // SAFETY: `bgra` holds `w` x `h` tightly packed pixels for the box.
+            unsafe {
+                shared.context.UpdateSubresource(
+                    tex,
+                    0,
+                    Some(&raw const to),
+                    bgra.as_ptr().cast(),
+                    w * 4,
+                    0,
+                );
+            }
+        }
+
+        // Redraw the last video frame with the new tiles, if it still sits where it was drawn.
+        let Some(at) = layer.base_at else {
+            return;
+        };
+        let (Some(base), Some(rtv)) = (&layer.base, &swap.rtv) else {
+            return;
+        };
+        let now_at = compute_letterbox_viewport(
+            swap.client_w.max(64) as i32,
+            swap.client_h.max(64) as i32,
+            width,
+            height,
+        );
+        if now_at != at {
+            return;
+        }
+        // SAFETY: Back buffer 0 of the viewer's own swap chain.
+        let Ok(backbuf) = (unsafe { swap.swap_chain.GetBuffer::<ID3D11Texture2D>(0) }) else {
+            return;
+        };
+        // SAFETY: Same format; the picture fit the back buffer when `base` was taken, and the
+        // window has not changed since.
+        unsafe {
+            shared
+                .context
+                .ClearRenderTargetView(rtv, &COLOR_LETTERBOX_DARK);
+            shared.context.CopySubresourceRegion(
+                &backbuf,
+                0,
+                at.0 as u32,
+                at.1 as u32,
+                0,
+                base,
+                0,
+                None,
+            );
+        }
+        layer.overlay(&shared.context, &backbuf, at.0, at.1);
+        // SAFETY: Same present as for video frames.
+        let _ = unsafe { swap.swap_chain.Present(0, DXGI_PRESENT(0)) };
+    }
 }
 
 // SAFETY: `device` & `context` have `SetMultithreadProtected(true)` enabled on creation, and `swap`
@@ -1490,6 +1767,7 @@ impl DxgiStreamViewer {
                 swap_chain,
                 rtv,
             }),
+            exact: Mutex::default(),
         });
 
         let raw_arc = Arc::clone(&shared);
@@ -1582,6 +1860,19 @@ impl DxgiStreamViewer {
     }
 
     /// Blits a decoded NV12 frame onto the DXGI SwapChain backbuffer and presents immediately.
+    /// A video frame of `width` x `height` changed these tiles, so they show video again.
+    pub fn video_changed_tiles(&self, width: u32, height: u32, changed: &[TileStamp]) {
+        if let Ok(mut layer) = self.shared.exact.lock() {
+            layer.canvas_for(width, height).on_video(changed);
+        }
+    }
+
+    pub fn exact_tiles(&self) -> ExactTiles {
+        ExactTiles {
+            shared: Arc::clone(&self.shared),
+        }
+    }
+
     pub fn present_frame(&self, frame: &DecodedVideoFrame) -> Result<(), String> {
         if self.is_closed() {
             return Err("viewer window closed".into());
@@ -1617,6 +1908,15 @@ impl DxgiStreamViewer {
             .map_err(|e| format!("SwapChain::GetBuffer(0): {e}"))?;
         if let Ok(mut conv) = self.converter.lock() {
             conv.present_nv12_to_bgra(frame, &backbuf, cw, ch, viewport)?;
+        }
+        if let Ok(mut layer) = self.shared.exact.lock() {
+            layer.draw_over_video(
+                &self.shared.device,
+                &self.shared.context,
+                &backbuf,
+                viewport,
+                (crop_w, crop_h),
+            );
         }
         // SAFETY: Immediate 0-interval present for minimal frame latency.
         let hr = unsafe { guard.swap_chain.Present(0, DXGI_PRESENT(0)) };
@@ -1675,7 +1975,10 @@ pub fn spawn_self_test_source_window() -> Result<(u64, JoinHandle<()>), String> 
                 LRESULT(0)
             }
             windows::Win32::UI::WindowsAndMessaging::WM_PAINT => {
-                use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, FillRect, PAINTSTRUCT};
+                use windows::Win32::Graphics::Gdi::{
+                    BeginPaint, EndPaint, FillRect, PAINTSTRUCT, SetBkMode, SetTextColor,
+                    TRANSPARENT, TextOutW,
+                };
                 let mut ps = PAINTSTRUCT::default();
                 let tick = SELF_TEST_TICK.load(Ordering::Relaxed) as i32;
                 unsafe {
@@ -1694,11 +1997,26 @@ pub fn spawn_self_test_source_window() -> Result<(u64, JoinHandle<()>), String> 
                         left: x,
                         top: 90,
                         right: x + bar_w,
-                        bottom: (client.bottom - 90).max(130),
+                        bottom: 150,
                     };
                     let gold = CreateSolidBrush(COLORREF(0x005A_A0C9)); // #C9A05A gold BGR
                     let _ = FillRect(dc, &raw const bar, gold);
                     let _ = windows::Win32::Graphics::Gdi::DeleteObject(gold.into());
+
+                    // Still text below the bar, where the stream sends exact pixels.
+                    SetBkMode(dc, TRANSPARENT);
+                    SetTextColor(dc, COLORREF(0x00FF_FFFF));
+                    for (i, line) in [
+                        "The quick brown fox jumps over the lazy dog 0123456789",
+                        "Sharp text should keep its own colors on the other PC",
+                        "il1| O0 rn m ,.;: {} [] () <> /\\ @#$%^&*",
+                    ]
+                    .iter()
+                    .enumerate()
+                    {
+                        let wide: Vec<u16> = line.encode_utf16().collect();
+                        let _ = TextOutW(dc, 12, 230 + i as i32 * 22, &wide);
+                    }
                     let _ = EndPaint(hwnd, &raw const ps);
                 }
                 LRESULT(0)

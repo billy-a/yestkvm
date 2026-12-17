@@ -114,12 +114,14 @@ impl VideoFrameCipher {
         let nonce_bytes = self.nonce(frame.seq);
         let nonce = Nonce::from(nonce_bytes);
         let aad = Self::aad(self.stream_id, frame);
+        let plain = postcard::to_stdvec(&(&frame.changed, &frame.payload))
+            .map_err(|e| StreamTransportError::Serialization(e.to_string()))?;
         let ciphertext = self
             .cipher
             .encrypt(
                 &nonce,
                 Payload {
-                    msg: &frame.payload,
+                    msg: &plain,
                     aad: &aad,
                 },
             )
@@ -151,6 +153,7 @@ impl VideoFrameCipher {
             flags: env.flags,
             codec: env.codec,
             payload: Vec::new(),
+            changed: Vec::new(),
         };
         let nonce_bytes = self.nonce(env.seq);
         let nonce = Nonce::from(nonce_bytes);
@@ -165,6 +168,9 @@ impl VideoFrameCipher {
                 },
             )
             .map_err(|_| StreamTransportError::Crypto("frame authentication failed".into()))?;
+        let (changed, payload): (Vec<crate::refine::TileStamp>, Vec<u8>) =
+            postcard::from_bytes(&plaintext)
+                .map_err(|e| StreamTransportError::Serialization(e.to_string()))?;
         Ok(EncodedVideoFrame {
             seq: env.seq,
             pts_us: env.pts_us,
@@ -172,7 +178,8 @@ impl VideoFrameCipher {
             height: env.height,
             flags: env.flags,
             codec: env.codec,
-            payload: plaintext,
+            payload,
+            changed,
         })
     }
 }
@@ -217,6 +224,8 @@ pub async fn read_encrypted_video_frame(
 /// buffering seconds of video lag. When an intermediate P-frame is dropped, callers trigger IDR.
 pub struct LatestFrameSlot {
     queue: Mutex<VecDeque<EncodedVideoFrame>>,
+    /// One lossless frame, sent only when no video frame is waiting.
+    lossless: Mutex<Option<EncodedVideoFrame>>,
     notify: Notify,
     closed: AtomicBool,
 }
@@ -225,23 +234,47 @@ impl LatestFrameSlot {
     pub fn new() -> Self {
         Self {
             queue: Mutex::new(VecDeque::with_capacity(2)),
+            lossless: Mutex::new(None),
             notify: Notify::new(),
             closed: AtomicBool::new(false),
         }
     }
 
     /// Pushes `frame`, evicting an unconsumed older frame if present (`true` if a frame was dropped).
-    pub fn push(&self, frame: EncodedVideoFrame) -> bool {
+    /// The tiles a dropped frame changed move on to `frame`, so the viewer still hears of them.
+    pub fn push(&self, mut frame: EncodedVideoFrame) -> bool {
         let mut dropped = false;
         if let Ok(mut guard) = self.queue.lock() {
-            if !guard.is_empty() {
-                guard.clear();
+            for old in guard.drain(..) {
+                crate::refine::merge_stamps(&mut frame.changed, &old.changed);
                 dropped = true;
             }
             guard.push_back(frame);
         }
         self.notify.notify_one();
         dropped
+    }
+
+    /// Queues a lossless frame unless one is still waiting, in which case it is handed back.
+    pub fn push_lossless(&self, frame: EncodedVideoFrame) -> Result<(), EncodedVideoFrame> {
+        let Ok(mut guard) = self.lossless.lock() else {
+            return Err(frame);
+        };
+        if guard.is_some() {
+            return Err(frame);
+        }
+        *guard = Some(frame);
+        drop(guard);
+        self.notify.notify_one();
+        Ok(())
+    }
+
+    pub fn lossless_waiting(&self) -> bool {
+        self.lossless.lock().map_or(true, |g| g.is_some())
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
     }
 
     /// Closes the slot cleanly, waking any awaiting async sender.
@@ -255,6 +288,11 @@ impl LatestFrameSlot {
         loop {
             if let Ok(mut guard) = self.queue.lock()
                 && let Some(frame) = guard.pop_front()
+            {
+                return Some(frame);
+            }
+            if let Ok(mut guard) = self.lossless.lock()
+                && let Some(frame) = guard.take()
             {
                 return Some(frame);
             }
@@ -293,6 +331,10 @@ mod tests {
             flags: FRAME_FLAG_KEYFRAME,
             codec: StreamCodec::H264AnnexB,
             payload: vec![0, 0, 0, 1, 0x67, 0x42],
+            changed: vec![crate::refine::TileStamp {
+                index: 3,
+                generation: 9,
+            }],
         };
         let wire = cipher.encrypt_frame(&frame).unwrap();
         let dec = cipher.decrypt_frame(&wire).unwrap();
@@ -313,14 +355,59 @@ mod tests {
             flags: FRAME_FLAG_KEYFRAME,
             codec: StreamCodec::H264AnnexB,
             payload: vec![1, 2],
+            changed: vec![crate::refine::TileStamp {
+                index: 1,
+                generation: 4,
+            }],
         };
         let f2 = EncodedVideoFrame {
             seq: 2,
+            changed: vec![crate::refine::TileStamp {
+                index: 2,
+                generation: 1,
+            }],
             ..f1.clone()
         };
         assert!(!slot.push(f1));
         assert!(slot.push(f2));
         let popped = slot.pop_async().await.unwrap();
         assert_eq!(popped.seq, 2);
+        assert_eq!(
+            popped.changed.len(),
+            2,
+            "the dropped frame's tiles carry over"
+        );
+    }
+
+    #[tokio::test]
+    async fn video_goes_before_lossless_tiles() {
+        let slot = LatestFrameSlot::new();
+        let video = EncodedVideoFrame {
+            seq: 1,
+            pts_us: 10,
+            width: 640,
+            height: 360,
+            flags: 0,
+            codec: StreamCodec::H264AnnexB,
+            payload: vec![1],
+            changed: Vec::new(),
+        };
+        let tiles = EncodedVideoFrame {
+            seq: 1 << 63,
+            codec: StreamCodec::LosslessTiles,
+            ..video.clone()
+        };
+        assert!(slot.push_lossless(tiles.clone()).is_ok());
+        assert!(slot.push_lossless(tiles).is_err(), "one at a time");
+        assert!(!slot.push(video));
+        assert_eq!(
+            slot.pop_async().await.unwrap().codec,
+            StreamCodec::H264AnnexB
+        );
+        assert_eq!(
+            slot.pop_async().await.unwrap().codec,
+            StreamCodec::LosslessTiles
+        );
+        assert!(!slot.lossless_waiting());
     }
 }

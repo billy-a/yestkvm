@@ -2,6 +2,18 @@
 
 Release notes are taken from the section that matches the tag, so add one before tagging.
 
+## [0.1.0-beta.11]
+
+Use beta.11 on both PCs. Streams between beta.11 and an older version do not work.
+
+### Changed
+- **Text in a streamed app is sharp once it stops changing.** Video turns ClearType text into soft edges with
+  magenta and blue fringes, at any quality. Now, when part of the window stays the same for a moment, its exact
+  pixels follow the video and are drawn over it, so still text looks like it does on the app's own PC. Parts that
+  keep changing, such as video or scrolling, stay video. This needs the window on the other PC to show the app at its
+  own size; a resized or maximized viewer that scales the picture shows the video only. Windows 11 24H2 or newer on
+  the app's PC finds the still parts faster; older versions send them too but check more of the window each frame.
+
 ## [0.1.0-beta.10]
 
 Works with beta.9 on the other PC; both PCs get sharper text with beta.10.

@@ -7,7 +7,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 use windows::Foundation::TypedEventHandler;
 use windows::Graphics::Capture::{
-    Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
+    Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureDirtyRegionMode,
+    GraphicsCaptureItem, GraphicsCaptureSession,
 };
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
@@ -17,9 +18,10 @@ use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
 };
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-    D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11CreateDevice, ID3D11Device,
-    ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D,
+    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_CPU_ACCESS_READ,
+    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION,
+    D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, D3D11CreateDevice,
+    ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
@@ -231,7 +233,7 @@ fn create_winrt_d3d11_device(device: &ID3D11Device) -> Result<IDirect3DDevice, S
         .map_err(|e| format!("cast IInspectable to IDirect3DDevice: {e}"))
 }
 
-fn create_bgra_texture(
+pub(crate) fn create_bgra_texture(
     device: &ID3D11Device,
     width: u32,
     height: u32,
@@ -276,6 +278,10 @@ pub struct WgcWindowCapture {
     closed: Arc<AtomicBool>,
     frame_ready: Arc<(Mutex<bool>, Condvar)>,
     reusable_tex: Option<(u32, u32, ID3D11Texture2D)>,
+    /// What changed since the last [`Self::take_dirty_regions`] as `(left, top, width, height)`;
+    /// `None` when it is not known.
+    dirty: Option<Vec<(i32, i32, i32, i32)>>,
+    read_stage: Option<(u32, u32, ID3D11Texture2D)>,
     /// Kept alive so the `Closed` subscription keeps firing.
     _item: Option<GraphicsCaptureItem>,
 }
@@ -312,6 +318,8 @@ impl WgcWindowCapture {
                 closed,
                 frame_ready,
                 reusable_tex: None,
+                dirty: None,
+                read_stage: None,
             }),
             Err(err) => {
                 tracing::warn!(%err, hwnd = hwnd_raw, "WGC CreateForWindow unavailable; using PrintWindow fallback");
@@ -330,6 +338,8 @@ impl WgcWindowCapture {
                     closed,
                     frame_ready,
                     reusable_tex: None,
+                    dirty: None,
+                    read_stage: None,
                 })
             }
         }
@@ -376,6 +386,8 @@ impl WgcWindowCapture {
                 closed,
                 frame_ready,
                 reusable_tex: None,
+                dirty: None,
+                read_stage: None,
             }),
             Err(err) => {
                 tracing::warn!(%err, monitor = %chosen.info.monitor_id, "WGC CreateForMonitor unavailable; using BitBlt desktop fallback");
@@ -394,6 +406,8 @@ impl WgcWindowCapture {
                     closed,
                     frame_ready,
                     reusable_tex: None,
+                    dirty: None,
+                    read_stage: None,
                 })
             }
         }
@@ -517,6 +531,9 @@ impl WgcWindowCapture {
         // Menus and drop-downs are separate windows. Windows 11 24H2 can include them; older
         // builds stream the app without them.
         let _ = session.SetIncludeSecondaryWindows(true);
+        // Windows 11 24H2 tells what changed in each frame, which lets still parts of the window
+        // be sent without loss. The whole frame is still drawn.
+        let _ = session.SetDirtyRegionMode(GraphicsCaptureDirtyRegionMode::ReportOnly);
         session
             .StartCapture()
             .map_err(|e| format!("GraphicsCaptureSession::StartCapture: {e}"))?;
@@ -562,6 +579,7 @@ impl WgcWindowCapture {
         if let Some(pool) = self.frame_pool.clone() {
             let mut latest = None;
             while let Ok(frame) = pool.TryGetNextFrame() {
+                self.note_dirty(&frame);
                 latest = Some(frame);
             }
             if latest.is_none() {
@@ -579,6 +597,7 @@ impl WgcWindowCapture {
                     return Err("streamed target window was closed".into());
                 }
                 while let Ok(frame) = pool.TryGetNextFrame() {
+                    self.note_dirty(&frame);
                     latest = Some(frame);
                 }
             }
@@ -594,6 +613,7 @@ impl WgcWindowCapture {
                 && let Some(winrt_dev) = &self.winrt_device
             {
                 self.pool_size = content_size;
+                self.dirty = None;
                 let _ = pool.Recreate(
                     winrt_dev,
                     DirectXPixelFormat::B8G8R8A8UIntNormalized,
@@ -628,10 +648,105 @@ impl WgcWindowCapture {
 
         // GDI fallback (`PrintWindow` for windows, `BitBlt` for monitor rects) when WGC is unavailable.
         std::thread::sleep(Duration::from_millis(16));
+        self.dirty = None;
         match self.source {
             CaptureSource::Window(hwnd) => self.capture_via_print_window(hwnd),
             CaptureSource::Monitor { rect } => self.capture_monitor_bitblt(rect),
         }
+    }
+
+    fn note_dirty(&mut self, frame: &Direct3D11CaptureFrame) {
+        let rects = frame.DirtyRegions().ok().and_then(|list| {
+            let n = list.Size().ok()?;
+            (0..n)
+                .map(|i| list.GetAt(i).ok().map(|r| (r.X, r.Y, r.Width, r.Height)))
+                .collect::<Option<Vec<_>>>()
+        });
+        match (rects, &mut self.dirty) {
+            (Some(rects), Some(acc)) => acc.extend(rects),
+            _ => self.dirty = None,
+        }
+    }
+
+    /// What changed in the frames handed out since the last call; `None` when it is not known,
+    /// which means everything may have changed.
+    pub fn take_dirty_regions(&mut self) -> Option<Vec<(i32, i32, i32, i32)>> {
+        self.dirty.replace(Vec::new())
+    }
+
+    /// Reads `(x, y, w, h)` of a BGRA texture into tightly packed rows.
+    pub fn read_bgra_region(
+        &mut self,
+        tex: &ID3D11Texture2D,
+        rect: (u32, u32, u32, u32),
+    ) -> Result<Vec<u8>, String> {
+        let (x, y, w, h) = rect;
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        // SAFETY: Reads texture size.
+        unsafe { tex.GetDesc(&raw mut desc) };
+        if x + w > desc.Width || y + h > desc.Height || w == 0 || h == 0 {
+            return Err("region is outside the frame".into());
+        }
+        let stage = match &self.read_stage {
+            Some((sw, sh, t)) if *sw == desc.Width && *sh == desc.Height => t.clone(),
+            _ => {
+                let stage_desc = D3D11_TEXTURE2D_DESC {
+                    Width: desc.Width,
+                    Height: desc.Height,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    Usage: D3D11_USAGE_STAGING,
+                    BindFlags: 0,
+                    CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                    MiscFlags: 0,
+                };
+                let mut t = None;
+                // SAFETY: Creates a CPU-readable texture the size of the frame.
+                unsafe {
+                    self.device
+                        .CreateTexture2D(&raw const stage_desc, None, Some(&raw mut t))
+                }
+                .map_err(|e| format!("CreateTexture2D staging: {e}"))?;
+                let t = t.ok_or("CreateTexture2D staging returned nothing")?;
+                self.read_stage = Some((desc.Width, desc.Height, t.clone()));
+                t
+            }
+        };
+        let region = D3D11_BOX {
+            left: x,
+            top: y,
+            front: 0,
+            right: x + w,
+            bottom: y + h,
+            back: 1,
+        };
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        // SAFETY: Copies the region to the same place of the staging texture and maps it.
+        unsafe {
+            self.context
+                .CopySubresourceRegion(&stage, 0, x, y, 0, tex, 0, Some(&raw const region));
+            self.context
+                .Map(&stage, 0, D3D11_MAP_READ, 0, Some(&raw mut mapped))
+                .map_err(|e| format!("Map staging: {e}"))?;
+        }
+        let pitch = mapped.RowPitch as usize;
+        let mut out = Vec::with_capacity((w * h * 4) as usize);
+        for row in y..y + h {
+            let start = row as usize * pitch + x as usize * 4;
+            // SAFETY: The row lies inside the mapped texture, which is `pitch` bytes per row.
+            let line = unsafe {
+                std::slice::from_raw_parts(mapped.pData.cast::<u8>().add(start), w as usize * 4)
+            };
+            out.extend_from_slice(line);
+        }
+        // SAFETY: Balances `Map`.
+        unsafe { self.context.Unmap(&stage, 0) };
+        Ok(out)
     }
 
     fn ensure_reusable_texture(
