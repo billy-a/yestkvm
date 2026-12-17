@@ -2,6 +2,15 @@
 
 Release notes are taken from the section that matches the tag, so add one before tagging.
 
+## [0.1.0-beta.6]
+
+Only the PC where you set stream quality needs beta.6.
+
+### Changed
+- **Stream quality shows what each preset does.** Lite, Balanced and Game now fill in the resolution, frame rate and
+  bitrate they use (720p 30 fps 6 Mbps, 1080p 60 fps 12 Mbps, 1440p 60 fps 20 Mbps). Changing any of them switches to
+  Custom, starting from those values.
+
 ## [0.1.0-beta.5]
 
 Only the PC where you press Alt+Tab needs beta.5.

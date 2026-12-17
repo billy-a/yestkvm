@@ -554,21 +554,29 @@ fn collect_missing_image_hashes(entries: &[OverlayWindowItem], cache: &UiCache) 
 }
 
 /// Shows a saved quality, such as `balanced` or `custom 1440p 60fps 30mbps`, in Settings.
+/// The preset id and the resolution, fps and Mbps it streams at, so a preset shows what it does.
+/// Height 0 means the window's own size.
+fn quality_fields(saved: &str) -> (String, i32, i32, i32) {
+    use kvm_stream::StreamQualityPreset;
+    let quality = StreamQualityPreset::from_str_lossy(saved);
+    let (id, height) = match quality {
+        StreamQualityPreset::Custom { max_height, .. } => ("custom".to_string(), max_height),
+        preset => (preset.to_string(), preset.max_dimensions().1),
+    };
+    (
+        id,
+        height as i32,
+        i32::from(quality.max_fps()),
+        (quality.bitrate_kbps() / 1000) as i32,
+    )
+}
+
 fn show_stream_quality(s: &SettingsWindow, saved: &str) {
-    let quality = kvm_stream::StreamQualityPreset::from_str_lossy(saved);
-    if let kvm_stream::StreamQualityPreset::Custom {
-        max_height,
-        fps,
-        bitrate_kbps,
-    } = quality
-    {
-        s.set_stream_quality_preset("custom".into());
-        s.set_custom_height(max_height as i32);
-        s.set_custom_fps(i32::from(fps));
-        s.set_custom_mbps((bitrate_kbps / 1000) as i32);
-    } else {
-        s.set_stream_quality_preset(quality.to_string().into());
-    }
+    let (id, height, fps, mbps) = quality_fields(saved);
+    s.set_stream_quality_preset(id.into());
+    s.set_custom_height(height);
+    s.set_custom_fps(fps);
+    s.set_custom_mbps(mbps);
 }
 
 fn info_to_window_entry(info: &WindowInfo) -> WindowEntry {
@@ -2300,7 +2308,11 @@ fn main() {
 
     settings.on_set_window_streaming({
         let tx = cmd_tx.clone();
+        let weak = settings.as_weak();
         move |enabled, drag_to_stream, quality_preset| {
+            if let Some(s) = weak.upgrade() {
+                show_stream_quality(&s, &quality_preset);
+            }
             let _ = tx.send(UiCommand::SetWindowStreaming {
                 enabled,
                 drag_to_stream,
@@ -2786,6 +2798,20 @@ mod tests {
         assert_eq!(entry.icon.size().height, 2);
         assert_eq!(entry.preview.size().width, 4);
         assert_eq!(entry.preview.size().height, 3);
+    }
+
+    #[test]
+    fn presets_show_the_values_they_stream_at() {
+        assert_eq!(quality_fields("lite"), ("lite".into(), 720, 30, 6));
+        assert_eq!(
+            quality_fields("balanced"),
+            ("balanced".into(), 1080, 60, 12)
+        );
+        assert_eq!(quality_fields("game"), ("game".into(), 1440, 60, 20));
+        assert_eq!(
+            quality_fields("custom native 120fps 50mbps"),
+            ("custom".into(), 0, 120, 50)
+        );
     }
 
     #[test]
