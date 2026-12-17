@@ -278,6 +278,11 @@ pub enum ControlMessage {
         fps: u8,
         bitrate_kbps: u32,
     },
+    /// Sent by the PC that runs a streamed app when someone picks the app there, for example from
+    /// its taskbar. The PC that shows the app restores its window and takes over the mouse.
+    WindowStreamRaise {
+        stream_id: u64,
+    },
 }
 
 impl ControlMessage {
@@ -286,6 +291,7 @@ impl ControlMessage {
         match self {
             Self::FocusWindowReq { .. }
             | Self::FocusWindowResp { .. }
+            | Self::WindowStreamRaise { .. }
             | Self::KeyEvent { .. }
             | Self::MouseButton { .. }
             | Self::MouseWheel { .. }

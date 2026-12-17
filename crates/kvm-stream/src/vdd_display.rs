@@ -678,6 +678,19 @@ pub fn window_in_rects(window: u64, rects: &[ScreenRect]) -> Option<bool> {
     Some(center_inside(rect, &areas))
 }
 
+/// Shows `window` again without activating it, if it is minimized. Returns whether it was.
+pub fn unminimize_window(window: u64) -> bool {
+    let hwnd = HWND(window as *mut std::ffi::c_void);
+    // SAFETY: Both calls fail harmlessly for a closed window.
+    unsafe {
+        if !IsIconic(hwnd).as_bool() {
+            return false;
+        }
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    }
+    true
+}
+
 /// Moves `window` onto the virtual monitor at `rect` and returns where it was.
 pub fn park_window(window: u64, rect: ScreenRect) -> Result<SavedPlacement, String> {
     let _dpi = DpiAware::enter();

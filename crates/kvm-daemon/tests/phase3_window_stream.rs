@@ -954,3 +954,88 @@ async fn viewer_gets_the_apps_cursor_when_it_changes() {
         assert_eq!(cursors, vec![(4, StreamCursor::System(32513)); expected]);
     }
 }
+
+fn coordinator_with(
+    session: &Arc<HybridSession>,
+    local: PeerId,
+    windows: Vec<WindowInfo>,
+) -> SessionCoordinator {
+    SessionCoordinator::start_full(
+        Arc::clone(session),
+        local,
+        Box::new(MockInputCapture::new()),
+        Box::new(SharedEmu(Arc::new(Mutex::new(Vec::new())))),
+        Box::new(MockWindowManager::new(windows)),
+        Box::new(MockClipboardProvider::default()),
+        None,
+        NetworkQuality::Ethernet,
+        false,
+        true,
+    )
+    .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn app_picked_on_the_sending_pc_is_raised_on_the_peer() {
+    let (id_a, sess_a, id_b, sess_b, _listener) = make_paired_sessions().await;
+    let viewer = WindowInfo {
+        peer_id: id_b,
+        peer_name: "Target".into(),
+        window_id: WindowId(55),
+        app_name: "orca".into(),
+        title: "Orca".into(),
+        icon_hash: None,
+        thumbnail_hash: None,
+        is_elevated: false,
+        last_active_ms: 100,
+    };
+    // A runs the app and streams it to B.
+    let mut host = coordinator_with(&sess_a, id_a, Vec::new());
+    host.register_outbound_stream(7, StreamTarget::Window(WindowId(77)));
+    let mut shows = coordinator_with(&sess_b, id_b, vec![viewer]);
+    let (stream_ev_tx, stream_ev_rx) = flume::unbounded();
+    shows.set_stream_event_sender(stream_ev_tx);
+
+    assert!(!host.peer_used_sent_app_within(Duration::from_secs(5)));
+    host.show_sent_app_on_peer(7);
+    assert!(
+        host.is_forwarding_active(),
+        "the mouse and keyboard follow the app to the PC that shows it"
+    );
+
+    for _ in 0..6 {
+        let _ = tokio::time::timeout(Duration::from_secs(2), shows.step())
+            .await
+            .expect("step timeout");
+        if !stream_ev_rx.is_empty() {
+            break;
+        }
+    }
+    assert_eq!(
+        stream_ev_rx
+            .try_recv()
+            .expect("raise routed to the stream runtime"),
+        ControlMessage::WindowStreamRaise { stream_id: 7 }
+    );
+
+    shows.take_focus_from_peer(WindowId(55), true);
+    assert!(shows.is_remote_controlling_us());
+    assert!(shows.switcher().is_foreground_window(WindowId(55)));
+
+    // Input from the viewer marks activations on the host as the peer's doing.
+    sess_b
+        .send_control(ControlMessage::WindowStreamInput {
+            stream_id: 7,
+            event: StreamInputEvent::FocusRequest,
+        })
+        .unwrap();
+    for _ in 0..6 {
+        let _ = tokio::time::timeout(Duration::from_secs(2), host.step())
+            .await
+            .expect("step timeout");
+        if host.peer_used_sent_app_within(Duration::from_secs(5)) {
+            break;
+        }
+    }
+    assert!(host.peer_used_sent_app_within(Duration::from_secs(5)));
+}

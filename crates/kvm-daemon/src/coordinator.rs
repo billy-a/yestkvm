@@ -78,6 +78,8 @@ pub struct SessionCoordinator {
     last_visible_cursor: Option<(i32, i32)>,
     last_hidden_cursor: Option<(i32, i32)>,
     last_viewer_mouse: Option<Instant>,
+    /// Last input the peer sent to one of the apps streamed from here.
+    last_stream_input: Option<Instant>,
 }
 
 impl SessionCoordinator {
@@ -197,6 +199,7 @@ impl SessionCoordinator {
             last_visible_cursor: None,
             last_hidden_cursor: None,
             last_viewer_mouse: None,
+            last_stream_input: None,
         })
     }
 
@@ -882,16 +885,60 @@ impl SessionCoordinator {
             }
             outcome
         } else {
-            let _ = self.pump.flush_now();
-            self.edge_detector.mark_returned();
-            self.park_local_cursor();
-            let _ = self.session.send_control(ControlMessage::FocusWindowReq {
+            self.hand_off_to_peer(ControlMessage::FocusWindowReq {
                 window_id,
                 warp_cursor: true,
             });
-            self.set_forwarding_active(true);
             FocusOutcome::Focused
         }
+    }
+
+    /// Moves the mouse and keyboard to the peer along with `request`, which tells it what to show.
+    fn hand_off_to_peer(&mut self, request: ControlMessage) {
+        let _ = self.pump.flush_now();
+        self.edge_detector.mark_returned();
+        self.park_local_cursor();
+        let _ = self.session.send_control(request);
+        self.set_forwarding_active(true);
+    }
+
+    /// An app streamed from here was picked on this PC, where it cannot be seen. Shows its window
+    /// on the peer and moves the mouse and keyboard there.
+    pub fn show_sent_app_on_peer(&mut self, stream_id: u64) {
+        self.switcher.cancel_overlay();
+        self.capture.set_overlay_active(false);
+        self.emit_overlay_event(OverlayIpcEvent::Hide);
+        self.hand_off_to_peer(ControlMessage::WindowStreamRaise { stream_id });
+    }
+
+    /// Whether the peer sent input to an app streamed from here within `within`.
+    pub fn peer_used_sent_app_within(&self, within: Duration) -> bool {
+        self.last_stream_input.is_some_and(|t| t.elapsed() < within)
+    }
+
+    /// The peer handed the mouse and keyboard over to bring up `window_id` here.
+    pub fn take_focus_from_peer(&mut self, window_id: WindowId, warp_cursor: bool) -> FocusOutcome {
+        self.last_input_activity = Instant::now();
+        self.forwarding_active = false;
+        self.capture.set_forwarding_active(false);
+        self.remote_controlling_us = true;
+        self.returned_cursor = false;
+        self.entered_at = Some(Instant::now());
+        self.edge_detector.mark_returned();
+        self.maybe_exit_viewer_fullscreen_for_local_window(window_id);
+        let (outcome, center) = self.switcher.focus_local(window_id, warp_cursor);
+        if warp_cursor {
+            let target_pos =
+                center.or_else(|| self.topology.primary_center(self.switcher.local_peer_id()));
+            if let Some((cx, cy)) = target_pos
+                && let Err(err) = self
+                    .emulation
+                    .emit(EmulatedInputEvent::MouseMoveAbs { x: cx, y: cy })
+            {
+                tracing::warn!(%err, "warp cursor to focused window skipped (UIPI)");
+            }
+        }
+        outcome
     }
 
     fn refresh_dpi_scaler(&mut self) {
@@ -1330,26 +1377,7 @@ impl SessionCoordinator {
                 window_id,
                 warp_cursor,
             } => {
-                self.last_input_activity = Instant::now();
-                self.forwarding_active = false;
-                self.capture.set_forwarding_active(false);
-                self.remote_controlling_us = true;
-                self.returned_cursor = false;
-                self.entered_at = Some(Instant::now());
-                self.edge_detector.mark_returned();
-                self.maybe_exit_viewer_fullscreen_for_local_window(window_id);
-                let (outcome, center) = self.switcher.focus_local(window_id, warp_cursor);
-                if warp_cursor {
-                    let target_pos = center
-                        .or_else(|| self.topology.primary_center(self.switcher.local_peer_id()));
-                    if let Some((cx, cy)) = target_pos
-                        && let Err(err) = self
-                            .emulation
-                            .emit(EmulatedInputEvent::MouseMoveAbs { x: cx, y: cy })
-                    {
-                        tracing::warn!(%err, "warp cursor to focused window skipped (UIPI)");
-                    }
-                }
+                let outcome = self.take_focus_from_peer(window_id, warp_cursor);
                 let _ = self
                     .session
                     .send_control(ControlMessage::FocusWindowResp { window_id, outcome });
@@ -1379,13 +1407,15 @@ impl SessionCoordinator {
             | ControlMessage::WindowStreamStop { .. }
             | ControlMessage::WindowStreamCursor { .. }
             | ControlMessage::WindowStreamKeyframeReq { .. }
-            | ControlMessage::WindowStreamQuality { .. }) => {
+            | ControlMessage::WindowStreamQuality { .. }
+            | ControlMessage::WindowStreamRaise { .. }) => {
                 if let Some(tx) = &self.stream_ev_tx {
                     let _ = tx.try_send(msg);
                 }
             }
             ControlMessage::WindowStreamInput { stream_id, event } => {
                 if let Some(target) = self.outbound_streams.get(&stream_id).cloned() {
+                    self.last_stream_input = Some(Instant::now());
                     if matches!(event, StreamInputEvent::MouseMoveAbs { .. }) {
                         self.pointed_stream = Some(stream_id);
                     }

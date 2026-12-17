@@ -3227,6 +3227,8 @@ struct ActiveVideoStreams {
     not_offered: HashSet<WindowId>,
     /// Streamed apps Windows did not let us move, such as elevated ones.
     not_movable: HashSet<WindowId>,
+    /// The app on the virtual monitor that was active at the last check.
+    active_parked: Option<WindowId>,
     receivers: HashMap<u64, WindowStreamReceiverHandle>,
     closing: Vec<std::thread::JoinHandle<()>>,
     /// Hash of the app icon each viewer shows.
@@ -3271,6 +3273,7 @@ impl ActiveVideoStreams {
             parked: HashMap::new(),
             not_offered: HashSet::new(),
             not_movable: HashSet::new(),
+            active_parked: None,
             receivers: HashMap::new(),
             closing: Vec::new(),
             viewer_icons: HashMap::new(),
@@ -3491,6 +3494,50 @@ impl ActiveVideoStreams {
                 tracing::debug!(%err, window_id = ?id, "app on the virtual monitor not streamed");
                 let _ = self.send_home(id);
             }
+        }
+    }
+
+    /// An app shown on the peer that someone picks on this PC, from the taskbar or Windows
+    /// Alt+Tab, is brought up on the peer instead, since nothing of it can be seen here. A click on
+    /// the taskbar button of the active app minimizes it, so that counts too.
+    fn follow_sent_app_picked_here(&mut self, coordinator: &mut SessionCoordinator) {
+        const SETTLE: Duration = Duration::from_secs(2);
+        const PEER_INPUT: Duration = Duration::from_millis(1500);
+        let active = self
+            .parked
+            .keys()
+            .copied()
+            .find(|id| coordinator.switcher().is_foreground_window(*id));
+        let newly_active = active.filter(|id| self.active_parked != Some(*id));
+        self.active_parked = active;
+        // Right after a move the app is still active from the drag.
+        let settled: Vec<WindowId> = self
+            .parked
+            .iter()
+            .filter(|(_, p)| p.since.elapsed() >= SETTLE)
+            .map(|(id, _)| *id)
+            .collect();
+        let newly_active = newly_active.filter(|id| settled.contains(id));
+        // Activating or minimizing it from the peer's window is not a pick made here.
+        if coordinator.peer_used_sent_app_within(PEER_INPUT)
+            || coordinator.is_forwarding_active()
+            || coordinator.is_remote_controlling_us()
+        {
+            return;
+        }
+        let minimized = settled
+            .iter()
+            .copied()
+            .find(|id| kvm_stream::unminimize_window(id.0));
+        let Some(picked) = minimized.or(newly_active) else {
+            return;
+        };
+        let stream_id = self.senders.iter().find_map(|(stream_id, s)| {
+            let stats = s.stats();
+            (!stats.is_display && stats.window_id == picked).then_some(*stream_id)
+        });
+        if let Some(stream_id) = stream_id {
+            coordinator.show_sent_app_on_peer(stream_id);
         }
     }
 
@@ -4072,6 +4119,15 @@ impl ActiveVideoStreams {
             ControlMessage::WindowStreamCursor { stream_id, cursor } => {
                 if let Some(receiver) = self.receivers.get(&stream_id) {
                     receiver.set_cursor(cursor);
+                }
+            }
+            ControlMessage::WindowStreamRaise { stream_id } => {
+                if let Some(viewer) = self
+                    .receivers
+                    .get(&stream_id)
+                    .and_then(WindowStreamReceiverHandle::viewer_window)
+                {
+                    let _ = coordinator.take_focus_from_peer(viewer, true);
                 }
             }
             _ => {}
@@ -5118,6 +5174,7 @@ async fn run_active_session(
             }
             _ = ipc_sync_tick.tick() => {
                 video_streams.sync_parked_windows(&mut coordinator);
+                video_streams.follow_sent_app_picked_here(&mut coordinator);
                 coordinator.set_viewer_windows(&video_streams.viewer_windows());
                 video_streams.sync_viewer_icons(&coordinator);
                 sync_ipc_snapshot(

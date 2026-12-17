@@ -2,6 +2,17 @@
 
 Release notes are taken from the section that matches the tag, so add one before tagging.
 
+## [0.1.0-beta.7]
+
+Use beta.7 on both PCs. It adds a message that beta.6 does not know.
+
+### Fixed
+- **Picking a sent app on its own PC brings it up on the other PC.** Clicking the taskbar button of an app that runs
+  on the other PC, or picking it in Windows Alt+Tab, now restores its window there, even when it was minimized, and
+  moves the mouse and keyboard there. Before, nothing happened, because the app only became active on the hidden
+  virtual monitor. Clicking the button of an app that is already active minimizes it in Windows; that counts as
+  picking it too, and the app stays streamed.
+
 ## [0.1.0-beta.6]
 
 Only the PC where you set stream quality needs beta.6.
