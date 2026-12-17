@@ -226,10 +226,27 @@ impl UnifiedSwitcherEngine {
     }
 
     pub fn overlay_items(&self) -> Vec<OverlayWindowItem> {
-        self.overlay
+        let mut items: Vec<_> = self
+            .overlay
             .visible_windows
             .iter()
             .map(OverlayWindowItem::from)
+            .collect();
+        kvm_ipc::mark_streamed(&mut items, self.local_peer_id, &self.streamed_windows());
+        items
+    }
+
+    /// Local windows that only show an app of another PC, with the name of that PC.
+    pub fn streamed_windows(&self) -> Vec<(WindowId, String)> {
+        self.viewer_sources
+            .iter()
+            .map(|(viewer, (peer, source))| {
+                let pc = self
+                    .aggregator
+                    .get(*peer, *source)
+                    .map_or("the other PC", |w| w.peer_name.as_str());
+                (*viewer, pc.to_string())
+            })
             .collect()
     }
 

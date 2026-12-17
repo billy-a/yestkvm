@@ -893,6 +893,17 @@ async fn streamed_app_is_listed_once() {
             (id_b, "Notes".to_string())
         ]
     );
+    // It sits on this PC, so the switcher has to say which PC the app runs on.
+    viewer_pc.switcher_mut().open_overlay();
+    let origins: Vec<_> = viewer_pc
+        .switcher()
+        .overlay_items()
+        .into_iter()
+        .map(|w| (w.title, w.streamed_from.is_some()))
+        .collect();
+    assert!(origins.contains(&("Calculator".to_string(), true)));
+    assert!(origins.contains(&("Notes".to_string(), false)));
+    viewer_pc.switcher_mut().cancel_overlay();
     viewer_pc.set_viewer_windows(&[].into());
     assert_eq!(titles(&viewer_pc).len(), 3);
 

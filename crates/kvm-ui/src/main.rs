@@ -504,6 +504,7 @@ fn item_to_window_entry(
         peer_name: item.peer_name.as_str().into(),
         is_local: local_peer_id.is_some_and(|id| id == item.peer_id),
         initial: app_initial(&item.app_name).into(),
+        streamed_from: item.streamed_from.as_deref().unwrap_or_default().into(),
         uipi_protected: item.is_elevated,
         icon,
         has_icon,
@@ -1014,8 +1015,7 @@ async fn send_ipc_command(
                     wins.into_iter()
                         .filter(|w| {
                             w.peer_id == snap.local_peer_id
-                                && !(w.app_name.eq_ignore_ascii_case("yestkvm")
-                                    && w.title.contains("Yest KVM"))
+                                && !kvm_daemon::runtime::is_own_window(&w.app_name, &w.title)
                         })
                         .take(10)
                         .map(|w| LocalWindowRow {
@@ -1573,8 +1573,15 @@ async fn send_ipc_command(
                     })
                     .await
             {
-                let items: Vec<OverlayWindowItem> =
+                let mut items: Vec<OverlayWindowItem> =
                     windows.iter().map(OverlayWindowItem::from).collect();
+                if let Ok(IpcResponse::StreamedWindows {
+                    local_peer_id,
+                    windows,
+                }) = client.request(&IpcRequest::ListStreamedWindows).await
+                {
+                    kvm_ipc::mark_streamed(&mut items, local_peer_id, &windows);
+                }
                 let missing = {
                     let guard = cache.lock().expect("ui cache mutex");
                     collect_missing_image_hashes(&items, &guard)
@@ -2726,6 +2733,7 @@ mod tests {
             icon_hash: Some(hash),
             thumbnail_hash: Some(thumb_hash),
             is_elevated: false,
+            streamed_from: None,
         };
         let entry = item_to_window_entry(&item, &icons, Some(PeerId::from_bytes([1u8; 32])));
         assert!(entry.has_icon);
@@ -2750,6 +2758,7 @@ mod tests {
                 icon_hash: None,
                 thumbnail_hash: None,
                 is_elevated: false,
+                streamed_from: None,
             })
             .collect();
         let (start, slice, rel) = slice_overlay_window(&items, 0, OVERLAY_MAX_VISIBLE);

@@ -5,6 +5,7 @@ export struct WindowEntry {
     title: string,
     peer-name: string,
     is-local: bool,
+    streamed-from: string,
     initial: string,
     uipi-protected: bool,
     icon: image,
@@ -91,7 +92,7 @@ component Win11WindowCard inherits Rectangle {
                 }
             }
 
-            if !root.entry.is-local: Rectangle {
+            if !root.entry.is-local || root.entry.streamed-from != "": Rectangle {
                 height: 16px;
                 min-width: 36px;
                 y: (parent.height - self.height) / 2;
@@ -104,7 +105,7 @@ component Win11WindowCard inherits Rectangle {
                     padding-left: 4px;
                     padding-right: 4px;
                     Text {
-                        text: root.entry.peer-name;
+                        text: root.entry.streamed-from != "" ? "From " + root.entry.streamed-from : root.entry.peer-name;
                         color: #9de5e8;
                         font-size: 8px;
                         font-weight: 700;
@@ -113,7 +114,7 @@ component Win11WindowCard inherits Rectangle {
                 }
             }
 
-            if root.entry.is-local: Text {
+            if root.entry.is-local && root.entry.streamed-from == "": Text {
                 text: "This PC";
                 color: Theme.dark-ink-muted;
                 font-size: 9px;

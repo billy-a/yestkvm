@@ -275,9 +275,9 @@ impl VddState {
             Self::DriverDisabledOrError => {
                 "Driver present but not running. Install again or check Device Manager."
             }
-            Self::Detached => "Ready. Turn it on to send apps to the other PC.",
+            Self::Detached => "Ready. It turns on when you send an app to the other PC.",
             Self::DuplicatedOnPrimary => {
-                "Only mirroring your screen. Turn it on to send apps to the other PC."
+                "Only mirroring your screen. This changes when you send an app to the other PC."
             }
             Self::ExtendedActive => {
                 "On. Drag an app to the edge next to the other PC to use it there."

@@ -50,6 +50,7 @@ pub struct SessionCoordinator {
     /// The cursor went back to the peer, which has not confirmed it yet. Until then it may still
     /// be sending movement meant for the time it was here.
     returned_cursor: bool,
+    ended_by_peer: bool,
     entered_at: Option<Instant>,
     last_input_activity: Instant,
     return_grace: Duration,
@@ -172,6 +173,7 @@ impl SessionCoordinator {
             cursor_locked: false,
             remote_controlling_us: false,
             returned_cursor: false,
+            ended_by_peer: false,
             entered_at: None,
             last_input_activity: Instant::now(),
             return_grace: Duration::from_millis(120),
@@ -908,6 +910,16 @@ impl SessionCoordinator {
         self.dpi_scaler.set_scales(remote_dpi, local_dpi);
     }
 
+    /// True when the user disconnected on the other PC. Call it once the session is over: it also
+    /// looks through events that arrived before the connection closed but were never handled.
+    pub fn ended_by_peer(&mut self) -> bool {
+        while let Ok(event) = self.session.events().try_recv() {
+            self.ended_by_peer |=
+                matches!(event, SessionEvent::Control(ControlMessage::SessionEnd));
+        }
+        self.ended_by_peer
+    }
+
     /// Processes one outbound or inbound event, returning `Ok(Some(reason))` upon disconnect.
     pub async fn step(&mut self) -> Result<Option<String>, String> {
         tokio::select! {
@@ -1357,6 +1369,7 @@ impl SessionCoordinator {
             | ControlMessage::DirectLinkAnswer { .. }
             | ControlMessage::DirectLinkTeardown
             | ControlMessage::SessionEnd) => {
+                self.ended_by_peer |= msg == ControlMessage::SessionEnd;
                 if let Some(tx) = &self.p2p_ev_tx {
                     let _ = tx.try_send(msg);
                 }

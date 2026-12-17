@@ -1344,3 +1344,27 @@ async fn a_disconnect_by_the_user_reaches_the_other_pc() {
     );
     coord_a.close_session();
 }
+
+#[tokio::test]
+async fn a_disconnect_still_counts_when_the_connection_closes_first() {
+    let (coord_a, _wm_a, mut coord_b, _wm_b) = linked_pair().await;
+    assert!(!coord_b.ended_by_peer());
+
+    // PC B is busy and handles nothing until the connection is already gone.
+    coord_a
+        .send_control_message(kvm_proto::ControlMessage::SessionEnd)
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    coord_a.close_session();
+    tokio::time::sleep(Duration::from_millis(250)).await;
+
+    assert!(coord_b.ended_by_peer());
+}
+
+#[tokio::test]
+async fn a_lost_connection_is_not_a_disconnect_by_the_user() {
+    let (coord_a, _wm_a, mut coord_b, _wm_b) = linked_pair().await;
+    coord_a.close_session();
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert!(!coord_b.ended_by_peer());
+}

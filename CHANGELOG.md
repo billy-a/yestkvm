@@ -2,6 +2,18 @@
 
 Release notes are taken from the section that matches the tag, so add one before tagging.
 
+## [0.1.0-beta.3]
+
+Use beta.3 on both PCs. An older version on either one still reconnects after you click Disconnect.
+
+### Fixed
+- **Disconnect holds when the other PC is busy.** The other PC could see the closed connection before the message that
+  you disconnected, and reconnect.
+- **Disconnect also stops a reconnect that is already counting down.**
+- **An app you send no longer stays open on its own PC.** The virtual monitor now turns on when you send an app. Before,
+  you had to turn it on in Settings first. It still needs the driver.
+- **Alt+Tab shows where a streamed window comes from**, such as *From BIL-TUF*, instead of *This PC*.
+
 ## [0.1.0-beta.2]
 
 Use the same version on both PCs. A PC on beta.1 disconnects when it receives a cursor from beta.2.

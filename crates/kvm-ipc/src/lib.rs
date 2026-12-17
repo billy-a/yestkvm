@@ -41,6 +41,9 @@ pub struct OverlayWindowItem {
     #[serde(default)]
     pub thumbnail_hash: Option<[u8; 32]>,
     pub is_elevated: bool,
+    /// Name of the PC that runs the app, when this window only shows its stream.
+    #[serde(default)]
+    pub streamed_from: Option<String>,
 }
 
 impl From<&WindowInfo> for OverlayWindowItem {
@@ -54,7 +57,22 @@ impl From<&WindowInfo> for OverlayWindowItem {
             icon_hash: info.icon_hash,
             thumbnail_hash: info.thumbnail_hash,
             is_elevated: info.is_elevated,
+            streamed_from: None,
         }
+    }
+}
+
+/// Fills in which PC each streamed window comes from. `streamed` lists windows of `local`.
+pub fn mark_streamed(
+    items: &mut [OverlayWindowItem],
+    local: PeerId,
+    streamed: &[(WindowId, String)],
+) {
+    for item in items.iter_mut().filter(|i| i.peer_id == local) {
+        item.streamed_from = streamed
+            .iter()
+            .find(|(id, _)| *id == item.window_id)
+            .map(|(_, pc)| pc.clone());
     }
 }
 
@@ -242,6 +260,8 @@ pub struct SetupStateSnapshot {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum IpcRequest {
     Ping,
+    /// Windows on this PC that show an app of the other PC.
+    ListStreamedWindows,
     GetStatus,
     GetConfig,
     GetSetupState,
@@ -343,6 +363,11 @@ pub enum IpcResponse {
     Config(DaemonConfigSummary),
     SetupState(Box<SetupStateSnapshot>),
     Windows(Vec<WindowInfo>),
+    /// Each window with the name of the PC that runs the app.
+    StreamedWindows {
+        local_peer_id: PeerId,
+        windows: Vec<(WindowId, String)>,
+    },
     FocusOutcome(FocusOutcome),
     Peers(Vec<PeerSummary>),
     Monitors {

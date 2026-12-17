@@ -919,6 +919,7 @@ struct IpcSnapshotState {
     connected_peer_name: Option<String>,
     active_peer: Option<PeerId>,
     windows: Vec<WindowInfo>,
+    streamed_windows: Vec<(WindowId, String)>,
     monitors: Vec<PeerMonitorItem>,
     links: Vec<MonitorLink>,
     discovered_peers: Vec<DiscoveredPeerItem>,
@@ -941,6 +942,7 @@ struct IpcSnapshotState {
     active_streams: Vec<ActiveStreamIpcItem>,
     vdd_state: VddState,
     display_outputs: Vec<DisplayOutputInfo>,
+    virtual_monitor_starting: bool,
     /// Peer whose extended display should come back after an unexpected drop.
     resume_extend_peer: Option<PeerId>,
     cmd_tx: Option<mpsc::Sender<DaemonCommand>>,
@@ -969,6 +971,7 @@ impl IpcSnapshotState {
             connected_peer_name: None,
             active_peer: None,
             windows: Vec::new(),
+            streamed_windows: Vec::new(),
             monitors: Vec::new(),
             links: Vec::new(),
             discovered_peers: Vec::new(),
@@ -991,10 +994,18 @@ impl IpcSnapshotState {
             active_streams: Vec::new(),
             vdd_state,
             display_outputs,
+            virtual_monitor_starting: false,
             resume_extend_peer: None,
             cmd_tx: None,
             standby_tx: None,
         }
+    }
+
+    /// Where to reconnect after a lost connection.
+    fn reconnect_target(&self) -> Option<SocketAddr> {
+        (!self.user_disconnected)
+            .then_some(self.last_connected_addr)
+            .flatten()
     }
 
     /// After a disconnect by the user, on either PC: no reconnecting until someone asks for it.
@@ -1299,6 +1310,10 @@ fn spawn_local_ipc_server(
                                         let mut guard =
                                             state_ref.lock().expect("ipc snapshot mutex");
                                         guard.stay_disconnected();
+                                        if guard.cmd_tx.is_none() {
+                                            guard.connection_status =
+                                                "Ready. Pick a PC or accept a connection.".into();
+                                        }
                                         guard.cmd_tx.clone()
                                     };
                                     if let Some(tx) = cmd_tx {
@@ -1781,6 +1796,16 @@ fn spawn_local_ipc_server(
                                             message: "shutting down".into(),
                                         })
                                         .await;
+                                }
+                                Ok(IpcRequest::ListStreamedWindows) => {
+                                    let resp = {
+                                        let guard = state_ref.lock().expect("ipc snapshot mutex");
+                                        IpcResponse::StreamedWindows {
+                                            local_peer_id: guard.local_peer_id,
+                                            windows: guard.streamed_windows.clone(),
+                                        }
+                                    };
+                                    let _ = conn.send(&resp).await;
                                 }
                                 Ok(IpcRequest::ListWindows { filter }) => {
                                     let (
@@ -2359,12 +2384,13 @@ async fn async_main(args: DaemonArgs, shutdown_flag: Arc<AtomicBool>, shutdown: 
             if shutdown_flag.load(Ordering::Acquire) {
                 break;
             }
-            let reconnect_target = {
-                let guard = ipc_state.lock().expect("ipc snapshot mutex");
-                (!guard.user_disconnected)
-                    .then_some(guard.last_connected_addr)
-                    .flatten()
+            let wanted_peer = || {
+                ipc_state
+                    .lock()
+                    .expect("ipc snapshot mutex")
+                    .reconnect_target()
             };
+            let reconnect_target = wanted_peer();
             if let Some(addr) = reconnect_target {
                 if next_reconnect_at.is_none() {
                     next_reconnect_at = Some(tokio::time::Instant::now() + reconnect_backoff);
@@ -2443,7 +2469,8 @@ async fn async_main(args: DaemonArgs, shutdown_flag: Arc<AtomicBool>, shutdown: 
                         }
                     } => {
                         next_reconnect_at = None;
-                        if let Some(target_addr) = reconnect_target {
+                        // The user may have clicked Disconnect during the countdown or the attempt.
+                        if let Some(target_addr) = wanted_peer() {
                             let udp_bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
                             let store_reconn = Arc::clone(&store);
                             let policy = PeerAuthPolicy::TofuPairing(Arc::new(move |_, remote_pub| {
@@ -2466,7 +2493,7 @@ async fn async_main(args: DaemonArgs, shutdown_flag: Arc<AtomicBool>, shutdown: 
                             {
                                 Ok(Ok(sess)) => {
                                     reconnect_backoff = Duration::from_secs(2);
-                                    Some(sess)
+                                    wanted_peer().map(|_| sess)
                                 }
                                 Ok(Err(_)) | Err(_) => {
                                     reconnect_backoff =
@@ -2826,6 +2853,7 @@ fn sync_ipc_snapshot(
         guard.config.window_streaming_enabled = coordinator.is_window_streaming_enabled();
         guard.config.drag_to_stream_enabled = coordinator.is_drag_to_stream_enabled();
         guard.active_streams = active_streams;
+        guard.streamed_windows = coordinator.switcher().streamed_windows();
         guard.windows = coordinator
             .switcher()
             .aggregator()
@@ -3022,6 +3050,49 @@ async fn turn_on_virtual_display(state: &Arc<Mutex<IpcSnapshotState>>) -> Result
     Ok("Ready. Drag an app to the edge next to the other PC to use it there.".into())
 }
 
+/// Called when an app is sent to the peer. Without a virtual monitor the app would stay on this
+/// screen too, and come to the front on every click in its stream.
+fn turn_on_virtual_display_for_sent_app(
+    state: &Arc<Mutex<IpcSnapshotState>>,
+    coordinator: &SessionCoordinator,
+) {
+    if !coordinator.virtual_rects().is_empty()
+        || std::mem::replace(
+            &mut state
+                .lock()
+                .expect("ipc snapshot mutex")
+                .virtual_monitor_starting,
+            true,
+        )
+    {
+        return;
+    }
+    let state = Arc::clone(state);
+    tokio::spawn(async move {
+        let installed = tokio::task::spawn_blocking(vdd_state)
+            .await
+            .is_ok_and(|s| matches!(s, VddState::Detached | VddState::DuplicatedOnPrimary));
+        let error = if installed {
+            turn_on_virtual_display(&state).await.err()
+        } else {
+            None
+        };
+        let connected = {
+            let mut guard = state.lock().expect("ipc snapshot mutex");
+            guard.virtual_monitor_starting = false;
+            if let Some(err) = error {
+                tracing::warn!(%err, "could not turn on the virtual monitor for a sent app");
+                guard.last_error = Some(err);
+            }
+            guard.cmd_tx.is_some()
+        };
+        if !connected {
+            release_virtual_display().await;
+        }
+        refresh_display_state(&state).await;
+    });
+}
+
 /// Explicit Detach: bring the apps back first, then remove the monitor.
 async fn stop_and_detach(state: &Arc<Mutex<IpcSnapshotState>>) -> Result<String, String> {
     let cmd_tx = {
@@ -3142,6 +3213,8 @@ struct ActiveVideoStreams {
     parked: HashMap<WindowId, ParkedWindow>,
     /// Windows on the virtual monitor that must not be offered again until they leave it.
     not_offered: HashSet<WindowId>,
+    /// Streamed apps Windows did not let us move, such as elevated ones.
+    not_movable: HashSet<WindowId>,
     receivers: HashMap<u64, WindowStreamReceiverHandle>,
     closing: Vec<std::thread::JoinHandle<()>>,
     /// Hash of the app icon each viewer shows.
@@ -3185,6 +3258,7 @@ impl ActiveVideoStreams {
             inbound_extended_ids: HashSet::new(),
             parked: HashMap::new(),
             not_offered: HashSet::new(),
+            not_movable: HashSet::new(),
             receivers: HashMap::new(),
             closing: Vec::new(),
             viewer_icons: HashMap::new(),
@@ -3323,6 +3397,22 @@ impl ActiveVideoStreams {
             .count()
     }
 
+    /// Apps shown on the peer that are still on this screen, because the virtual monitor was not on
+    /// yet when they were sent.
+    fn sent_but_still_visible(&mut self) -> Vec<WindowId> {
+        let sent: HashSet<WindowId> = self
+            .senders
+            .values()
+            .map(|s| s.stats())
+            .filter(|s| !s.is_display)
+            .map(|s| s.window_id)
+            .collect();
+        self.not_movable.retain(|id| sent.contains(id));
+        sent.into_iter()
+            .filter(|id| !self.parked.contains_key(id) && !self.not_movable.contains(id))
+            .collect()
+    }
+
     /// Keeps apps on the virtual monitor and their windows on the peer in step: an app that shows
     /// up there is streamed, one that leaves is not, and one whose stream ended (closed on the
     /// peer, refused, failed) comes back to this screen.
@@ -3352,6 +3442,14 @@ impl ActiveVideoStreams {
                 } else {
                     self.stop_window(id, coordinator);
                     self.parked.remove(&id);
+                }
+            }
+        }
+        if !dragging && !rects.is_empty() {
+            for id in self.sent_but_still_visible() {
+                self.park(id, coordinator);
+                if !self.parked.contains_key(&id) {
+                    self.not_movable.insert(id);
                 }
             }
         }
@@ -3533,7 +3631,7 @@ impl ActiveVideoStreams {
                 coordinator.switcher().find_local_window(window_id)
             })
             .ok_or_else(|| "Selected window was closed or is no longer available.".to_string())?;
-        if info.app_name.eq_ignore_ascii_case("yestkvm") && info.title.contains("Yest KVM") {
+        if is_own_window(&info.app_name, &info.title) {
             return Err("Skipping self Yest KVM control window.".into());
         }
         if coordinator
@@ -4591,11 +4689,6 @@ async fn run_active_session(
                         }
                     }
                     ControlMessage::SessionEnd => {
-                        tracing::info!("disconnected by the user on the other PC");
-                        ipc_state
-                            .lock()
-                            .expect("ipc snapshot mutex")
-                            .stay_disconnected();
                         coordinator.close_session();
                         break;
                     }
@@ -4813,6 +4906,9 @@ async fn run_active_session(
                             StreamSpawnMode::NormalWindow,
                             &mut coordinator,
                         );
+                        if res.is_ok() {
+                            turn_on_virtual_display_for_sent_app(ipc_state, &coordinator);
+                        }
                         let _ = reply.send(res);
                     }
                     DaemonCommand::StartDisplayStream { monitor_id, reply } => {
@@ -4864,7 +4960,7 @@ async fn run_active_session(
                 // Dragged again while already shown on the peer: reopen it at the cursor.
                 video_streams.stop_window(drag_wid, &mut coordinator);
                 video_streams.park(drag_wid, &coordinator);
-                if let Err(err) = video_streams.start_outbound_window(
+                match video_streams.start_outbound_window(
                     drag_wid,
                     StreamSpawnMode::DragAtCursor {
                         cursor_x: cx,
@@ -4872,7 +4968,10 @@ async fn run_active_session(
                     },
                     &mut coordinator,
                 ) {
-                    tracing::debug!(%err, ?drag_wid, "drag-to-edge stream trigger skipped");
+                    Ok(_) => turn_on_virtual_display_for_sent_app(ipc_state, &coordinator),
+                    Err(err) => {
+                        tracing::debug!(%err, ?drag_wid, "drag-to-edge stream trigger skipped");
+                    }
                 }
             }
             Ok(viewer) = viewer_return_rx.recv_async() => {
@@ -4983,6 +5082,15 @@ async fn run_active_session(
         }
     }
 
+    if coordinator.ended_by_peer() {
+        tracing::info!("disconnected by the user on the other PC");
+        ipc_state
+            .lock()
+            .expect("ipc snapshot mutex")
+            .stay_disconnected();
+        exit_reason = SessionExitReason::Disconnected;
+    }
+
     let _ = video_streams.stop_matching(None, &mut coordinator, true);
     let _ = video_streams.return_parked_windows(&mut coordinator);
     coordinator.clear_outbound_streams();
@@ -5003,6 +5111,7 @@ async fn run_active_session(
         guard.active_peer = None;
         guard.active_streams.clear();
         guard.windows.clear();
+        guard.streamed_windows.clear();
         guard.monitors.retain(|m| m.peer_id == local_peer_id);
         guard.diagnostics = DiagnosticsSnapshot::default();
         if matches!(exit_reason, SessionExitReason::Disconnected) {
@@ -5100,9 +5209,21 @@ fn handle_daemon_command(
     }
 }
 
+/// The app name is the exe file name, which may carry a version, such as `yestkvm-0.1.0-beta.3`.
+pub fn is_own_window(app_name: &str, title: &str) -> bool {
+    app_name.to_ascii_lowercase().starts_with("yestkvm") && title.contains("Yest KVM")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn own_window_is_recognised_when_the_exe_is_renamed() {
+        assert!(is_own_window("yestkvm", "Yest KVM"));
+        assert!(is_own_window("yestkvm-0.1.0-beta.3", "Yest KVM"));
+        assert!(!is_own_window("chrome", "Yest KVM on GitHub"));
+    }
 
     #[test]
     fn phase0_pipeline_smoke_test_passes() {
