@@ -902,13 +902,12 @@ impl SessionCoordinator {
         self.set_forwarding_active(true);
     }
 
-    /// An app streamed from here was picked on this PC, where it cannot be seen. Shows its window
-    /// on the peer and moves the mouse and keyboard there.
-    pub fn show_sent_app_on_peer(&mut self, stream_id: u64) {
-        self.switcher.cancel_overlay();
-        self.capture.set_overlay_active(false);
-        self.emit_overlay_event(OverlayIpcEvent::Hide);
-        self.hand_off_to_peer(ControlMessage::WindowStreamRaise { stream_id });
+    /// An app streamed from here was clicked on this PC, where it cannot be seen. Its window on the
+    /// peer comes to the front, or is minimized when it already is. The mouse stays where it is.
+    pub fn toggle_sent_app_on_peer(&self, stream_id: u64) {
+        let _ = self
+            .session
+            .send_control(ControlMessage::WindowStreamToggle { stream_id });
     }
 
     /// Whether the peer sent input to an app streamed from here within `within`.
@@ -1408,7 +1407,7 @@ impl SessionCoordinator {
             | ControlMessage::WindowStreamCursor { .. }
             | ControlMessage::WindowStreamKeyframeReq { .. }
             | ControlMessage::WindowStreamQuality { .. }
-            | ControlMessage::WindowStreamRaise { .. }) => {
+            | ControlMessage::WindowStreamToggle { .. }) => {
                 if let Some(tx) = &self.stream_ev_tx {
                     let _ = tx.try_send(msg);
                 }

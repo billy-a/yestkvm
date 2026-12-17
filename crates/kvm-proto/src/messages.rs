@@ -278,9 +278,10 @@ pub enum ControlMessage {
         fps: u8,
         bitrate_kbps: u32,
     },
-    /// Sent by the PC that runs a streamed app when someone picks the app there, for example from
-    /// its taskbar. The PC that shows the app restores its window and takes over the mouse.
-    WindowStreamRaise {
+    /// Sent by the PC that runs a streamed app when someone clicks the app there, for example on
+    /// its taskbar button. The PC that shows the app treats it like a click on the taskbar button
+    /// of its window: it comes to the front, or is minimized when it already is in front.
+    WindowStreamToggle {
         stream_id: u64,
     },
 }
@@ -291,7 +292,7 @@ impl ControlMessage {
         match self {
             Self::FocusWindowReq { .. }
             | Self::FocusWindowResp { .. }
-            | Self::WindowStreamRaise { .. }
+            | Self::WindowStreamToggle { .. }
             | Self::KeyEvent { .. }
             | Self::MouseButton { .. }
             | Self::MouseWheel { .. }

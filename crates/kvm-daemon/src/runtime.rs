@@ -3497,9 +3497,9 @@ impl ActiveVideoStreams {
         }
     }
 
-    /// An app shown on the peer that someone picks on this PC, from the taskbar or Windows
-    /// Alt+Tab, is brought up on the peer instead, since nothing of it can be seen here. A click on
-    /// the taskbar button of the active app minimizes it, so that counts too.
+    /// A click on the taskbar button of an app shown on the peer works on its window there, since
+    /// nothing of it can be seen here. Windows activates the app on the first click and minimizes
+    /// it on the next, so both count; the app itself is shown again to keep it streaming.
     fn follow_sent_app_picked_here(&mut self, coordinator: &mut SessionCoordinator) {
         const SETTLE: Duration = Duration::from_secs(2);
         const PEER_INPUT: Duration = Duration::from_millis(1500);
@@ -3518,11 +3518,8 @@ impl ActiveVideoStreams {
             .map(|(id, _)| *id)
             .collect();
         let newly_active = newly_active.filter(|id| settled.contains(id));
-        // Activating or minimizing it from the peer's window is not a pick made here.
-        if coordinator.peer_used_sent_app_within(PEER_INPUT)
-            || coordinator.is_forwarding_active()
-            || coordinator.is_remote_controlling_us()
-        {
+        // Activating or minimizing it from the peer's window is not a click made here.
+        if coordinator.peer_used_sent_app_within(PEER_INPUT) || coordinator.is_forwarding_active() {
             return;
         }
         let minimized = settled
@@ -3537,7 +3534,7 @@ impl ActiveVideoStreams {
             (!stats.is_display && stats.window_id == picked).then_some(*stream_id)
         });
         if let Some(stream_id) = stream_id {
-            coordinator.show_sent_app_on_peer(stream_id);
+            coordinator.toggle_sent_app_on_peer(stream_id);
         }
     }
 
@@ -4121,13 +4118,19 @@ impl ActiveVideoStreams {
                     receiver.set_cursor(cursor);
                 }
             }
-            ControlMessage::WindowStreamRaise { stream_id } => {
+            ControlMessage::WindowStreamToggle { stream_id } => {
                 if let Some(viewer) = self
                     .receivers
                     .get(&stream_id)
                     .and_then(WindowStreamReceiverHandle::viewer_window)
                 {
-                    let _ = coordinator.take_focus_from_peer(viewer, true);
+                    let in_front = coordinator.switcher().is_foreground_window(viewer)
+                        && !kvm_stream::is_minimized(viewer.0);
+                    if in_front {
+                        kvm_stream::minimize_window(viewer.0);
+                    } else {
+                        let _ = coordinator.switcher().focus_local(viewer, false);
+                    }
                 }
             }
             _ => {}

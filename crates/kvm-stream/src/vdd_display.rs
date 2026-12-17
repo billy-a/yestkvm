@@ -28,10 +28,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, EnumWindows, GWL_EXSTYLE, GWLP_USERDATA,
     GetClassNameW, GetMessageW, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect,
     IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible, IsZoomed, MSG, RegisterClassW,
-    SW_MAXIMIZE, SW_SHOWMAXIMIZED, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS,
-    SWP_NOACTIVATE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPlacement, SetWindowPos, ShowWindow,
-    ShowWindowAsync, TranslateMessage, WINDOW_EX_STYLE, WINDOWPLACEMENT, WM_DISPLAYCHANGE,
-    WNDCLASSW, WPF_ASYNCWINDOWPLACEMENT, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
+    SW_MAXIMIZE, SW_MINIMIZE, SW_SHOWMAXIMIZED, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE,
+    SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPlacement,
+    SetWindowPos, ShowWindow, ShowWindowAsync, TranslateMessage, WINDOW_EX_STYLE, WINDOWPLACEMENT,
+    WM_DISPLAYCHANGE, WNDCLASSW, WPF_ASYNCWINDOWPLACEMENT, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
 };
 use windows::core::{BOOL, PCWSTR, w};
 
@@ -691,6 +691,18 @@ pub fn unminimize_window(window: u64) -> bool {
     true
 }
 
+pub fn is_minimized(window: u64) -> bool {
+    // SAFETY: Read-only; false for a closed window.
+    unsafe { IsIconic(HWND(window as *mut std::ffi::c_void)).as_bool() }
+}
+
+pub fn minimize_window(window: u64) {
+    // SAFETY: Fails harmlessly for a closed window.
+    unsafe {
+        let _ = ShowWindow(HWND(window as *mut std::ffi::c_void), SW_MINIMIZE);
+    }
+}
+
 /// Moves `window` onto the virtual monitor at `rect` and returns where it was.
 pub fn park_window(window: u64, rect: ScreenRect) -> Result<SavedPlacement, String> {
     let _dpi = DpiAware::enter();
@@ -919,6 +931,21 @@ pub fn watch_display_changes() -> flume::Receiver<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "opens a real window; run alone: cargo test -p kvm-stream -- --ignored minimize_and_show"]
+    fn minimize_and_show_a_real_window() {
+        let (window, _thread) = crate::win_viewer::spawn_self_test_source_window().unwrap();
+        assert!(!is_minimized(window));
+        assert!(!unminimize_window(window), "nothing to do when it is shown");
+        minimize_window(window);
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(is_minimized(window));
+        assert!(unminimize_window(window));
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!is_minimized(window));
+        crate::win_viewer::close_hwnd(window);
+    }
 
     fn path(gdi: &str, friendly: &str, device: &str, active: bool) -> TargetPath {
         TargetPath {
