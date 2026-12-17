@@ -2,15 +2,16 @@
 
 Release notes are taken from the section that matches the tag, so add one before tagging.
 
-## [0.1.0-beta.8]
+## [0.1.0-beta.9]
 
-Use beta.8 on both PCs. It adds a message that older versions do not know. beta.7 was a test build only.
+Use beta.9 on both PCs. It adds a message that older versions do not know. beta.7 and beta.8 were test builds only.
 
 ### Fixed
 - **The taskbar button of a sent app works again.** An app sent to the other PC keeps its taskbar button on its own
-  PC. Clicking it now works on the app's window on the other PC, like a normal taskbar button: a minimized or hidden
-  window comes to the front, and the window in front is minimized. The mouse stays where it is. Before, the click only
-  activated the app on the hidden virtual monitor, so nothing showed up.
+  PC. Clicking it, or its window preview, now works on the app's window on the other PC the way Windows 11 does it: a
+  minimized window, or one behind other windows, comes to the front, and the window that is already active is
+  minimized. One click changes one window. Windows Alt+Tab and Win+M do not count, and the mouse stays where it is.
+  Before, the click only activated the app on the hidden virtual monitor, so nothing showed up.
 
 ## [0.1.0-beta.6]
 

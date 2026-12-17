@@ -25,13 +25,14 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, EnumWindows, GWL_EXSTYLE, GWLP_USERDATA,
-    GetClassNameW, GetMessageW, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect,
-    IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible, IsZoomed, MSG, RegisterClassW,
-    SW_MAXIMIZE, SW_MINIMIZE, SW_SHOWMAXIMIZED, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE,
-    SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPlacement,
-    SetWindowPos, ShowWindow, ShowWindowAsync, TranslateMessage, WINDOW_EX_STYLE, WINDOWPLACEMENT,
-    WM_DISPLAYCHANGE, WNDCLASSW, WPF_ASYNCWINDOWPLACEMENT, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, EnumWindows, GA_ROOT, GWL_EXSTYLE,
+    GWLP_USERDATA, GetAncestor, GetClassNameW, GetCursorPos, GetMessageW, GetWindowLongPtrW,
+    GetWindowPlacement, GetWindowRect, IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible,
+    IsZoomed, MSG, RegisterClassW, SW_MAXIMIZE, SW_MINIMIZE, SW_SHOWMAXIMIZED, SW_SHOWMINNOACTIVE,
+    SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowLongPtrW,
+    SetWindowPlacement, SetWindowPos, ShowWindow, ShowWindowAsync, TranslateMessage,
+    WINDOW_EX_STYLE, WINDOWPLACEMENT, WM_DISPLAYCHANGE, WNDCLASSW, WPF_ASYNCWINDOWPLACEMENT,
+    WS_EX_TOOLWINDOW, WS_OVERLAPPED, WindowFromPoint,
 };
 use windows::core::{BOOL, PCWSTR, w};
 
@@ -689,6 +690,27 @@ pub fn unminimize_window(window: u64) -> bool {
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
     }
     true
+}
+
+/// Whether the cursor is on the Windows taskbar or one of its window previews.
+pub fn cursor_on_taskbar() -> bool {
+    let mut pos = POINT::default();
+    // SAFETY: Read-only queries on whatever window is under the cursor.
+    unsafe {
+        if GetCursorPos(&raw mut pos).is_err() {
+            return false;
+        }
+        let root = GetAncestor(WindowFromPoint(pos), GA_ROOT);
+        let mut class = [0u16; 64];
+        let len = GetClassNameW(root, &mut class).max(0) as usize;
+        matches!(
+            String::from_utf16_lossy(&class[..len]).as_str(),
+            "Shell_TrayWnd"
+                | "Shell_SecondaryTrayWnd"
+                | "TaskListThumbnailWnd"
+                | "XamlExplorerHostIslandWindow"
+        )
+    }
 }
 
 pub fn is_minimized(window: u64) -> bool {

@@ -3229,6 +3229,8 @@ struct ActiveVideoStreams {
     not_movable: HashSet<WindowId>,
     /// The app on the virtual monitor that was active at the last check.
     active_parked: Option<WindowId>,
+    /// When a taskbar click on an app shown on the peer was last passed on.
+    last_taskbar_toggle: Option<Instant>,
     receivers: HashMap<u64, WindowStreamReceiverHandle>,
     closing: Vec<std::thread::JoinHandle<()>>,
     /// Hash of the app icon each viewer shows.
@@ -3274,6 +3276,7 @@ impl ActiveVideoStreams {
             not_offered: HashSet::new(),
             not_movable: HashSet::new(),
             active_parked: None,
+            last_taskbar_toggle: None,
             receivers: HashMap::new(),
             closing: Vec::new(),
             viewer_icons: HashMap::new(),
@@ -3503,6 +3506,7 @@ impl ActiveVideoStreams {
     fn follow_sent_app_picked_here(&mut self, coordinator: &mut SessionCoordinator) {
         const SETTLE: Duration = Duration::from_secs(2);
         const PEER_INPUT: Duration = Duration::from_millis(1500);
+        const ONE_CLICK: Duration = Duration::from_secs(1);
         let active = self
             .parked
             .keys()
@@ -3525,10 +3529,19 @@ impl ActiveVideoStreams {
         let minimized = settled
             .iter()
             .copied()
-            .find(|id| kvm_stream::unminimize_window(id.0));
-        let Some(picked) = minimized.or(newly_active) else {
+            .find(|id| kvm_stream::is_minimized(id.0));
+        let Some(picked) = taskbar_click(
+            minimized,
+            newly_active,
+            kvm_stream::cursor_on_taskbar(),
+            self.last_taskbar_toggle
+                .is_some_and(|t| t.elapsed() < ONE_CLICK),
+        ) else {
             return;
         };
+        self.last_taskbar_toggle = Some(Instant::now());
+        // Keep it streaming.
+        kvm_stream::unminimize_window(picked.0);
         let stream_id = self.senders.iter().find_map(|(stream_id, s)| {
             let stats = s.stats();
             (!stats.is_display && stats.window_id == picked).then_some(*stream_id)
@@ -5319,6 +5332,22 @@ fn handle_daemon_command(
     }
 }
 
+/// Which app on the virtual monitor a click on its taskbar button was for, if any. The click
+/// minimizes the app when it was active and activates it otherwise. After a minimize Windows
+/// activates the next window by itself, which may be another such app, so one click is passed on
+/// at most once per `just_clicked` period, and only while the cursor is on the taskbar.
+fn taskbar_click(
+    minimized: Option<WindowId>,
+    newly_active: Option<WindowId>,
+    cursor_on_taskbar: bool,
+    just_clicked: bool,
+) -> Option<WindowId> {
+    if !cursor_on_taskbar || just_clicked {
+        return None;
+    }
+    minimized.or(newly_active)
+}
+
 /// The app name is the exe file name, which may carry a version, such as `yestkvm-0.1.0-beta.3`.
 pub fn is_own_window(app_name: &str, title: &str) -> bool {
     app_name.to_ascii_lowercase().starts_with("yestkvm") && title.contains("Yest KVM")
@@ -5331,6 +5360,20 @@ mod tests {
     #[test]
     fn own_window_is_recognised_when_the_exe_is_renamed() {
         assert!(is_own_window("yestkvm", "Yest KVM"));
+    }
+
+    #[test]
+    fn one_taskbar_click_toggles_one_app() {
+        let (orca, chrome) = (Some(WindowId(1)), Some(WindowId(2)));
+        // The active app was clicked: Windows minimized it.
+        assert_eq!(taskbar_click(orca, None, true, false), orca);
+        // Windows then activates the next app by itself while the cursor is still there.
+        assert_eq!(taskbar_click(None, chrome, true, true), None);
+        // A click on an app that was not active activates it.
+        assert_eq!(taskbar_click(None, orca, true, false), orca);
+        // Activated some other way, such as Windows Alt+Tab or Win+M.
+        assert_eq!(taskbar_click(None, orca, false, false), None);
+        assert_eq!(taskbar_click(orca, None, false, false), None);
         assert!(is_own_window("yestkvm-0.1.0-beta.3", "Yest KVM"));
         assert!(!is_own_window("chrome", "Yest KVM on GitHub"));
     }
