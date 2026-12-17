@@ -11,8 +11,10 @@ Use beta.11 on both PCs. Streams between beta.11 and an older version do not wor
   magenta and blue fringes, at any quality. Now, when part of the window stays the same for a moment, its exact
   pixels follow the video and are drawn over it, so still text looks like it does on the app's own PC. Parts that
   keep changing, such as video or scrolling, stay video. This needs the window on the other PC to show the app at its
-  own size; a resized or maximized viewer that scales the picture shows the video only. Windows 11 24H2 or newer on
-  the app's PC finds the still parts faster; older versions send them too but check more of the window each frame.
+  own size; a resized or maximized viewer that scales the picture shows the video only, and so does a quality preset
+  that makes the picture smaller than the app. Windows 11 24H2 or newer on the app's PC finds the still parts faster;
+  older versions send them too but check more of the window each frame. A big app that redraws all of its window all
+  the time may stay video.
 
 ## [0.1.0-beta.10]
 

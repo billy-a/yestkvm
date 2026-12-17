@@ -230,6 +230,29 @@ impl TileTracker {
         }
     }
 
+    /// Tiles marked changed without being looked at that have not been repainted for
+    /// [`STILL_FOR`]. What they show now is what they have shown since.
+    pub fn unknown_and_still(&self, now: Instant) -> Vec<u32> {
+        (0..self.grid.count())
+            .filter(|&i| {
+                self.pixels[i].is_none()
+                    && now.saturating_duration_since(self.changed_at[i]) >= STILL_FOR
+            })
+            .map(|i| i as u32)
+            .collect()
+    }
+
+    /// Takes in what [`Self::unknown_and_still`] tiles show, read after their last repaint, so
+    /// they can be sent.
+    pub fn settle(&mut self, tiles: &[u32], bgra: &[u8], region: (u32, u32, u32, u32)) {
+        for &tile in tiles {
+            let i = tile as usize;
+            if i < self.pixels.len() && self.pixels[i].is_none() {
+                self.pixels[i] = tile_pixels(bgra, region, self.grid.rect(tile));
+            }
+        }
+    }
+
     /// Tiles whose exact pixels the viewer has or is getting.
     pub fn exact_tiles(&self) -> Vec<u32> {
         (0..self.grid.count())
@@ -641,6 +664,15 @@ mod tests {
         tracker.forget(&[0], t0 + STILL_FOR);
         assert!(tracker.exact_tiles().is_empty());
         assert!(tracker.take_due(t0 + STILL_FOR * 3).is_empty());
+
+        // Once nothing repaints them, reading them once is enough to send them.
+        let quiet = t0 + STILL_FOR * 2;
+        assert!(tracker.unknown_and_still(quiet - Duration::from_millis(1)) == vec![1]);
+        assert_eq!(tracker.unknown_and_still(quiet), vec![0, 1]);
+        let whole = picture(256, 128, 2);
+        tracker.settle(&[0, 1], &whole, (0, 0, 256, 128));
+        assert!(tracker.unknown_and_still(quiet).is_empty());
+        assert_eq!(tracker.take_due(quiet).len(), 2);
     }
 
     #[test]

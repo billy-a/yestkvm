@@ -275,6 +275,10 @@ struct LiveQuality {
     bitrate_kbps: Arc<AtomicU32>,
 }
 
+/// Longest a look at repainted tiles may take before big repaints are no longer compared.
+#[cfg(target_os = "windows")]
+const LOOK_BUDGET: Duration = Duration::from_millis(6);
+
 #[cfg(target_os = "windows")]
 #[allow(clippy::too_many_arguments)]
 fn run_windows_capture_encode_loop(
@@ -347,10 +351,9 @@ fn run_windows_capture_encode_loop(
     let mut changed_tiles: Vec<crate::refine::TileStamp> = Vec::new();
     let mut refiner = crate::refine::Refiner::spawn(Arc::clone(&slot), Arc::clone(&stop))?;
     let mut last_recheck = Instant::now();
-    // Comparing tiles costs a readback per frame; a big window that repaints everything all the
-    // time can make that slow, and then refinement pauses for a while.
-    let mut slow_looks = 0u32;
-    let mut refine_paused_until: Option<Instant> = None;
+    // Comparing tiles costs a readback per frame. When that gets slow, big repaints count as
+    // changes without a look, and the tiles are read once they stop being repainted.
+    let mut slow_look = false;
 
     while !stop.load(Ordering::Acquire) {
         let iter_start = Instant::now();
@@ -429,8 +432,7 @@ fn run_windows_capture_encode_loop(
 
         // Tiles map to the window only while the video is the window cropped, not scaled.
         let now = Instant::now();
-        let refinable = crate::encode_source_size(src_w, src_h, enc_w, enc_h) == (enc_w, enc_h)
-            && refine_paused_until.is_none_or(|until| now >= until);
+        let refinable = crate::encode_source_size(src_w, src_h, enc_w, enc_h) == (enc_w, enc_h);
         let tiles = match &mut tracker {
             Some(t) if t.grid().width == enc_w && t.grid().height == enc_h => t,
             _ => {
@@ -444,35 +446,47 @@ fn run_windows_capture_encode_loop(
             // Windows reports what was repainted, which is often far more than what changed, so
             // repainted tiles are compared with what they showed before.
             let dirty = cap.take_dirty_regions();
-            let mut under = tiles.tiles_under(dirty.as_deref());
-            if last_recheck.elapsed() >= crate::refine::RECHECK_EVERY {
-                last_recheck = now;
-                under.extend(tiles.exact_tiles());
-                under.sort_unstable();
-                under.dedup();
-            }
-            let region = tiles.grid().bounds(under.iter().copied());
-            let seen = match region {
-                Some(region) if refinable => cap
-                    .read_bgra_region(&bgra_tex, region)
-                    .ok()
-                    .map(|bgra| (bgra, region)),
-                _ => None,
-            };
-            let stamps = match seen {
-                Some((bgra, region)) => tiles.observe(&under, &bgra, region, now),
-                None => tiles.forget(&tiles.tiles_under(None), now),
-            };
-            crate::refine::merge_stamps(&mut changed_tiles, &stamps);
-            slow_looks = if now.elapsed() > Duration::from_millis(6) {
-                slow_looks + 1
+            let repainted = tiles.tiles_under(dirty.as_deref());
+            let mut stamps = Vec::new();
+            if refinable {
+                let recheck = last_recheck.elapsed() >= crate::refine::RECHECK_EVERY;
+                let skip = slow_look && !recheck && repainted.len() * 2 >= tiles.grid().count();
+                let mut under = if skip {
+                    stamps = tiles.forget(&repainted, now);
+                    Vec::new()
+                } else {
+                    repainted
+                };
+                if recheck {
+                    last_recheck = now;
+                    under.extend(tiles.exact_tiles());
+                    under.sort_unstable();
+                    under.dedup();
+                }
+                // A frame can report no change at all, or only in the odd pixel the video cuts.
+                if let Some(region) = tiles.grid().bounds(under.iter().copied()) {
+                    let look = Instant::now();
+                    match cap.read_bgra_region(&bgra_tex, region) {
+                        Ok(bgra) => {
+                            stamps.extend(tiles.observe(&under, &bgra, region, now));
+                            if !skip {
+                                slow_look = look.elapsed() > LOOK_BUDGET;
+                            }
+                        }
+                        Err(_) => stamps = tiles.forget(&tiles.tiles_under(None), now),
+                    }
+                }
             } else {
-                0
-            };
-            if slow_looks >= 30 {
-                slow_looks = 0;
-                refine_paused_until = Some(now + Duration::from_secs(10));
-                tracing::info!("finding still parts of the window is slow; pausing it for 10 s");
+                stamps = tiles.forget(&tiles.tiles_under(None), now);
+            }
+            crate::refine::merge_stamps(&mut changed_tiles, &stamps);
+        }
+        if refinable {
+            let unknown = tiles.unknown_and_still(now);
+            if let Some(region) = tiles.grid().bounds(unknown.iter().copied())
+                && let Ok(bgra) = cap.read_bgra_region(&bgra_tex, region)
+            {
+                tiles.settle(&unknown, &bgra, region);
             }
         }
 
@@ -1206,8 +1220,28 @@ mod live_quality_tests {
         });
     }
 
+    /// The window as it is now: drains frames the capture pool held on to.
+    fn current_pixels(
+        cap: &mut crate::win_capture::WgcWindowCapture,
+        tries: u32,
+    ) -> (Vec<u8>, u32, u32) {
+        let mut latest = None;
+        for _ in 0..tries {
+            if let Some(frame) = cap
+                .wait_and_acquire_frame(Duration::from_millis(50))
+                .unwrap()
+            {
+                latest = Some(frame);
+            }
+        }
+        let (tex, w, h) = latest.expect("no frame of the source window");
+        (cap.read_bgra_region(&tex, (0, 0, w, h)).unwrap(), w, h)
+    }
+
     /// Still text has to reach the viewer pixel for pixel while other parts keep moving.
-    /// Needs a desktop and a GPU: `cargo test -p kvm-stream -- --ignored still_text`.
+    /// Needs a desktop and a GPU. Run it in release, since a debug build compares tiles too slowly
+    /// for this window, which repaints all of itself every frame:
+    /// `cargo test --release -p kvm-stream -- --ignored still_text`.
     #[test]
     #[ignore = "opens windows and uses the real encoder"]
     fn still_text_reaches_the_viewer_pixel_for_pixel() {
@@ -1263,66 +1297,59 @@ mod live_quality_tests {
             .unwrap();
             tokio::time::sleep(Duration::from_millis(3000)).await;
 
+            // Tiles that look the same in two captures of the window, taken before and after
+            // reading the viewer, did not change in between; the bar may have moved through others.
+            let before = current_pixels(&mut source_cap, 20);
             let shown = receiver.exact.composed();
-            // The capture pool still holds frames from when the window opened; drain it until
-            // the frames are current.
-            let mut window = None;
-            for _ in 0..20 {
-                if let Some(frame) = source_cap
-                    .wait_and_acquire_frame(Duration::from_millis(50))
-                    .unwrap()
-                {
-                    window = Some(frame);
-                }
-            }
+            let after = current_pixels(&mut source_cap, 6);
             sender.stop();
             receiver.stop();
             close_hwnd(hwnd);
             drop(source);
 
             let (w, h, exact, picture) = shown.expect("viewer did not show the video 1:1");
-            let (tex, src_w, src_h) = window.expect("no frame of the source window");
-            assert!(src_w >= w && src_h >= h, "{src_w}x{src_h} vs {w}x{h}");
-            let truth = source_cap.read_bgra_region(&tex, (0, 0, w, h)).unwrap();
+            let ((before, bw, bh), (after, _, _)) = (before, after);
+            assert!(bw >= w && bh >= h, "{bw}x{bh} vs {w}x{h}");
+            let window = (0, 0, bw, bh);
+            let viewer = (0, 0, w, h);
+            let bgr = |px: Vec<u8>| -> Vec<u8> {
+                px.chunks(4).flat_map(|p| [p[0], p[1], p[2]]).collect()
+            };
 
             let grid = crate::refine::TileGrid::new(w, h);
-            let bottom_row: Vec<_> = (0..grid.count() as u32)
-                .map(|i| grid.rect(i))
-                .filter(|r| r.1 + r.3 == h)
-                .collect();
-            for rect in &bottom_row {
-                assert!(
-                    exact.contains(rect),
-                    "still tile {rect:?} was not sent exactly"
-                );
-            }
-            // Tiles the bar crosses may have moved on since the viewer drew them, so only the
-            // bottom row, which never changes, is compared.
-            let stride = w as usize * 4;
-            for &(x, y, tw, th) in &bottom_row {
-                for row in y..y + th {
-                    let at = row as usize * stride + x as usize * 4;
-                    let len = tw as usize * 4;
-                    {
-                        assert_eq!(
-                            picture[at..at + len]
-                                .chunks(4)
-                                .map(|p| &p[..3])
-                                .collect::<Vec<_>>(),
-                            truth[at..at + len]
-                                .chunks(4)
-                                .map(|p| &p[..3])
-                                .collect::<Vec<_>>(),
-                            "tile at ({x}, {y}) row {row} differs from the window"
-                        );
-                    }
+            let mut text_tiles = 0;
+            let mut compared = 0;
+            for index in 0..grid.count() as u32 {
+                let rect = grid.rect(index);
+                let then = crate::refine::tile_pixels(&before, window, rect).unwrap();
+                let now = crate::refine::tile_pixels(&after, window, rect).unwrap();
+                if then != now {
+                    continue;
+                }
+                let colors: std::collections::HashSet<_> =
+                    then.chunks(4).map(|p| [p[0], p[1], p[2]]).collect();
+                let is_text = colors.len() >= 20;
+                if is_text {
+                    text_tiles += 1;
+                    assert!(
+                        exact.contains(&rect),
+                        "still text in {rect:?} was not sent exactly"
+                    );
+                }
+                if exact.contains(&rect) {
+                    compared += 1;
+                    let shown = crate::refine::tile_pixels(&picture, viewer, rect).unwrap();
+                    assert!(
+                        bgr(shown) == bgr(then),
+                        "tile {rect:?} differs from the window"
+                    );
                 }
             }
+            assert!(text_tiles >= 3, "only {text_tiles} still tiles with text");
             eprintln!(
-                "{w}x{h}: {} of {} tiles exact, bottom row {}",
+                "{w}x{h}: {} of {} tiles exact, {compared} compared, {text_tiles} with text",
                 exact.len(),
-                grid.count(),
-                bottom_row.len()
+                grid.count()
             );
         });
     }
