@@ -544,6 +544,8 @@ export component SettingsWindow inherits Window {
     in-out property <bool> unified-alt-tab: false;
     in-out property <bool> dpi-scaling-enabled: false;
     in-out property <bool> cursor-locked: false;
+    in-out property <bool> run-as-admin: false;
+    in property <bool> is-elevated: false;
     in-out property <int> mouse-sensitivity-pct: 100;
     in-out property <string> sensitivity-input-text: "100";
     in property <bool> p2p-local-supported: false;
@@ -620,6 +622,7 @@ export component SettingsWindow inherits Window {
     callback set-mouse-scale(bool, int);
     callback set-mouse-scale-text(bool, string);
     callback toggle-cursor-locked(bool);
+    callback toggle-run-as-admin(bool);
     callback toggle-direct-p2p(bool);
     callback scan-direct-link();
     callback set-window-streaming(bool, bool, string);
@@ -2015,6 +2018,52 @@ export component SettingsWindow inherits Window {
                                     toggled => {
                                         root.cursor-locked = !root.cursor-locked;
                                         root.toggle-cursor-locked(root.cursor-locked);
+                                    }
+                                }
+                            }
+
+                            Rectangle {
+                                height: 1px;
+                                background: Theme.border-subtle;
+                            }
+
+                            // Row 4: Run as administrator (Windows UIPI)
+                            HorizontalLayout {
+                                padding-left: 14px;
+                                padding-right: 14px;
+                                padding-top: 10px;
+                                padding-bottom: 10px;
+                                spacing: 12px;
+
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: 1px;
+                                    Text {
+                                        text: "Run as administrator";
+                                        color: Theme.ink-primary;
+                                        font-size: 13px;
+                                        font-weight: 500;
+                                    }
+                                    Text {
+                                        text: root.run-as-admin && root.is-elevated
+                                            ? "On. Admin windows such as Task Manager work too"
+                                            : root.is-elevated
+                                            ? "Stays on until Yest KVM restarts"
+                                            : root.run-as-admin
+                                            ? "Windows did not allow it. Restart Yest KVM to ask again"
+                                            : "Work with admin windows such as Task Manager. Windows asks at each start";
+                                        color: Theme.ink-secondary;
+                                        font-size: 11px;
+                                        overflow: elide;
+                                    }
+                                }
+
+                                WinToggle {
+                                    y: (parent.height - self.height) / 2;
+                                    checked: root.run-as-admin;
+                                    toggled => {
+                                        root.run-as-admin = !root.run-as-admin;
+                                        root.toggle-run-as-admin(root.run-as-admin);
                                     }
                                 }
                             }

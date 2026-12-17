@@ -2,6 +2,7 @@
 
 slint::include_modules!();
 
+mod elevation;
 mod tray;
 #[cfg(target_os = "windows")]
 mod win32_overlay;
@@ -1819,7 +1820,8 @@ fn style_settings_window_chrome(settings: &SettingsWindow) -> bool {
 }
 
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let (launched_elevated, after_pid) = elevation::take_launch_flags(&mut args);
     let start_minimized = match classify_launch_mode(&args) {
         LaunchMode::Version => {
             #[cfg(target_os = "windows")]
@@ -1888,6 +1890,22 @@ fn main() {
         )
         .try_init();
 
+    // Switching to administrator while running: let the old copy finish quitting first.
+    if let Some(pid) = after_pid {
+        elevation::wait_for_exit(pid, Duration::from_secs(20));
+    }
+    if !launched_elevated && elevation::run_as_admin_wanted() && !elevation::is_elevated() {
+        match elevation::relaunch_elevated(&args) {
+            elevation::Relaunch::Started => return,
+            elevation::Relaunch::Declined => {
+                tracing::warn!("administrator prompt declined; running without admin rights");
+            }
+            elevation::Relaunch::Failed(err) => {
+                tracing::warn!(%err, "could not restart as administrator");
+            }
+        }
+    }
+
     let mut existing_instance = try_activate_existing_instance(!start_minimized);
     if matches!(existing_instance.as_deref(), Some("headless")) {
         std::thread::sleep(Duration::from_millis(200));
@@ -1917,6 +1935,8 @@ fn main() {
         let buf = SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(&lrgba, lw, lh);
         settings.set_brand_logo(Image::from_rgba8(buf));
     }
+    settings.set_run_as_admin(elevation::run_as_admin_wanted());
+    settings.set_is_elevated(elevation::is_elevated());
     settings.window().on_close_requested({
         let weak_s = settings.as_weak();
         let vis = Arc::clone(&settings_visible);
@@ -2234,6 +2254,40 @@ fn main() {
         move |locked| {
             let _ = tx.send(UiCommand::SetCursorLocked(locked));
             let _ = tx.send(UiCommand::RefreshSetupState);
+        }
+    });
+
+    settings.on_toggle_run_as_admin({
+        let weak_s = settings.as_weak();
+        move |wanted| {
+            let saved = elevation::set_run_as_admin_wanted(wanted);
+            if let Err(err) = &saved {
+                tracing::warn!(%err, "could not save the administrator setting");
+            }
+            if !wanted || saved.is_err() || elevation::is_elevated() {
+                if let Some(s) = weak_s.upgrade() {
+                    s.set_run_as_admin(elevation::run_as_admin_wanted());
+                }
+                return;
+            }
+            let restart = [
+                "--settings".to_string(),
+                format!("{}{}", elevation::AFTER_PID_PREFIX, std::process::id()),
+            ];
+            match elevation::relaunch_elevated(&restart) {
+                elevation::Relaunch::Started => {
+                    let _ = slint::quit_event_loop();
+                }
+                outcome => {
+                    if let elevation::Relaunch::Failed(err) = &outcome {
+                        tracing::warn!(%err, "could not restart as administrator");
+                    }
+                    let _ = elevation::set_run_as_admin_wanted(false);
+                    if let Some(s) = weak_s.upgrade() {
+                        s.set_run_as_admin(false);
+                    }
+                }
+            }
         }
     });
 

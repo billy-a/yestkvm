@@ -19,6 +19,7 @@ kvm-ipc = { workspace = true }
 kvm-stream = { workspace = true }
 png = { workspace = true }
 raw-window-handle = { workspace = true }
+serde_json = { workspace = true }
 slint = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
@@ -30,6 +31,7 @@ windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
+    "Win32_Security",
     "Win32_System_Com",
     "Win32_System_Console",
     "Win32_System_DataExchange",

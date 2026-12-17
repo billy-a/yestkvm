@@ -2,6 +2,16 @@
 
 Release notes are taken from the section that matches the tag, so add one before tagging.
 
+## [0.1.0-beta.12]
+
+Only the PC that has admin windows needs beta.12; it works with beta.11 on the other PC.
+
+### Added
+- **Run as administrator** (Settings). Windows keeps a normal program from reading or sending input to admin windows
+  such as Task Manager, so the mouse and keyboard stopped working while one was in front. With this on, Yest KVM
+  restarts itself with admin rights through the usual Windows prompt, which comes up each time it starts. If you
+  decline, it keeps running without them.
+
 ## [0.1.0-beta.11]
 
 Use beta.11 on both PCs. Streams between beta.11 and an older version do not work.
