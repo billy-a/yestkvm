@@ -270,6 +270,14 @@ pub enum ControlMessage {
     },
     /// The user disconnected on the sending PC, so the receiver should not try to reconnect.
     SessionEnd,
+    /// Sent by the PC that shows a stream: the quality it wants. The sending PC applies it at once.
+    WindowStreamQuality {
+        stream_id: u64,
+        /// 0 keeps the window at its own size.
+        max_height: u32,
+        fps: u8,
+        bitrate_kbps: u32,
+    },
 }
 
 impl ControlMessage {
@@ -302,6 +310,7 @@ impl ControlMessage {
             | Self::MonitorLinkSync { .. }
             | Self::DirectLinkCapabilitySync { .. }
             | Self::WindowStreamOffer { .. }
+            | Self::WindowStreamQuality { .. }
             | Self::WindowStreamAnswer { .. } => ControlPriority::Normal,
             Self::IconChunk { .. } | Self::ClipboardOffer { .. } | Self::ClipboardChunk { .. } => {
                 ControlPriority::Bulk

@@ -1597,7 +1597,6 @@ fn spawn_local_ipc_server(
                                 }) => {
                                     let canonical_preset =
                                         StreamQualityPreset::from_str_lossy(&quality_preset)
-                                            .as_str()
                                             .to_string();
                                     let (cmd_tx, cfg) = {
                                         let mut guard =
@@ -2164,9 +2163,8 @@ async fn async_main(args: DaemonArgs, shutdown_flag: Arc<AtomicBool>, shutdown: 
     let local_addresses = detect_local_ipv4_addrs();
     let local_p2p_cap = probe_local_p2p_capability(&args.display_name);
     let local_stream_cap = probe_local_stream_capabilities();
-    let canonical_stream_preset = StreamQualityPreset::from_str_lossy(&prefs.stream_quality_preset)
-        .as_str()
-        .to_string();
+    let canonical_stream_preset =
+        StreamQualityPreset::from_str_lossy(&prefs.stream_quality_preset).to_string();
     let daemon_cfg = DaemonConfigSummary {
         display_name: args.display_name.clone(),
         listen_port: args.listen_port,
@@ -3050,6 +3048,20 @@ async fn turn_on_virtual_display(state: &Arc<Mutex<IpcSnapshotState>>) -> Result
     Ok("Ready. Drag an app to the edge next to the other PC to use it there.".into())
 }
 
+/// What the PC showing a stream asks the sending PC for.
+fn quality_message(stream_id: u64, quality: StreamQualityPreset) -> ControlMessage {
+    let max_height = match quality {
+        StreamQualityPreset::Custom { max_height, .. } => max_height,
+        preset => preset.max_dimensions().1,
+    };
+    ControlMessage::WindowStreamQuality {
+        stream_id,
+        max_height,
+        fps: quality.max_fps(),
+        bitrate_kbps: quality.bitrate_kbps(),
+    }
+}
+
 /// Called when an app is sent to the peer. Without a virtual monitor the app would stay on this
 /// screen too, and come to the front on every click in its stream.
 fn turn_on_virtual_display_for_sent_app(
@@ -3482,6 +3494,26 @@ impl ActiveVideoStreams {
         }
     }
 
+    /// Uses the quality the viewing PC asked for on one of our outbound streams.
+    fn apply_viewer_quality(&mut self, stream_id: u64, quality: StreamQualityPreset) -> bool {
+        if let Some(sender) = self.senders.get(&stream_id) {
+            sender.set_quality(quality);
+            true
+        } else if let Some(pending) = self.pending_outbound.get_mut(&stream_id) {
+            pending.preset = quality;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Tells the PCs sending us streams about a quality change made here.
+    fn send_quality_to_senders(&self, coordinator: &SessionCoordinator) {
+        for stream_id in self.receivers.keys() {
+            let _ = coordinator.send_control_message(quality_message(*stream_id, self.preset));
+        }
+    }
+
     /// Local viewer windows and the peer window each one shows.
     fn viewer_windows(&self) -> HashMap<WindowId, WindowId> {
         self.receivers
@@ -3903,6 +3935,8 @@ impl ActiveVideoStreams {
                         reason: None,
                         connect_port: None,
                     });
+                    let _ =
+                        coordinator.send_control_message(quality_message(stream_id, self.preset));
                     let remote_ip = self.remote_tcp_ip;
                     let async_tx = self.async_tx.clone();
                     tokio::spawn(async move {
@@ -3933,6 +3967,8 @@ impl ActiveVideoStreams {
                         reason: None,
                         connect_port: Some(port),
                     });
+                    let _ =
+                        coordinator.send_control_message(quality_message(stream_id, self.preset));
                 } else {
                     let _ = coordinator.send_control_message(ControlMessage::WindowStreamAnswer {
                         stream_id,
@@ -3942,6 +3978,17 @@ impl ActiveVideoStreams {
                         ),
                         connect_port: None,
                     });
+                }
+            }
+            ControlMessage::WindowStreamQuality {
+                stream_id,
+                max_height,
+                fps,
+                bitrate_kbps,
+            } => {
+                let quality = StreamQualityPreset::custom(max_height, u32::from(fps), bitrate_kbps);
+                if !self.apply_viewer_quality(stream_id, quality) {
+                    tracing::debug!(stream_id, "quality for a stream that is not ours");
                 }
             }
             ControlMessage::WindowStreamAnswer {
@@ -4885,7 +4932,10 @@ async fn run_active_session(
                     } => {
                         let preset = StreamQualityPreset::from_str_lossy(&quality_preset);
                         video_streams.enabled = enabled;
-                        video_streams.preset = preset;
+                        if video_streams.preset != preset {
+                            video_streams.preset = preset;
+                            video_streams.send_quality_to_senders(&coordinator);
+                        }
                         coordinator.set_window_streaming_flags(enabled, drag_to_stream);
                         if !enabled {
                             let _ = video_streams.stop_matching(None, &mut coordinator, true);
@@ -4894,7 +4944,7 @@ async fn run_active_session(
                             let mut guard = ipc_state.lock().expect("ipc snapshot mutex");
                             guard.config.window_streaming_enabled = enabled;
                             guard.config.drag_to_stream_enabled = drag_to_stream;
-                            guard.config.stream_quality_preset = preset.as_str().to_string();
+                            guard.config.stream_quality_preset = preset.to_string();
                             guard.active_streams = video_streams.ipc_items();
                             guard.config.clone()
                         };
@@ -5237,6 +5287,70 @@ mod tests {
         for ip in ips {
             assert!(ip.parse::<Ipv4Addr>().is_ok(), "expected IPv4, got {ip}");
         }
+    }
+
+    fn quality_test_streams() -> ActiveVideoStreams {
+        ActiveVideoStreams::new(
+            true,
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            true,
+            StreamQualityPreset::Balanced,
+            None,
+        )
+    }
+
+    #[test]
+    fn the_viewers_quality_survives_the_trip_to_the_sending_pc() {
+        for preset in [
+            StreamQualityPreset::Lite,
+            StreamQualityPreset::Balanced,
+            StreamQualityPreset::GameLowLatency,
+            StreamQualityPreset::from_str_lossy("custom native 120fps 40mbps"),
+            StreamQualityPreset::from_str_lossy("custom 1440p 30fps 8mbps"),
+        ] {
+            let ControlMessage::WindowStreamQuality {
+                max_height,
+                fps,
+                bitrate_kbps,
+                ..
+            } = quality_message(7, preset)
+            else {
+                panic!("not a quality message");
+            };
+            let got = StreamQualityPreset::custom(max_height, u32::from(fps), bitrate_kbps);
+            assert_eq!(got.max_dimensions(), preset.max_dimensions(), "{preset}");
+            assert_eq!(got.max_fps(), preset.max_fps(), "{preset}");
+            assert_eq!(got.bitrate_kbps(), preset.bitrate_kbps(), "{preset}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stream_not_started_yet_takes_the_viewers_quality() {
+        let mut streams = quality_test_streams();
+        let wanted = StreamQualityPreset::from_str_lossy("custom native 60fps 40mbps");
+        assert!(!streams.apply_viewer_quality(3, wanted));
+
+        streams.pending_outbound.insert(
+            3,
+            PendingOutboundOffer {
+                stream_id: 3,
+                target: StreamTarget::Window(WindowId(9)),
+                is_extended_virtual: false,
+                display_path: None,
+                title: String::new(),
+                app_name: String::new(),
+                enc_w: 1920,
+                enc_h: 1080,
+                preset: StreamQualityPreset::Balanced,
+                stream_key: [0; 32],
+                auth_token: [0; 32],
+                broker_registered: false,
+                answered: true,
+                pending_socket: None,
+            },
+        );
+        assert!(streams.apply_viewer_quality(3, wanted));
+        assert_eq!(streams.pending_outbound[&3].preset, wanted);
     }
 
     #[tokio::test]

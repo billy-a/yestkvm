@@ -2,6 +2,15 @@
 
 Release notes are taken from the section that matches the tag, so add one before tagging.
 
+## [0.1.0-beta.4]
+
+Use beta.4 on both PCs. The PC that shows a stream now tells the other PC which quality to send.
+
+### Added
+- **Custom stream quality.** Next to Lite, Balanced and Game there is Custom: resolution (720p, 1080p, 1440p or
+  native), 30, 60 or 120 fps, and a bitrate from 1 to 100 Mbps. Set it on the PC where you watch the app. A change
+  applies to streams that are already open, after a short pause.
+
 ## [0.1.0-beta.3]
 
 Use beta.3 on both PCs. An older version on either one still reconnects after you click Disconnect.

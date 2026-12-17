@@ -73,9 +73,11 @@ pub struct WindowStreamSenderHandle {
     is_display: bool,
     title: String,
     app_name: String,
-    bitrate_kbps: u32,
+    bitrate_kbps: Arc<AtomicU32>,
     stop: Arc<AtomicBool>,
     keyframe_requested: Arc<AtomicBool>,
+    /// A quality change the encode loop has not picked up yet.
+    next_quality: Arc<Mutex<Option<StreamQualityPreset>>>,
     slot: Arc<LatestFrameSlot>,
     stats: SharedStats,
     capture_thread: Option<std::thread::JoinHandle<()>>,
@@ -120,8 +122,12 @@ impl WindowStreamSenderHandle {
 
             let stop = Arc::new(AtomicBool::new(false));
             let keyframe_requested = Arc::new(AtomicBool::new(true));
+            let next_quality = Arc::new(Mutex::new(None));
+            let bitrate_shared = Arc::new(AtomicU32::new(bitrate_kbps));
             let slot = Arc::new(LatestFrameSlot::new());
             let stats = SharedStats::new(enc_w, enc_h, "H.264");
+            let quality_cap = Arc::clone(&next_quality);
+            let bitrate_cap = Arc::clone(&bitrate_shared);
 
             let stop_cap = Arc::clone(&stop);
             let kf_cap = Arc::clone(&keyframe_requested);
@@ -144,6 +150,10 @@ impl WindowStreamSenderHandle {
                         bitrate_kbps,
                         stop_cap.clone(),
                         kf_cap,
+                        LiveQuality {
+                            next: quality_cap,
+                            bitrate_kbps: bitrate_cap,
+                        },
                         slot_cap.clone(),
                         stats_cap,
                         init_tx,
@@ -192,9 +202,10 @@ impl WindowStreamSenderHandle {
                 is_display,
                 title,
                 app_name,
-                bitrate_kbps,
+                bitrate_kbps: bitrate_shared,
                 stop,
                 keyframe_requested,
+                next_quality,
                 slot,
                 stats,
                 capture_thread: Some(capture_thread),
@@ -205,6 +216,13 @@ impl WindowStreamSenderHandle {
 
     pub fn request_keyframe(&self) {
         self.keyframe_requested.store(true, Ordering::Release);
+    }
+
+    /// Changes resolution, frame rate and bitrate while the stream runs.
+    pub fn set_quality(&self, quality: StreamQualityPreset) {
+        if let Ok(mut next) = self.next_quality.lock() {
+            *next = Some(quality);
+        }
     }
 
     pub fn stats(&self) -> ActiveStreamStats {
@@ -223,7 +241,7 @@ impl WindowStreamSenderHandle {
             width: self.stats.width.load(Ordering::Acquire),
             height: self.stats.height.load(Ordering::Acquire),
             fps: self.stats.fps.load(Ordering::Acquire) as u16,
-            bitrate_kbps: self.bitrate_kbps,
+            bitrate_kbps: self.bitrate_kbps.load(Ordering::Acquire),
             frames_processed: self.stats.frames_processed.load(Ordering::Acquire),
             frames_dropped: self.stats.frames_dropped.load(Ordering::Acquire),
             codec_name,
@@ -250,6 +268,13 @@ impl Drop for WindowStreamSenderHandle {
     }
 }
 
+/// Lets the owner of a stream change its quality while the encode loop runs.
+#[cfg(target_os = "windows")]
+struct LiveQuality {
+    next: Arc<Mutex<Option<StreamQualityPreset>>>,
+    bitrate_kbps: Arc<AtomicU32>,
+}
+
 #[cfg(target_os = "windows")]
 #[allow(clippy::too_many_arguments)]
 fn run_windows_capture_encode_loop(
@@ -262,6 +287,7 @@ fn run_windows_capture_encode_loop(
     bitrate_kbps: u32,
     stop: Arc<AtomicBool>,
     keyframe_requested: Arc<AtomicBool>,
+    live: LiveQuality,
     slot: Arc<LatestFrameSlot>,
     stats: SharedStats,
     init_tx: std::sync::mpsc::SyncSender<Result<(), String>>,
@@ -304,7 +330,9 @@ fn run_windows_capture_encode_loop(
     }
     let _ = init_tx.send(Ok(()));
 
-    let interval = Duration::from_micros(1_000_000 / u64::from(target_fps.max(1)));
+    let (mut max_dims, mut target_fps, mut bitrate_kbps) = (max_dims, target_fps, bitrate_kbps);
+    let frame_interval = |fps: u32| Duration::from_micros(1_000_000 / u64::from(fps.max(1)));
+    let mut interval = frame_interval(target_fps);
     let (mut enc_w, mut enc_h) = (enc_w, enc_h);
     let mut resize_pending: Option<((u32, u32), Instant)> = None;
     let start = Instant::now();
@@ -336,6 +364,29 @@ fn run_windows_capture_encode_loop(
             }
         };
         last_encode_at = Instant::now();
+
+        let changed = live.next.lock().ok().and_then(|mut next| next.take());
+        if let Some(quality) = changed {
+            max_dims = quality.max_dimensions();
+            target_fps = u32::from(quality.max_fps());
+            bitrate_kbps = quality.bitrate_kbps();
+            interval = frame_interval(target_fps);
+            (enc_w, enc_h) = align_and_clamp_dimensions(src_w, src_h, max_dims.0, max_dims.1);
+            resize_pending = None;
+            encoder = MfH264Encoder::new(
+                enc_w,
+                enc_h,
+                target_fps,
+                bitrate_kbps,
+                d3d_mgr.as_ref(),
+                true,
+            )?;
+            encoder.force_keyframe();
+            live.bitrate_kbps.store(bitrate_kbps, Ordering::Release);
+            stats.width.store(enc_w, Ordering::Release);
+            stats.height.store(enc_h, Ordering::Release);
+            tracing::info!(%quality, enc_w, enc_h, "stream quality changed");
+        }
 
         // Follow resolution changes once the new size has settled, so a live window drag
         // does not rebuild the encoder on every frame.
@@ -973,5 +1024,72 @@ pub fn run_display_loopback_self_test(
             }
             Ok(report)
         })
+    }
+}
+
+#[cfg(all(test, target_os = "windows"))]
+mod live_quality_tests {
+    use super::*;
+
+    /// Needs a desktop and a GPU: `cargo test -p kvm-stream -- --ignored live_quality`.
+    #[test]
+    #[ignore = "opens a window and uses the real encoder"]
+    fn live_quality_change_keeps_the_stream_running() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (hwnd, source) = spawn_self_test_source_window().unwrap();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (tx, rx) = tokio::join!(TcpStream::connect(addr), listener.accept());
+            let (mut rx, _) = rx.unwrap();
+            tokio::spawn(async move {
+                let mut sink = tokio::io::sink();
+                let _ = tokio::io::copy(&mut rx, &mut sink).await;
+            });
+
+            let low = StreamQualityPreset::from_str_lossy("custom 360p 30fps 2mbps");
+            let sender = WindowStreamSenderHandle::start(
+                1,
+                StreamTarget::Window(WindowId(hwnd)),
+                "test".into(),
+                "test".into(),
+                1280,
+                720,
+                low,
+                [7; 32],
+                tx.unwrap(),
+                None,
+            )
+            .unwrap();
+            tokio::time::sleep(Duration::from_millis(800)).await;
+            let before = sender.stats();
+            assert!(before.height <= 360, "{}x{}", before.width, before.height);
+            assert_eq!(before.bitrate_kbps, 2_000);
+
+            sender.set_quality(StreamQualityPreset::from_str_lossy(
+                "custom native 60fps 30mbps",
+            ));
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            let switched = sender.stats();
+            tokio::time::sleep(Duration::from_millis(800)).await;
+            let after = sender.stats();
+            drop(sender);
+            close_hwnd(hwnd);
+            drop(source);
+
+            assert_eq!(switched.bitrate_kbps, 30_000);
+            assert!(
+                switched.height > before.height,
+                "{}x{} -> {}x{}",
+                before.width,
+                before.height,
+                switched.width,
+                switched.height
+            );
+            assert!(after.frames_processed > switched.frames_processed);
+        });
     }
 }

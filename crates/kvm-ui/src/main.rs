@@ -525,6 +525,24 @@ fn collect_missing_image_hashes(entries: &[OverlayWindowItem], cache: &UiCache) 
     missing
 }
 
+/// Shows a saved quality, such as `balanced` or `custom 1440p 60fps 30mbps`, in Settings.
+fn show_stream_quality(s: &SettingsWindow, saved: &str) {
+    let quality = kvm_stream::StreamQualityPreset::from_str_lossy(saved);
+    if let kvm_stream::StreamQualityPreset::Custom {
+        max_height,
+        fps,
+        bitrate_kbps,
+    } = quality
+    {
+        s.set_stream_quality_preset("custom".into());
+        s.set_custom_height(max_height as i32);
+        s.set_custom_fps(i32::from(fps));
+        s.set_custom_mbps((bitrate_kbps / 1000) as i32);
+    } else {
+        s.set_stream_quality_preset(quality.to_string().into());
+    }
+}
+
 fn info_to_window_entry(info: &WindowInfo) -> WindowEntry {
     item_to_window_entry(&OverlayWindowItem::from(info), &HashMap::new(), None)
 }
@@ -671,12 +689,7 @@ fn apply_setup_snapshot(
     s.set_p2p_status_text(snap.p2p_status_text.as_str().into());
     s.set_window_streaming_enabled(snap.window_streaming_enabled);
     s.set_drag_to_stream_enabled(snap.drag_to_stream_enabled);
-    let preset_ui = if snap.stream_quality_preset.is_empty() {
-        "balanced"
-    } else {
-        snap.stream_quality_preset.as_str()
-    };
-    s.set_stream_quality_preset(preset_ui.into());
+    show_stream_quality(s, &snap.stream_quality_preset);
     s.set_stream_capability_text(snap.stream_capability_text.as_str().into());
     s.set_stream_hw_encoder(snap.stream_hw_encoder);
     s.set_vdd_installed(snap.vdd_installed);
@@ -1269,9 +1282,7 @@ async fn send_ipc_command(
                             if let Some(s) = weak_s.upgrade() {
                                 s.set_window_streaming_enabled(cfg.window_streaming_enabled);
                                 s.set_drag_to_stream_enabled(cfg.drag_to_stream_enabled);
-                                s.set_stream_quality_preset(
-                                    cfg.stream_quality_preset.as_str().into(),
-                                );
+                                show_stream_quality(&s, &cfg.stream_quality_preset);
                                 s.set_banner_is_error(false);
                                 s.set_banner_message(
                                     if cfg.window_streaming_enabled {

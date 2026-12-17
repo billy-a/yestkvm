@@ -684,7 +684,9 @@ fn handle_stream_cli(mut args: std::vec::IntoIter<String>) -> i32 {
         }
         Some("on" | "off") => {
             let enable = sub.as_deref() == Some("on");
-            let requested_preset = args.next();
+            // A preset name, or a custom setting such as `custom 1440p 60fps 30mbps`.
+            let rest: Vec<String> = args.collect();
+            let requested_preset = (!rest.is_empty()).then(|| rest.join(" "));
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -698,7 +700,7 @@ fn handle_stream_cli(mut args: std::vec::IntoIter<String>) -> i32 {
                 };
             let preset = requested_preset
                 .as_deref()
-                .map(|s| StreamQualityPreset::from_str_lossy(s).as_str().to_string())
+                .map(|s| StreamQualityPreset::from_str_lossy(s).to_string())
                 .unwrap_or(current_preset);
             match rt.block_on(query_daemon(IpcRequest::SetWindowStreaming {
                 enabled: enable,

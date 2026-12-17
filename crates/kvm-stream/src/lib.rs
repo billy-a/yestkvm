@@ -42,24 +42,65 @@ pub enum StreamQualityPreset {
     #[default]
     Balanced,
     GameLowLatency,
+    /// Chosen by hand. `max_height` 0 keeps the window at its own size.
+    Custom {
+        max_height: u32,
+        fps: u8,
+        bitrate_kbps: u32,
+    },
 }
 
+/// Largest size sent at "native", the most hardware H.264 encoders accept.
+const NATIVE_MAX: (u32, u32) = (4096, 2304);
+
 impl StreamQualityPreset {
+    pub const FPS_RANGE: (u8, u8) = (15, 120);
+    pub const MBPS_RANGE: (u32, u32) = (1, 100);
+
+    /// Reads a preset name, or a custom setting such as `custom 1440p 60fps 30mbps`. Missing or
+    /// out of range parts fall back to 1080p, 60 fps and 20 Mbps, or to the nearest allowed value.
     pub fn from_str_lossy(raw: &str) -> Self {
-        match raw.trim().to_ascii_lowercase().as_str() {
+        let raw = raw.trim().to_ascii_lowercase();
+        let mut words = raw.split_whitespace();
+        match words.next().unwrap_or_default() {
             "lite" | "low" => Self::Lite,
             "game" | "game_low_latency" | "gamelowlatency" | "high" | "ultra" => {
                 Self::GameLowLatency
+            }
+            "custom" => {
+                let (mut max_height, mut fps, mut mbps) = (1080u32, 60u32, 20u32);
+                for word in words {
+                    if word == "native" {
+                        max_height = 0;
+                    } else if let Some(n) = word.strip_suffix("fps") {
+                        fps = n.parse().unwrap_or(fps);
+                    } else if let Some(n) = word.strip_suffix("mbps") {
+                        mbps = n.parse().unwrap_or(mbps);
+                    } else if let Some(n) = word.strip_suffix('p') {
+                        max_height = n.parse().unwrap_or(max_height);
+                    }
+                }
+                Self::custom(max_height, fps, mbps.saturating_mul(1000))
             }
             _ => Self::Balanced,
         }
     }
 
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Lite => "lite",
-            Self::Balanced => "balanced",
-            Self::GameLowLatency => "game",
+    /// A custom setting with every value kept in range.
+    pub fn custom(max_height: u32, fps: u32, bitrate_kbps: u32) -> Self {
+        let max_height = if max_height == 0 || max_height >= NATIVE_MAX.1 {
+            0
+        } else {
+            max_height.max(360)
+        };
+        let fps = fps.clamp(u32::from(Self::FPS_RANGE.0), u32::from(Self::FPS_RANGE.1)) as u8;
+        let mbps = bitrate_kbps
+            .div_ceil(1000)
+            .clamp(Self::MBPS_RANGE.0, Self::MBPS_RANGE.1);
+        Self::Custom {
+            max_height,
+            fps,
+            bitrate_kbps: mbps * 1000,
         }
     }
 
@@ -68,14 +109,15 @@ impl StreamQualityPreset {
             Self::Lite => "Lite 30fps",
             Self::Balanced => "Balanced 60fps",
             Self::GameLowLatency => "Game 60fps",
+            Self::Custom { .. } => "Custom",
         }
     }
 
     pub const fn max_fps(self) -> u8 {
         match self {
             Self::Lite => 30,
-            Self::Balanced => 60,
-            Self::GameLowLatency => 60,
+            Self::Balanced | Self::GameLowLatency => 60,
+            Self::Custom { fps, .. } => fps,
         }
     }
 
@@ -84,6 +126,7 @@ impl StreamQualityPreset {
             Self::Lite => 6_000,
             Self::Balanced => 12_000,
             Self::GameLowLatency => 20_000,
+            Self::Custom { bitrate_kbps, .. } => bitrate_kbps,
         }
     }
 
@@ -92,6 +135,31 @@ impl StreamQualityPreset {
             Self::Lite => (1280, 720),
             Self::Balanced => (1920, 1080),
             Self::GameLowLatency => (2560, 1440),
+            Self::Custom { max_height: 0, .. } => NATIVE_MAX,
+            Self::Custom { max_height, .. } => (max_height * 16 / 9, max_height),
+        }
+    }
+}
+
+impl std::fmt::Display for StreamQualityPreset {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match *self {
+            Self::Lite => f.write_str("lite"),
+            Self::Balanced => f.write_str("balanced"),
+            Self::GameLowLatency => f.write_str("game"),
+            Self::Custom {
+                max_height,
+                fps,
+                bitrate_kbps,
+            } => {
+                f.write_str("custom ")?;
+                if max_height == 0 {
+                    f.write_str("native")?;
+                } else {
+                    write!(f, "{max_height}p")?;
+                }
+                write!(f, " {fps}fps {}mbps", bitrate_kbps / 1000)
+            }
         }
     }
 }
@@ -442,6 +510,33 @@ pub fn contains_annexb_idr(data: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn custom_quality_reads_back_what_it_wrote() {
+        let q = StreamQualityPreset::from_str_lossy("custom 1440p 120fps 30mbps");
+        assert_eq!(q.to_string(), "custom 1440p 120fps 30mbps");
+        assert_eq!(q.max_dimensions(), (2560, 1440));
+        assert_eq!(q.max_fps(), 120);
+        assert_eq!(q.bitrate_kbps(), 30_000);
+        assert_eq!(StreamQualityPreset::from_str_lossy(&q.to_string()), q);
+
+        let native = StreamQualityPreset::from_str_lossy("custom native 60fps 50mbps");
+        assert_eq!(native.to_string(), "custom native 60fps 50mbps");
+        assert_eq!(native.max_dimensions(), (4096, 2304));
+    }
+
+    #[test]
+    fn presets_keep_their_names_and_custom_values_stay_in_range() {
+        for p in ["lite", "balanced", "game"] {
+            assert_eq!(StreamQualityPreset::from_str_lossy(p).to_string(), p);
+        }
+        let wild = StreamQualityPreset::from_str_lossy("custom 9999p 500fps 0mbps");
+        assert_eq!(wild.max_fps(), 120);
+        assert_eq!(wild.bitrate_kbps(), 1_000);
+        assert_eq!(wild.max_dimensions(), (4096, 2304));
+        let partial = StreamQualityPreset::from_str_lossy("custom");
+        assert_eq!(partial.to_string(), "custom 1080p 60fps 20mbps");
+    }
+
     use super::*;
 
     #[test]
