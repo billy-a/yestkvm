@@ -2,6 +2,15 @@
 
 Release notes are taken from the section that matches the tag, so add one before tagging.
 
+## [0.1.0-beta.5]
+
+Only the PC where you press Alt+Tab needs beta.5.
+
+### Changed
+- **Alt+Tab with many windows.** Up to 8 windows keep the big cards. With more, the cards get smaller and fit 5 per
+  row. Past 15 the switcher stops shrinking and scrolls, following the selection, with a scrollbar on the right. All
+  windows are listed now, not just the first few.
+
 ## [0.1.0-beta.4]
 
 Use beta.4 on both PCs. The PC that shows a stream now tells the other PC which quality to send.

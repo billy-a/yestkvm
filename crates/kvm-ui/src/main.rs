@@ -150,7 +150,6 @@ fn validate_connect_endpoint(raw: &str) -> Result<String, String> {
     Ok(trimmed.to_string())
 }
 
-const OVERLAY_MAX_VISIBLE: usize = 8;
 const OVERLAY_WIDTH_PX: i32 = 920;
 
 fn app_initial(app_name: &str) -> String {
@@ -162,27 +161,56 @@ fn app_initial(app_name: &str) -> String {
         .unwrap_or_else(|| "W".into())
 }
 
-fn compute_overlay_height(visible_rows: usize, has_query: bool) -> i32 {
-    let card_rows = if visible_rows > 4 { 2 } else { 1 };
-    let query_band = if has_query { 46 } else { 0 };
-    68 + query_band + card_rows * 172
+/// Most windows the switcher lists, so a long list stays quick to build.
+const OVERLAY_MAX_ENTRIES: usize = 64;
+const OVERLAY_GAP: i32 = 10;
+/// Rows on screen before the switcher scrolls.
+const OVERLAY_ROWS_SHOWN: usize = 3;
+
+/// Card size and grid of the switcher. Up to 8 windows get large cards, more get smaller ones,
+/// and past 15 the cards keep their size and the list scrolls.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct OverlayGrid {
+    columns: usize,
+    card_w: i32,
+    card_h: i32,
+    rows: usize,
+    visible_rows: usize,
 }
 
-fn slice_overlay_window(
-    entries: &[OverlayWindowItem],
-    selected: usize,
-    max_visible: usize,
-) -> (usize, &[OverlayWindowItem], usize) {
-    if entries.is_empty() || max_visible == 0 {
-        return (0, &[], 0);
+fn overlay_grid(count: usize) -> OverlayGrid {
+    let (columns, card_w, card_h) = if count <= 8 {
+        (4, 214, 162)
+    } else {
+        (5, 166, 130)
+    };
+    let rows = count.div_ceil(columns).max(1);
+    OverlayGrid {
+        columns,
+        card_w,
+        card_h,
+        rows,
+        visible_rows: rows.min(OVERLAY_ROWS_SHOWN),
     }
-    let clamped_sel = selected.min(entries.len() - 1);
-    let limit = max_visible.min(entries.len());
-    let half = limit / 2;
-    let max_start = entries.len().saturating_sub(limit);
-    let start = clamped_sel.saturating_sub(half).min(max_start);
-    let end = start + limit;
-    (start, &entries[start..end], clamped_sel - start)
+}
+
+fn compute_overlay_height(count: usize, has_query: bool) -> i32 {
+    let grid = overlay_grid(count);
+    let query_band = if has_query { 46 } else { 0 };
+    68 + query_band + grid.visible_rows as i32 * (grid.card_h + OVERLAY_GAP)
+}
+
+/// First row on screen after the selection moved: scrolls only as far as needed to show it.
+fn overlay_top_row(selected: usize, grid: &OverlayGrid, top: usize) -> usize {
+    let row = selected / grid.columns;
+    let top = if row < top {
+        row
+    } else if row >= top + grid.visible_rows {
+        row + 1 - grid.visible_rows
+    } else {
+        top
+    };
+    top.min(grid.rows - grid.visible_rows)
 }
 
 fn parse_quick_edge(raw: &str) -> Option<ScreenEdge> {
@@ -515,7 +543,7 @@ fn item_to_window_entry(
 
 fn collect_missing_image_hashes(entries: &[OverlayWindowItem], cache: &UiCache) -> Vec<[u8; 32]> {
     let mut missing = Vec::new();
-    for item in entries.iter().take(16) {
+    for item in entries.iter().take(OVERLAY_MAX_ENTRIES) {
         for hash in [item.icon_hash, item.thumbnail_hash].into_iter().flatten() {
             if !cache.icons.contains_key(&hash) && !missing.contains(&hash) {
                 missing.push(hash);
@@ -548,34 +576,37 @@ fn info_to_window_entry(info: &WindowInfo) -> WindowEntry {
 }
 
 fn apply_ui_snapshot(ui: &UnifiedOverlay, cache: &mut UiCache) -> usize {
-    let total = cache.entries.len();
     let local_peer_id = cache.local_peer_id;
-    let (start, visible_slice, rel_selected) =
-        slice_overlay_window(&cache.entries, cache.selected_index, OVERLAY_MAX_VISIBLE);
-    let visible_len = visible_slice.len();
-    let all_entries: Vec<WindowEntry> = visible_slice
+    let shown = &cache.entries[..cache.entries.len().min(OVERLAY_MAX_ENTRIES)];
+    let total = shown.len();
+    let entries: Vec<WindowEntry> = shown
         .iter()
         .map(|item| item_to_window_entry(item, &cache.icons, local_peer_id))
         .collect();
-    let split_idx = all_entries.len().min(4);
-    let first_row: Vec<WindowEntry> = all_entries[..split_idx].to_vec();
-    let second_row: Vec<WindowEntry> = all_entries[split_idx..].to_vec();
-    cache.window_start = start;
+    let selected = cache.selected_index.min(total.saturating_sub(1));
+    cache.window_start = 0;
 
-    let count_text = if total == 0 {
-        String::new()
-    } else if total <= OVERLAY_MAX_VISIBLE {
-        format!("{total} window{}", if total == 1 { "" } else { "s" })
-    } else {
-        format!("Showing {}–{} of {total}", start + 1, start + visible_len)
+    let grid = overlay_grid(total);
+    let row_h = grid.card_h + OVERLAY_GAP;
+    let top = (-ui.get_scroll_y() / row_h as f32).round().max(0.0) as usize;
+    let top = overlay_top_row(selected, &grid, top);
+
+    let count_text = match total {
+        0 => String::new(),
+        1 => "1 window".into(),
+        n => format!("{n} windows"),
     };
-
     ui.set_search_query(cache.query.as_str().into());
-    ui.set_row1(ModelRc::from(Rc::new(VecModel::from(first_row))));
-    ui.set_row2(ModelRc::from(Rc::new(VecModel::from(second_row))));
-    ui.set_selected_index(rel_selected as i32);
+    ui.set_columns(grid.columns as i32);
+    ui.set_card_width(grid.card_w as f32);
+    ui.set_card_height(grid.card_h as f32);
+    ui.set_rows(grid.rows as i32);
+    ui.set_visible_rows(grid.visible_rows as i32);
+    ui.set_entries(ModelRc::from(Rc::new(VecModel::from(entries))));
+    ui.set_selected_index(selected as i32);
+    ui.set_scroll_y(-((top as i32 * row_h) as f32));
     ui.set_count_text(count_text.into());
-    visible_len
+    total
 }
 
 fn verify_headless_self_check() {
@@ -2758,33 +2789,138 @@ mod tests {
     }
 
     #[test]
-    fn overlay_window_slicing_and_height_scale_bounded() {
-        let items: Vec<OverlayWindowItem> = (0..12)
-            .map(|i| OverlayWindowItem {
-                peer_id: PeerId::from_bytes([1u8; 32]),
-                peer_name: "PC-1".into(),
-                window_id: WindowId(i as u64),
-                app_name: format!("App{i}"),
-                title: format!("Title {i}"),
-                icon_hash: None,
-                thumbnail_hash: None,
-                is_elevated: false,
-                streamed_from: None,
-            })
-            .collect();
-        let (start, slice, rel) = slice_overlay_window(&items, 0, OVERLAY_MAX_VISIBLE);
-        assert_eq!((start, slice.len(), rel), (0, 8, 0));
-
-        let (start_mid, slice_mid, rel_mid) = slice_overlay_window(&items, 9, OVERLAY_MAX_VISIBLE);
-        assert_eq!(slice_mid.len(), 8);
-        assert_eq!(slice_mid[rel_mid].window_id, WindowId(9));
-        assert_eq!(start_mid + rel_mid, 9);
-
-        assert_eq!(compute_overlay_height(3, false), 240);
-        assert_eq!(compute_overlay_height(5, false), 412);
-        assert_eq!(compute_overlay_height(8, true), 458);
+    fn app_initial_takes_the_first_letter() {
         assert_eq!(app_initial("  vs code"), "V");
         assert_eq!(app_initial("---"), "W");
+    }
+
+    #[test]
+    fn switcher_grid_grows_then_scrolls_instead_of_shrinking() {
+        let big = overlay_grid(8);
+        assert_eq!((big.columns, big.card_w, big.visible_rows), (4, 214, 2));
+        let three = overlay_grid(3);
+        assert_eq!((three.rows, three.visible_rows), (1, 1));
+
+        let medium = overlay_grid(14);
+        assert_eq!(
+            (medium.columns, medium.rows, medium.visible_rows),
+            (5, 3, 3)
+        );
+        assert!(medium.card_w < big.card_w);
+        assert_eq!(overlay_grid(15).rows, 3);
+
+        let many = overlay_grid(40);
+        assert_eq!(many.card_w, medium.card_w, "cards do not shrink past 15");
+        assert_eq!((many.rows, many.visible_rows), (8, 3));
+
+        // Never wider than the overlay, with the scrollbar when the list scrolls.
+        for count in [1, 8, 9, 40] {
+            let g = overlay_grid(count);
+            let grid_w = g.columns as i32 * (g.card_w + OVERLAY_GAP) - OVERLAY_GAP;
+            let scrollbar = if g.rows > g.visible_rows { 12 } else { 0 };
+            assert!(grid_w + 32 + scrollbar <= OVERLAY_WIDTH_PX, "{count}");
+        }
+        assert_eq!(
+            compute_overlay_height(40, false),
+            compute_overlay_height(15, false)
+        );
+        assert!(compute_overlay_height(15, true) > compute_overlay_height(15, false));
+    }
+
+    /// Renders the switcher with 6, 14 and 40 windows to `target/switcher-*.png` for a look.
+    #[test]
+    #[ignore = "writes images; run alone: cargo test -p kvm-ui -- --ignored render_switcher"]
+    fn render_switcher_preview() {
+        use slint::platform::software_renderer::{
+            MinimalSoftwareWindow, PremultipliedRgbaColor, RepaintBufferType,
+        };
+        struct Offscreen(Rc<MinimalSoftwareWindow>);
+        impl slint::platform::Platform for Offscreen {
+            fn create_window_adapter(
+                &self,
+            ) -> Result<Rc<dyn slint::platform::WindowAdapter>, slint::PlatformError> {
+                Ok(self.0.clone())
+            }
+        }
+        let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+        slint::platform::set_platform(Box::new(Offscreen(window.clone()))).unwrap();
+        let ui = UnifiedOverlay::new().unwrap();
+        let local = PeerId::from_bytes([1u8; 32]);
+        let remote = PeerId::from_bytes([2u8; 32]);
+        let apps = [
+            "Orca",
+            "Notepad",
+            "File Explorer",
+            "Chrome",
+            "Teams",
+            "Code",
+            "Slack",
+        ];
+        for (count, selected) in [(6, 1), (14, 7), (40, 22)] {
+            let mut cache = UiCache {
+                local_peer_id: Some(local),
+                selected_index: selected,
+                ..UiCache::default()
+            };
+            cache.entries = (0..count)
+                .map(|i| OverlayWindowItem {
+                    peer_id: if i % 3 == 2 { remote } else { local },
+                    peer_name: "BIL-TUF".into(),
+                    window_id: WindowId(i as u64),
+                    app_name: apps[i % apps.len()].into(),
+                    title: format!("{} window {i}", apps[i % apps.len()]),
+                    icon_hash: None,
+                    thumbnail_hash: None,
+                    is_elevated: false,
+                    streamed_from: (i == 1).then(|| "BIL-TUF".into()),
+                })
+                .collect();
+            let shown = apply_ui_snapshot(&ui, &mut cache);
+            let (w, h) = (
+                OVERLAY_WIDTH_PX as usize,
+                compute_overlay_height(shown, false) as usize,
+            );
+            window.set_size(slint::PhysicalSize::new(w as u32, h as u32));
+            ui.show().unwrap();
+            window.request_redraw();
+            let mut pixels = vec![PremultipliedRgbaColor::default(); w * h];
+            window.draw_if_needed(|renderer| {
+                renderer.render(&mut pixels, w);
+            });
+            let path = format!(
+                "{}/../../target/switcher-{count}.png",
+                env!("CARGO_MANIFEST_DIR")
+            );
+            let file = std::fs::File::create(&path).unwrap();
+            let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), w as u32, h as u32);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            let rgba: Vec<u8> = pixels
+                .iter()
+                .flat_map(|p| [p.red, p.green, p.blue, 255])
+                .collect();
+            encoder
+                .write_header()
+                .unwrap()
+                .write_image_data(&rgba)
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn switcher_scrolls_just_enough_to_show_the_selection() {
+        let g = overlay_grid(40);
+        assert_eq!(overlay_top_row(0, &g, 0), 0);
+        assert_eq!(overlay_top_row(14, &g, 0), 0, "row 2 is still on screen");
+        assert_eq!(overlay_top_row(15, &g, 0), 1, "row 3 scrolls one row");
+        assert_eq!(overlay_top_row(39, &g, 0), 5, "last row at the bottom");
+        assert_eq!(
+            overlay_top_row(2, &g, 5),
+            0,
+            "back to the top after wrapping"
+        );
+        assert_eq!(overlay_top_row(30, &g, 4), 4, "already visible");
+        assert_eq!(overlay_top_row(3, &overlay_grid(8), 3), 0);
     }
 
     #[test]
