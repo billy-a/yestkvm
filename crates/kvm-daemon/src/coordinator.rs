@@ -70,6 +70,8 @@ pub struct SessionCoordinator {
     extended_display_active: bool,
     drag_edge_since: Option<(WindowId, Instant)>,
     outbound_streams: HashMap<u64, StreamTarget>,
+    /// Size of the peer's viewer per stream, and whether the app was maximized at the last look.
+    viewer_sizes: HashMap<u64, ((i32, i32), bool)>,
     /// Non-modifier keys a stream viewer is holding down, as `(scan_code, virtual_key)`.
     stream_keys: Vec<(u32, u32)>,
     viewer_return_tx: Option<flume::Sender<WindowId>>,
@@ -197,6 +199,7 @@ impl SessionCoordinator {
             extended_display_active: false,
             drag_edge_since: None,
             outbound_streams: HashMap::new(),
+            viewer_sizes: HashMap::new(),
             stream_keys: Vec::new(),
             viewer_return_tx: None,
             drag_held: false,
@@ -298,6 +301,7 @@ impl SessionCoordinator {
     }
 
     pub fn unregister_outbound_stream(&mut self, stream_id: u64) {
+        self.viewer_sizes.remove(&stream_id);
         if self.outbound_streams.remove(&stream_id).is_some() {
             self.hide_streamed_sources();
             self.release_stream_input();
@@ -321,6 +325,7 @@ impl SessionCoordinator {
     pub fn clear_outbound_streams(&mut self) {
         self.release_stream_input();
         self.outbound_streams.clear();
+        self.viewer_sizes.clear();
         self.hide_streamed_sources();
         self.extended_display_active = false;
     }
@@ -772,6 +777,23 @@ impl SessionCoordinator {
         self.switcher.set_viewer_sources(sources);
         self.hide_streamed_sources();
         let _ = self.sync_local_windows();
+    }
+
+    /// A streamed app on the virtual monitor has the size of the peer's viewer. When it gets
+    /// maximized there it would fill the virtual monitor instead and no longer fit the viewer, so
+    /// it goes back to that size.
+    pub fn keep_viewer_sizes(&mut self) {
+        for (stream_id, (size, was_maximized)) in &mut self.viewer_sizes {
+            let Some(StreamTarget::Window(window)) = self.outbound_streams.get(stream_id) else {
+                continue;
+            };
+            let maximized = kvm_stream::is_maximized(window.0);
+            // Only once per maximize: an app may refuse to be restored.
+            if maximized && !*was_maximized {
+                kvm_stream::resize_parked_window(window.0, *size, &self.virtual_rects);
+            }
+            *was_maximized = maximized;
+        }
     }
 
     /// Sends the cursor to the viewer that is pointing at a streamed window, when it changes.
@@ -1463,6 +1485,10 @@ impl SessionCoordinator {
                     self.last_stream_input = Some(Instant::now());
                     if matches!(event, StreamInputEvent::MouseMoveAbs { .. }) {
                         self.pointed_stream = Some(stream_id);
+                    }
+                    if let StreamInputEvent::Resize { width, height } = event {
+                        let size = (width.min(16_384) as i32, height.min(16_384) as i32);
+                        self.viewer_sizes.insert(stream_id, (size, false));
                     }
                     self.handle_window_stream_input(&target, event);
                 }

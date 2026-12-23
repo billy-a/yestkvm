@@ -718,6 +718,11 @@ pub fn is_minimized(window: u64) -> bool {
     unsafe { IsIconic(HWND(window as *mut std::ffi::c_void)).as_bool() }
 }
 
+pub fn is_maximized(window: u64) -> bool {
+    // SAFETY: Read-only; false for a closed window.
+    unsafe { IsZoomed(HWND(window as *mut std::ffi::c_void)).as_bool() }
+}
+
 pub fn minimize_window(window: u64) {
     // SAFETY: Fails harmlessly for a closed window.
     unsafe {
@@ -967,6 +972,45 @@ mod tests {
         std::thread::sleep(Duration::from_millis(300));
         assert!(!is_minimized(window));
         crate::win_viewer::close_hwnd(window);
+    }
+
+    /// The main screen stands in for the virtual monitor here.
+    #[test]
+    #[ignore = "opens a real window; run alone: cargo test -p kvm-stream -- --ignored maximized_app"]
+    fn maximized_app_goes_back_to_the_viewer_size() {
+        let seen = |window: u64| {
+            let mut r = RECT::default();
+            // SAFETY: Reads the frame of the test's own window.
+            unsafe {
+                DwmGetWindowAttribute(
+                    HWND(window as *mut std::ffi::c_void),
+                    DWMWA_EXTENDED_FRAME_BOUNDS,
+                    (&raw mut r).cast(),
+                    std::mem::size_of::<RECT>() as u32,
+                )
+            }
+            .unwrap();
+            (r.right - r.left, r.bottom - r.top)
+        };
+        let (window, _thread) = crate::win_viewer::spawn_self_test_source_window().unwrap();
+        let _dpi = DpiAware::enter();
+        let screen = [(0, 0, 1600, 1000)];
+        resize_parked_window(window, (900, 600), &screen);
+        std::thread::sleep(Duration::from_millis(300));
+        let before = seen(window);
+        // SAFETY: Maximizes the test's own window.
+        unsafe {
+            let _ = ShowWindow(HWND(window as *mut std::ffi::c_void), SW_MAXIMIZE);
+        }
+        assert!(is_maximized(window));
+        resize_parked_window(window, (900, 600), &[(0, 0, 4000, 3000)]);
+        std::thread::sleep(Duration::from_millis(500));
+        let (zoomed, after) = (is_maximized(window), seen(window));
+        crate::win_viewer::close_hwnd(window);
+        // The reported frame can be a pixel off on a scaled screen.
+        assert!(before.0.abs_diff(900) <= 1 && before.1.abs_diff(600) <= 1);
+        assert!(!zoomed);
+        assert_eq!(after, before);
     }
 
     fn path(gdi: &str, friendly: &str, device: &str, active: bool) -> TargetPath {

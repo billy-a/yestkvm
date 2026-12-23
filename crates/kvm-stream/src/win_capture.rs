@@ -4,7 +4,7 @@ use crate::vdd_display;
 use kvm_core::{DisplayOutputInfo, DpiScale};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windows::Foundation::TypedEventHandler;
 use windows::Graphics::Capture::{
     Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureDirtyRegionMode,
@@ -38,7 +38,9 @@ use windows::Win32::System::WinRT::Direct3D11::{
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
-use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, GetWindowRect, IsIconic, IsWindow};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetClientRect, GetWindowRect, IsIconic, IsWindow, IsZoomed,
+};
 use windows::core::{BOOL, IInspectable, Interface};
 
 const PW_RENDERFULLCONTENT: PRINT_WINDOW_FLAGS = PRINT_WINDOW_FLAGS(2);
@@ -266,6 +268,34 @@ enum CaptureSource {
     Monitor { rect: RECT },
 }
 
+/// While Windows animates a window being maximized or restored it captures nothing but transparent
+/// pixels, for about a third of a second. Those frames are dropped, so the picture before stays.
+struct BlankWatch {
+    zoomed: bool,
+    until: Instant,
+}
+
+impl BlankWatch {
+    /// How long after a change frames are looked at, and the longest a blank picture is held back.
+    const WINDOW: Duration = Duration::from_millis(1500);
+
+    fn new() -> Self {
+        Self {
+            zoomed: false,
+            until: Instant::now() + Self::WINDOW,
+        }
+    }
+
+    /// Whether a frame taken now has to be looked at.
+    fn check(&mut self, zoomed: bool, resized: bool, now: Instant) -> bool {
+        if resized || zoomed != self.zoomed {
+            self.zoomed = zoomed;
+            self.until = now + Self::WINDOW;
+        }
+        now < self.until
+    }
+}
+
 /// Captures frames from a single target `HWND` or `HMONITOR` via `Windows.Graphics.Capture` or GDI fallback.
 pub struct WgcWindowCapture {
     device: ID3D11Device,
@@ -282,6 +312,7 @@ pub struct WgcWindowCapture {
     /// `None` when it is not known.
     dirty: Option<Vec<(i32, i32, i32, i32)>>,
     read_stage: Option<(u32, u32, ID3D11Texture2D)>,
+    blank: BlankWatch,
     /// Kept alive so the `Closed` subscription keeps firing.
     _item: Option<GraphicsCaptureItem>,
 }
@@ -320,6 +351,7 @@ impl WgcWindowCapture {
                 reusable_tex: None,
                 dirty: None,
                 read_stage: None,
+                blank: BlankWatch::new(),
             }),
             Err(err) => {
                 tracing::warn!(%err, hwnd = hwnd_raw, "WGC CreateForWindow unavailable; using PrintWindow fallback");
@@ -340,6 +372,7 @@ impl WgcWindowCapture {
                     reusable_tex: None,
                     dirty: None,
                     read_stage: None,
+                    blank: BlankWatch::new(),
                 })
             }
         }
@@ -388,6 +421,7 @@ impl WgcWindowCapture {
                 reusable_tex: None,
                 dirty: None,
                 read_stage: None,
+                blank: BlankWatch::new(),
             }),
             Err(err) => {
                 tracing::warn!(%err, monitor = %chosen.info.monitor_id, "WGC CreateForMonitor unavailable; using BitBlt desktop fallback");
@@ -408,6 +442,7 @@ impl WgcWindowCapture {
                     reusable_tex: None,
                     dirty: None,
                     read_stage: None,
+                    blank: BlankWatch::new(),
                 })
             }
         }
@@ -606,10 +641,11 @@ impl WgcWindowCapture {
                 return Ok(None);
             };
             let content_size = frame.ContentSize().unwrap_or(self.pool_size);
+            let resized = content_size.Width != self.pool_size.Width
+                || content_size.Height != self.pool_size.Height;
             if content_size.Width > 0
                 && content_size.Height > 0
-                && (content_size.Width != self.pool_size.Width
-                    || content_size.Height != self.pool_size.Height)
+                && resized
                 && let Some(winrt_dev) = &self.winrt_device
             {
                 self.pool_size = content_size;
@@ -637,6 +673,17 @@ impl WgcWindowCapture {
             let w = (content_size.Width as u32).min(desc.Width).max(1);
             let h = (content_size.Height as u32).min(desc.Height).max(1);
 
+            if let CaptureSource::Window(hwnd) = self.source {
+                // SAFETY: Reads the state of the window; false for a closed one.
+                let zoomed = unsafe { IsZoomed(hwnd) }.as_bool();
+                if self.blank.check(zoomed, resized, Instant::now())
+                    && self.is_blank(&src_tex, w, h)
+                {
+                    self.dirty = None;
+                    return Ok(None);
+                }
+            }
+
             let out_tex = self.ensure_reusable_texture(desc.Width, desc.Height)?;
             // SAFETY: Copies captured surface so the WGC pool buffer frees immediately.
             unsafe {
@@ -653,6 +700,14 @@ impl WgcWindowCapture {
             CaptureSource::Window(hwnd) => self.capture_via_print_window(hwnd),
             CaptureSource::Monitor { rect } => self.capture_monitor_bitblt(rect),
         }
+    }
+
+    /// Whether `tex` holds only transparent black, judged by a few rows across the picture.
+    fn is_blank(&mut self, tex: &ID3D11Texture2D, w: u32, h: u32) -> bool {
+        [h / 4, h / 2, h * 3 / 4].into_iter().all(|y| {
+            self.read_bgra_region(tex, (0, y, w, 1))
+                .is_ok_and(|row| row.iter().all(|b| *b == 0))
+        })
     }
 
     fn note_dirty(&mut self, frame: &Direct3D11CaptureFrame) {

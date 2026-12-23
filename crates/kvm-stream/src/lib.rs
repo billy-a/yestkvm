@@ -311,8 +311,8 @@ pub fn detach_virtual_display() -> Result<(usize, usize), String> {
 
 #[cfg(target_os = "windows")]
 pub use vdd_display::{
-    SavedPlacement, ScreenRect, cursor_on_taskbar, is_minimized, minimize_window, park_window,
-    resize_parked_window, unminimize_window, unpark_window, window_in_rects,
+    SavedPlacement, ScreenRect, cursor_on_taskbar, is_maximized, is_minimized, minimize_window,
+    park_window, resize_parked_window, unminimize_window, unpark_window, window_in_rects,
 };
 
 #[cfg(not(target_os = "windows"))]
@@ -340,11 +340,14 @@ mod no_parking {
     pub fn cursor_on_taskbar() -> bool {
         false
     }
+    pub fn is_maximized(_window: u64) -> bool {
+        false
+    }
 }
 #[cfg(not(target_os = "windows"))]
 pub use no_parking::{
-    SavedPlacement, ScreenRect, cursor_on_taskbar, is_minimized, minimize_window, park_window,
-    resize_parked_window, unminimize_window, unpark_window, window_in_rects,
+    SavedPlacement, ScreenRect, cursor_on_taskbar, is_maximized, is_minimized, minimize_window,
+    park_window, resize_parked_window, unminimize_window, unpark_window, window_in_rects,
 };
 
 /// Signals whenever Windows reports a display layout change. Never fires elsewhere.

@@ -1220,6 +1220,40 @@ mod live_quality_tests {
         });
     }
 
+    /// Windows captures blank frames while it animates a maximize. They must not reach the viewer.
+    #[test]
+    #[ignore = "opens a window; run alone: cargo test -p kvm-stream -- --ignored maximizing_never"]
+    fn maximizing_never_shows_a_blank_picture() {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{SW_MAXIMIZE, ShowWindow};
+
+        let (hwnd, _source) = spawn_self_test_source_window().unwrap();
+        let mut cap = crate::win_capture::WgcWindowCapture::open(hwnd).unwrap();
+        let start = Instant::now();
+        let mut maximized = false;
+        let (mut frames, mut blank) = (Vec::new(), 0);
+        while start.elapsed() < Duration::from_millis(1800) {
+            if !maximized && start.elapsed() > Duration::from_millis(600) {
+                maximized = true;
+                // SAFETY: Maximizes the test's own window.
+                unsafe {
+                    let _ = ShowWindow(HWND(hwnd as *mut std::ffi::c_void), SW_MAXIMIZE);
+                }
+            }
+            if let Some((tex, w, h)) = cap
+                .wait_and_acquire_frame(Duration::from_millis(16))
+                .unwrap()
+            {
+                let row = cap.read_bgra_region(&tex, (0, h / 2, w, 1)).unwrap();
+                blank += usize::from(row.iter().all(|b| *b == 0));
+                frames.push((w, h));
+            }
+        }
+        close_hwnd(hwnd);
+        assert_eq!(blank, 0, "of {} frames", frames.len());
+        assert!(frames.last().unwrap().0 > frames[0].0, "never grew");
+    }
+
     /// The window as it is now: drains frames the capture pool held on to.
     fn current_pixels(
         cap: &mut crate::win_capture::WgcWindowCapture,

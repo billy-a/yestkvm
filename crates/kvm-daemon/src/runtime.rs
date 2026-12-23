@@ -5291,6 +5291,7 @@ async fn run_active_session(
             }
             _ = cursor_tick.tick(), if coordinator.has_pointed_stream() => {
                 coordinator.sync_stream_cursor();
+                coordinator.keep_viewer_sizes();
             }
             win_ev = async {
                 match &watcher_rx {

@@ -2,6 +2,16 @@
 
 Release notes are taken from the section that matches the tag, so add one before tagging.
 
+## [0.1.0-beta.15]
+
+Use beta.15 on both PCs. The fixes are on the PC the app is streamed from.
+
+### Fixed
+- Maximizing a streamed app, for example by double-clicking its top edge, no longer turns the stream black for a
+  moment. Windows captures nothing while it animates the window, so the last picture now stays until it is done.
+- A streamed app on the virtual monitor keeps the size of its window on the other PC when it gets maximized. Before, it
+  filled the virtual monitor and showed black bars. Use the maximize button of the stream window to make it bigger.
+
 ## [0.1.0-beta.14]
 
 Use beta.14 on both PCs. Opening an app from the new list drops the connection when the other PC runs an older
