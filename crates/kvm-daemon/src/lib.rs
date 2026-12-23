@@ -1,5 +1,8 @@
 mod app_badge;
 pub mod clipboard;
+pub mod clipboard_files;
+#[cfg(target_os = "windows")]
+mod clipboard_virtual;
 pub mod coordinator;
 pub mod p2p;
 pub mod runtime;

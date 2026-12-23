@@ -284,6 +284,25 @@ pub enum ControlMessage {
     WindowStreamToggle {
         stream_id: u64,
     },
+    /// Sent by the PC where copied files are pasted: asks for `len` bytes at `offset` of file
+    /// `index` in the file list offered as `transfer_id`.
+    FileRead {
+        req_id: u64,
+        transfer_id: u64,
+        index: u32,
+        offset: u64,
+        len: u32,
+    },
+    /// Answer to `FileRead`. Shorter than asked only at the end of the file.
+    FileData {
+        req_id: u64,
+        data: Vec<u8>,
+    },
+    /// Answer to `FileRead` when the file can't be read.
+    FileError {
+        req_id: u64,
+        message: String,
+    },
 }
 
 impl ControlMessage {
@@ -318,10 +337,13 @@ impl ControlMessage {
             | Self::DirectLinkCapabilitySync { .. }
             | Self::WindowStreamOffer { .. }
             | Self::WindowStreamQuality { .. }
-            | Self::WindowStreamAnswer { .. } => ControlPriority::Normal,
-            Self::IconChunk { .. } | Self::ClipboardOffer { .. } | Self::ClipboardChunk { .. } => {
-                ControlPriority::Bulk
-            }
+            | Self::WindowStreamAnswer { .. }
+            | Self::FileRead { .. }
+            | Self::FileError { .. } => ControlPriority::Normal,
+            Self::IconChunk { .. }
+            | Self::ClipboardOffer { .. }
+            | Self::ClipboardChunk { .. }
+            | Self::FileData { .. } => ControlPriority::Bulk,
         }
     }
 }

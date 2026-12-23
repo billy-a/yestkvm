@@ -1,10 +1,12 @@
-//! Cross-PC clipboard synchronization engine (UTF-8 text & PNG images) with
+//! Cross-PC clipboard synchronization engine (UTF-8 text, PNG images and copied files) with
 //! echo-loop suppression, 16 KiB `Bulk` chunking, and 8 MiB payload safety bounds.
 
+use crate::clipboard_files::{FileManifest, MIME_FILES};
 use kvm_proto::ControlMessage;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::io::Cursor;
+use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -22,6 +24,11 @@ pub const MIME_IMAGE_PNG: &str = "image/png";
 pub enum ClipboardPayload {
     Text(String),
     Png(Vec<u8>),
+    /// Files and folders copied on this PC. Sent as a [`FileManifest`] built off the
+    /// session loop, see [`ClipboardSyncEngine::take_file_offer`].
+    Files(Vec<PathBuf>),
+    /// Files copied on the other PC, pasted by pulling their contents on demand.
+    RemoteFiles(FileManifest),
 }
 
 impl ClipboardPayload {
@@ -29,13 +36,17 @@ impl ClipboardPayload {
         match self {
             Self::Text(_) => MIME_TEXT_PLAIN,
             Self::Png(_) => MIME_IMAGE_PNG,
+            Self::Files(_) | Self::RemoteFiles(_) => MIME_FILES,
         }
     }
 
+    /// Bytes sent for this payload. Empty for local files, whose list is built elsewhere.
     pub fn encode_wire(&self) -> Vec<u8> {
         match self {
             Self::Text(text) => text.as_bytes().to_vec(),
             Self::Png(bytes) => bytes.clone(),
+            Self::Files(_) => Vec::new(),
+            Self::RemoteFiles(manifest) => manifest.encode().unwrap_or_default(),
         }
     }
 
@@ -57,6 +68,7 @@ impl ClipboardPayload {
                 let _ = decode_png_rgba(bytes)?;
                 Ok(Self::Png(bytes.to_vec()))
             }
+            MIME_FILES => Ok(Self::RemoteFiles(FileManifest::decode(bytes)?)),
             other => Err(format!("unsupported clipboard MIME type: {other}")),
         }
     }
@@ -68,6 +80,13 @@ impl ClipboardPayload {
         match self {
             Self::Text(text) => hasher.update(text.as_bytes()),
             Self::Png(bytes) => hasher.update(bytes),
+            Self::Files(paths) => {
+                for path in paths {
+                    hasher.update(path.as_os_str().as_encoded_bytes());
+                    hasher.update([0u8]);
+                }
+            }
+            Self::RemoteFiles(manifest) => hasher.update(manifest.encode().unwrap_or_default()),
         }
         hasher.finalize().into()
     }
@@ -236,6 +255,7 @@ pub struct ClipboardSyncEngine {
     last_seen_local_hash: Option<[u8; 32]>,
     last_applied_remote_hash: Option<[u8; 32]>,
     incoming: HashMap<u64, IncomingOffer>,
+    file_offer: Option<(u64, Vec<PathBuf>)>,
     sent_count: u64,
     received_count: u64,
     last_event: String,
@@ -256,6 +276,7 @@ impl ClipboardSyncEngine {
             last_seen_local_hash: None,
             last_applied_remote_hash: None,
             incoming: HashMap::new(),
+            file_offer: None,
             sent_count: 0,
             received_count: 0,
             last_event: "Ready".into(),
@@ -288,6 +309,16 @@ impl ClipboardSyncEngine {
         }
     }
 
+    /// Shows `event` as the last clipboard activity.
+    pub fn note_event(&mut self, event: String) {
+        self.last_event = event;
+    }
+
+    /// Files copied on this PC that should be offered to the other PC as `offer_id`.
+    pub fn take_file_offer(&mut self) -> Option<(u64, Vec<PathBuf>)> {
+        self.file_offer.take()
+    }
+
     /// Checks for local clipboard modifications and chunks changed payloads into `Bulk` messages.
     pub fn poll_local_changes(
         &mut self,
@@ -308,8 +339,15 @@ impl ClipboardSyncEngine {
         };
         let hash = payload.content_hash();
 
+        // Copying the same files again must list them again, they may have changed since. Their
+        // paths never come from the peer, so they can't echo.
+        let new_file_copy = seq != 0 && matches!(payload, ClipboardPayload::Files(_));
         // Loop suppression: never re-broadcast content just applied from a peer or unchanged hash.
-        if self.last_applied_remote_hash == Some(hash) || self.last_seen_local_hash == Some(hash) {
+        if new_file_copy {
+            // Falls through to a new offer.
+        } else if self.last_applied_remote_hash == Some(hash)
+            || self.last_seen_local_hash == Some(hash)
+        {
             self.last_seen_local_hash = Some(hash);
             return Ok(Vec::new());
         }
@@ -325,33 +363,21 @@ impl ClipboardSyncEngine {
         self.last_event = match &payload {
             ClipboardPayload::Text(t) => format!("Sent {} chars", t.chars().count()),
             ClipboardPayload::Png(b) => format!("Sent PNG ({} KB)", b.len().div_ceil(1024)),
+            ClipboardPayload::Files(paths) => format!("Sent {} copied items", paths.len()),
+            ClipboardPayload::RemoteFiles(m) => format!("Sent {} files", m.file_count()),
         };
 
         let offer_id = self.next_offer_id;
         self.next_offer_id = self.next_offer_id.wrapping_add(1).max(1);
-        let total_len = wire.len() as u32;
-
-        let mut msgs = vec![ControlMessage::ClipboardOffer {
-            offer_id,
-            mime: payload.mime().to_string(),
-            total_len,
-        }];
-        if wire.is_empty() {
-            msgs.push(ControlMessage::ClipboardChunk {
-                offer_id,
-                offset: 0,
-                data: Vec::new(),
-            });
-        } else {
-            for (idx, chunk) in wire.chunks(CLIPBOARD_CHUNK_SIZE).enumerate() {
-                msgs.push(ControlMessage::ClipboardChunk {
-                    offer_id,
-                    offset: (idx * CLIPBOARD_CHUNK_SIZE) as u32,
-                    data: chunk.to_vec(),
-                });
-            }
+        if let ClipboardPayload::Files(paths) = payload {
+            self.file_offer = Some((offer_id, paths));
+            return Ok(Vec::new());
         }
-        Ok(msgs)
+        Ok(crate::clipboard_files::offer_messages(
+            offer_id,
+            payload.mime(),
+            &wire,
+        ))
     }
 
     /// Reassembles incoming `ClipboardOffer` / `ClipboardChunk` frames and applies finished
@@ -377,7 +403,7 @@ impl ClipboardSyncEngine {
                         "remote clipboard offer {offer_id} exceeds 8 MiB cap ({total} bytes)"
                     ));
                 }
-                if mime != MIME_TEXT_PLAIN && mime != MIME_IMAGE_PNG {
+                if mime != MIME_TEXT_PLAIN && mime != MIME_IMAGE_PNG && mime != MIME_FILES {
                     return Err(format!("unsupported remote clipboard MIME: {mime}"));
                 }
                 self.incoming.insert(
@@ -436,6 +462,12 @@ impl ClipboardSyncEngine {
                     ClipboardPayload::Png(b) => {
                         format!("Received PNG ({} KB)", b.len().div_ceil(1024))
                     }
+                    ClipboardPayload::Files(paths) => {
+                        format!("Received {} copied items", paths.len())
+                    }
+                    ClipboardPayload::RemoteFiles(m) => {
+                        format!("Received {} files to paste", m.file_count())
+                    }
                 };
                 Ok(true)
             }
@@ -449,6 +481,10 @@ mod windows_backend {
     use super::{
         ClipboardPayload, ClipboardProvider, MAX_CLIPBOARD_BYTES, decode_png_rgba, encode_rgba_png,
     };
+    use crate::clipboard_files::FileFetcher;
+    use crate::clipboard_virtual::VirtualClipboard;
+    use std::os::windows::ffi::OsStringExt;
+    use std::path::PathBuf;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicIsize, AtomicU32, AtomicU64, Ordering};
     use std::thread::JoinHandle;
@@ -466,6 +502,7 @@ mod windows_backend {
         GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
     };
     use windows::Win32::System::Threading::GetCurrentThreadId;
+    use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
         HWND_MESSAGE, MSG, PostMessageW, PostThreadMessageW, RegisterClassW, TranslateMessage,
@@ -475,6 +512,7 @@ mod windows_backend {
 
     const CF_DIB_FMT: u32 = 8;
     const CF_UNICODETEXT_FMT: u32 = 13;
+    const CF_HDROP_FMT: u32 = 15;
     const OPEN_RETRY_COUNT: usize = 10;
     const WM_APP_CLIP_CMD: u32 = WM_APP + 1;
 
@@ -493,9 +531,22 @@ mod windows_backend {
         hwnd_raw: Arc<AtomicIsize>,
         thread_id: Arc<AtomicU32>,
         worker: Option<JoinHandle<()>>,
+        /// Present when files copied on the other PC can be pasted here.
+        file_paste: Option<(Arc<FileFetcher>, VirtualClipboard)>,
     }
 
     impl WindowsClipboardProvider {
+        /// Like [`Self::new`], and pastes files copied on the other PC by pulling them
+        /// through `fetcher`.
+        pub fn with_file_paste(fetcher: Arc<FileFetcher>) -> Self {
+            let mut provider = Self::new();
+            provider.file_paste = VirtualClipboard::new(Arc::clone(&fetcher)).map(|v| (fetcher, v));
+            if provider.file_paste.is_none() {
+                tracing::warn!("pasting files from the other PC is not available");
+            }
+            provider
+        }
+
         pub fn new() -> Self {
             let (cmd_tx, cmd_rx) = flume::unbounded();
             let (init_tx, init_rx) = flume::bounded::<()>(1);
@@ -520,6 +571,7 @@ mod windows_backend {
                 hwnd_raw,
                 thread_id,
                 worker,
+                file_paste: None,
             }
         }
 
@@ -537,6 +589,11 @@ mod windows_backend {
 
     impl Drop for WindowsClipboardProvider {
         fn drop(&mut self) {
+            if let Some((fetcher, virtual_clipboard)) = self.file_paste.take() {
+                // Fail reads in flight first so the OLE thread is free to clear and stop.
+                fetcher.close("the other PC disconnected");
+                drop(virtual_clipboard);
+            }
             let tid = self.thread_id.swap(0, Ordering::AcqRel);
             if tid != 0 {
                 // SAFETY: Signals blocking `GetMessageW` loop on clipboard owner thread to exit.
@@ -866,10 +923,38 @@ mod windows_backend {
         Some(bytes)
     }
 
+    fn read_files_on_owner(owner: HWND) -> Result<Vec<PathBuf>, String> {
+        let _guard = open_clipboard_with_retry(owner)?;
+        let Ok(handle) = (unsafe { GetClipboardData(CF_HDROP_FMT) }) else {
+            return Ok(Vec::new());
+        };
+        let hdrop = HDROP(handle.0);
+        // SAFETY: `hdrop` is the clipboard's CF_HDROP handle, valid while the clipboard is open.
+        let count = unsafe { DragQueryFileW(hdrop, u32::MAX, None) };
+        let mut paths = Vec::with_capacity(count as usize);
+        for i in 0..count {
+            let len = unsafe { DragQueryFileW(hdrop, i, None) } as usize;
+            let mut buf = vec![0u16; len + 1];
+            let got = unsafe { DragQueryFileW(hdrop, i, Some(&mut buf)) } as usize;
+            if got > 0 {
+                paths.push(PathBuf::from(std::ffi::OsString::from_wide(
+                    &buf[..got.min(len)],
+                )));
+            }
+        }
+        Ok(paths)
+    }
+
     fn read_clipboard_on_owner(
         owner: HWND,
         png_fmt: u32,
     ) -> Result<Option<ClipboardPayload>, String> {
+        if unsafe { IsClipboardFormatAvailable(CF_HDROP_FMT) }.is_ok() {
+            let paths = read_files_on_owner(owner)?;
+            if !paths.is_empty() {
+                return Ok(Some(ClipboardPayload::Files(paths)));
+            }
+        }
         let has_text = unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT_FMT) }.is_ok();
         let has_png =
             !has_text && png_fmt != 0 && unsafe { IsClipboardFormatAvailable(png_fmt) }.is_ok();
@@ -951,6 +1036,9 @@ mod windows_backend {
                 }
                 Ok(())
             }
+            ClipboardPayload::Files(_) | ClipboardPayload::RemoteFiles(_) => {
+                Err("files are not written through the Win32 clipboard".into())
+            }
         }
     }
 
@@ -982,6 +1070,13 @@ mod windows_backend {
         }
 
         fn write(&self, payload: &ClipboardPayload) -> Result<(), String> {
+            if let ClipboardPayload::RemoteFiles(manifest) = payload {
+                let Some((_, virtual_clipboard)) = &self.file_paste else {
+                    return Err("pasting files from the other PC is not available".into());
+                };
+                virtual_clipboard.set(manifest.clone());
+                return Ok(());
+            }
             let Some(hwnd) = self.owner_hwnd() else {
                 return Err("Win32 clipboard owner window unavailable".into());
             };
@@ -1088,6 +1183,22 @@ mod tests {
         let (dw, dh, decoded_rgba) = decode_png_rgba(&received_png).expect("decode roundtrip");
         assert_eq!((dw, dh), (width, height));
         assert_eq!(decoded_rgba, rgba);
+    }
+
+    #[test]
+    fn copying_the_same_files_again_offers_them_again() {
+        let files = ClipboardPayload::Files(vec![PathBuf::from("a.txt")]);
+        let provider = MockClipboardProvider::new(Some(files.clone()));
+        let mut engine = ClipboardSyncEngine::default();
+        assert!(engine.poll_local_changes(&provider).unwrap().is_empty());
+        let (first, paths) = engine.take_file_offer().expect("offer");
+        assert_eq!(paths, [PathBuf::from("a.txt")]);
+        engine.poll_local_changes(&provider).unwrap();
+        assert!(engine.take_file_offer().is_none(), "nothing was copied");
+        provider.set_local(Some(files));
+        engine.poll_local_changes(&provider).unwrap();
+        let (second, _) = engine.take_file_offer().expect("second offer");
+        assert_ne!(first, second);
     }
 
     #[test]

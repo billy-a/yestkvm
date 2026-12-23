@@ -2,6 +2,7 @@ use kvm_core::{
     DpiScale, MonitorLink, MonitorRect, NetworkQuality, PeerId, ScreenEdge, WindowId, WindowInfo,
 };
 use kvm_daemon::clipboard::encode_rgba_png;
+use kvm_daemon::clipboard_files::{FileFetcher, FileServer, RemoteFile};
 use kvm_daemon::{
     CLIPBOARD_CHUNK_SIZE, ClipboardPayload, ClipboardProvider, MockClipboardProvider,
     SessionCoordinator,
@@ -13,7 +14,9 @@ use kvm_ipc::{
     DaemonConfigSummary, DiagnosticsSnapshot, DiscoveredPeerItem, IpcClient, IpcRequest,
     IpcResponse, IpcServer, PeerMonitorItem, PendingPairingInfo, SetupStateSnapshot,
 };
-use kvm_proto::{HybridConfig, HybridListener, HybridSession, PeerAuthPolicy, TransportSession};
+use kvm_proto::{
+    ControlMessage, HybridConfig, HybridListener, HybridSession, PeerAuthPolicy, TransportSession,
+};
 use kvm_window_mgr::macos_logic::{
     MACOS_ELECTRON_MAX_ATTEMPTS, MacosAttemptResult, MacosElectronRetryPolicy, MacosFocusOutcome,
     MacosPermissions, MacosShortcutMode, SecureInputDecision, evaluate_secure_input,
@@ -248,6 +251,142 @@ async fn clipboard_text_and_png_replicate_over_encrypted_loopback_without_echo()
     sess_a.close();
     sess_b.close();
     let _ = b_task.await;
+}
+
+/// Runs one PC's session loop: its own steps, plus messages from the file worker threads.
+async fn run_with_files(
+    mut coord: SessionCoordinator,
+    files: flume::Receiver<ControlMessage>,
+    stop: Arc<tokio::sync::Notify>,
+) {
+    let mut poll = tokio::time::interval(Duration::from_millis(15));
+    loop {
+        tokio::select! {
+            () = stop.notified() => break,
+            _ = poll.tick() => {
+                let _ = coord.sync_clipboard_now();
+            }
+            Ok(msg) = files.recv_async() => coord.send_control_message(msg).unwrap(),
+            res = coord.step() => {
+                if !matches!(res, Ok(None)) {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn copied_files_are_pulled_over_the_encrypted_session_while_keys_stay_fast() {
+    // The daemon runs with a 1 ms timer too. The Windows default of 15.6 ms would slow both
+    // the pacing of file data and the measurement below.
+    #[cfg(target_os = "windows")]
+    // SAFETY: Plain timer setting, undone when the process exits.
+    unsafe {
+        windows::Win32::Media::timeBeginPeriod(1);
+    }
+    let (id_a, sess_a, id_b, sess_b) = make_paired_sessions().await;
+    let dir = std::env::temp_dir().join(format!("yestkvm-session-files-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("folder")).unwrap();
+    let mut seed: u32 = 0x1357_9BDF;
+    let content: Vec<u8> = (0..4 * 1024 * 1024 + 5)
+        .map(|_| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            (seed >> 24) as u8
+        })
+        .collect();
+    std::fs::write(dir.join("folder/big.bin"), &content).unwrap();
+
+    let clip_a = Arc::new(MockClipboardProvider::new(None));
+    let clip_b = Arc::new(MockClipboardProvider::new(None));
+    let keys = Arc::new(Mutex::new(Vec::new()));
+    let start = |sess: &Arc<HybridSession>, id, emu, clip: &Arc<MockClipboardProvider>| {
+        let mut coord = SessionCoordinator::start_full(
+            Arc::clone(sess),
+            id,
+            Box::new(MockInputCapture::new()),
+            Box::new(SharedEmu(emu)),
+            Box::new(MockWindowManager::default()),
+            Box::new(SharedClipboard(Arc::clone(clip))),
+            None,
+            NetworkQuality::WifiGood,
+            false,
+            true,
+        )
+        .unwrap();
+        let (tx, rx) = flume::unbounded();
+        let fetcher = FileFetcher::new(tx.clone());
+        coord.set_file_transfer(FileServer::new(tx), Arc::clone(&fetcher));
+        (coord, rx, fetcher)
+    };
+    let (coord_a, files_a, _) = start(&sess_a, id_a, Arc::default(), &clip_a);
+    let (coord_b, files_b, fetcher_b) = start(&sess_b, id_b, Arc::clone(&keys), &clip_b);
+    let stop = Arc::new(tokio::sync::Notify::new());
+    let task_a = tokio::spawn(run_with_files(coord_a, files_a, Arc::clone(&stop)));
+    let task_b = tokio::spawn(run_with_files(coord_b, files_b, Arc::clone(&stop)));
+
+    clip_a.set_local(Some(ClipboardPayload::Files(vec![dir.join("folder")])));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let manifest = loop {
+        if let Some(ClipboardPayload::RemoteFiles(manifest)) = clip_b.snapshot() {
+            break manifest;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "no file list arrived"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    };
+    assert_eq!(manifest.entries[1].path, "folder/big.bin");
+
+    let size = manifest.entries[1].size;
+    let started = std::time::Instant::now();
+    let paste = tokio::task::spawn_blocking(move || {
+        let mut file = RemoteFile::new(fetcher_b, manifest.transfer_id, 1, size);
+        let mut got = vec![0u8; size as usize + 1];
+        let n = file.read_full(&mut got).expect("read remote file");
+        got.truncate(n);
+        got
+    });
+
+    // Type on the PC that is sending the file, the direction where file data is in the way.
+    let mut waits = Vec::new();
+    while !paste.is_finished() && waits.len() < 200 {
+        let seen = keys.lock().unwrap().len();
+        let sent = std::time::Instant::now();
+        sess_a
+            .send_control(ControlMessage::KeyEvent {
+                scan_code: 30,
+                virtual_key: 0x41,
+                pressed: waits.len() % 2 == 0,
+            })
+            .unwrap();
+        while keys.lock().unwrap().len() == seen && sent.elapsed() < Duration::from_secs(1) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        waits.push(sent.elapsed());
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+    let got = paste.await.unwrap();
+    let took = started.elapsed();
+    assert!(got == content, "the pasted file differs");
+    waits.sort();
+    println!(
+        "{size} bytes in {took:?}, {} keys, median {:?}, slowest {:?}",
+        waits.len(),
+        waits[waits.len() / 2],
+        waits[waits.len() - 1]
+    );
+    // Around 2 ms in a release build; debug builds encrypt slowly.
+    assert!(waits[waits.len() / 2] < Duration::from_millis(200));
+
+    stop.notify_waiters();
+    sess_a.close();
+    sess_b.close();
+    let _ = tokio::join!(task_a, task_b);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]

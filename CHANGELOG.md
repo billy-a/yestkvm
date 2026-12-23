@@ -2,6 +2,21 @@
 
 Release notes are taken from the section that matches the tag, so add one before tagging.
 
+## [0.1.0-beta.13]
+
+Copying files needs beta.13 on both PCs. Everything else works with beta.12 on the other PC.
+
+### Added
+- **Copy files on one PC and paste them on the other.** Copy files or folders in Explorer, move to the other PC and
+  paste. Only the list of names is sent when you copy; the contents are read from the first PC while the paste runs,
+  so both PCs must stay connected until it finishes. It follows the Shared clipboard setting.
+  - Pasting works in Explorer and in apps that accept files that are not on disk yet, such as Outlook. Apps that only
+    take a path on this PC, such as many upload dialogs, don't see the files. Paste them into a folder first.
+  - A copy holds at most 10,000 files and folders, and the path of each inside the copy at most 259 characters.
+    Shortcuts to other folders (symbolic links and junctions) inside a copied folder are skipped.
+  - A file that changed size after you copied it is not pasted. Copy it again.
+  - Files go at roughly 10 MB per second, because the mouse and keyboard always go first.
+
 ## [0.1.0-beta.12]
 
 Only the PC that has admin windows needs beta.12; it works with beta.11 on the other PC.

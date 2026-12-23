@@ -11,7 +11,7 @@ Slint is used under GPL-3.0-or-later, never under its Royalty-Free 2.0 license. 
 Mouse movement goes over UDP and everything else over TCP, so a slow clipboard transfer never delays the cursor.
 
 - UDP carries 40-byte datagrams with the summed `(dx, dy)` movement. Each is encrypted with ChaCha20-Poly1305 and numbered, and old or repeated ones are dropped.
-- TCP (`TCP_NODELAY`) sends by priority. Focus requests, keys, clicks and edge events go first, then window and monitor lists, then icons and 16 KiB clipboard chunks.
+- TCP (`TCP_NODELAY`) sends by priority. Focus requests, keys, clicks and edge events go first, then window and monitor lists, then icons, 16 KiB clipboard chunks and 56 KiB pieces of copied files.
 - Pairing uses Noise `XX` and shows a 6-digit code to compare on both PCs. Later connections use Noise `IK`.
 
 ## Fast mice
@@ -35,6 +35,6 @@ The macOS app is not signed. Its bundle files are [`Info.plist`](../packaging/ma
 | [`crates/kvm-input-emulation`](../crates/kvm-input-emulation) | `InputEmulation` trait + Windows `SendInput` (`dwExtraInfo` echo tag + `release_modifiers`) + macOS `CGEventPost` stub + `MockInputEmulation` |
 | [`crates/kvm-window-mgr`](../crates/kvm-window-mgr) | `WindowManager` trait + Windows 4-layer `EnumWindows`/`DWMWA_CLOAKED` filter, `SendMessageTimeoutW` icons, `EnumDisplayMonitors`/`GetDpiForMonitor`, `SetWinEventHook` watcher + macOS Accessibility-first / 3× Electron retry logic |
 | [`crates/kvm-ipc`](../crates/kvm-ipc) | Local daemon <-> UI/CLI IPC protocol (`\\.\pipe\yestkvm-daemon` with remote client rejection on Windows; Unix socket on macOS/Linux) |
-| [`crates/kvm-daemon`](../crates/kvm-daemon) | Persistent background daemon binary (`yestkvm-daemon`) with `SessionCoordinator`, `UnifiedSwitcherEngine`, and UTF-8/PNG `ClipboardSyncEngine` |
+| [`crates/kvm-daemon`](../crates/kvm-daemon) | Persistent background daemon binary (`yestkvm-daemon`) with `SessionCoordinator`, `UnifiedSwitcherEngine`, `ClipboardSyncEngine` (UTF-8, PNG) and the file copy in `clipboard_files.rs` |
 | [`crates/kvm-ui`](../crates/kvm-ui) | Produces the single `yestkvm` executable bundling the Slint CPU Software Renderer (`--settings`, `--tray`, Unified Alt+Tab overlay), embedded background KVM daemon, and CLI (`--daemon`, `status`, etc.) |
 | [`crates/kvm-cli`](../crates/kvm-cli) | CLI control & diagnostics (`yestkvm-cli`: `status`, `config`, `monitors`, `clipboard`, `windows`, `peers`, `connect`, `disconnect`, `add-peer`, `unpair`) |

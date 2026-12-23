@@ -812,13 +812,16 @@ fn create_platform_window_mgr(local_peer_id: PeerId, name: &str) -> Box<dyn Wind
     }
 }
 
-fn create_platform_clipboard() -> Box<dyn crate::ClipboardProvider> {
+fn create_platform_clipboard(
+    fetcher: Arc<crate::clipboard_files::FileFetcher>,
+) -> Box<dyn crate::ClipboardProvider> {
     #[cfg(target_os = "windows")]
     {
-        Box::new(crate::WindowsClipboardProvider::new())
+        Box::new(crate::WindowsClipboardProvider::with_file_paste(fetcher))
     }
     #[cfg(not(target_os = "windows"))]
     {
+        let _ = fetcher;
         Box::new(MockClipboardProvider::default())
     }
 }
@@ -4468,19 +4471,26 @@ async fn run_active_session(
     };
 
     let session = Arc::new(session);
+    // File copy messages come from worker threads and are sent from the session loop.
+    let (file_out_tx, file_out_rx) = flume::unbounded::<ControlMessage>();
+    let file_fetcher = crate::clipboard_files::FileFetcher::new(file_out_tx.clone());
     let mut coordinator = SessionCoordinator::start_full(
         session,
         local_peer_id,
         create_platform_capture(),
         create_platform_emulation(),
         create_platform_window_mgr(local_peer_id, &args.display_name),
-        create_platform_clipboard(),
+        create_platform_clipboard(Arc::clone(&file_fetcher)),
         Some(overlay_tx.clone()),
         config.network_quality,
         args.forward,
         initial_clipboard,
     )
     .expect("start SessionCoordinator");
+    coordinator.set_file_transfer(
+        crate::clipboard_files::FileServer::new(file_out_tx),
+        file_fetcher,
+    );
     let (p2p_ev_tx, p2p_ev_rx) = flume::unbounded::<ControlMessage>();
     coordinator.set_p2p_event_sender(p2p_ev_tx);
     let (stream_ev_tx, stream_ev_rx) = flume::unbounded::<ControlMessage>();
@@ -5066,6 +5076,11 @@ async fn run_active_session(
                     &remote_name,
                     video_streams.ipc_items(),
                 );
+            }
+            Ok(file_msg) = file_out_rx.recv_async() => {
+                if let Err(err) = coordinator.send_control_message(file_msg) {
+                    tracing::debug!(%err, "file copy message not sent");
+                }
             }
             Ok(stream_msg) = stream_ev_rx.recv_async() => {
                 video_streams.handle_control(stream_msg, &mut coordinator, ipc_state);

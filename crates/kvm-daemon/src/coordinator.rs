@@ -1,4 +1,5 @@
 use crate::clipboard::{ClipboardProvider, ClipboardSyncEngine, MockClipboardProvider};
+use crate::clipboard_files::{FileFetcher, FileServer};
 use crate::window_sync::UnifiedSwitcherEngine;
 use kvm_core::{
     DpiDeltaScaler, DpiScale, EdgeDetector, EdgeTransition, LockFreeDeltaCoalescer, ModifierKey,
@@ -36,6 +37,10 @@ pub struct SessionCoordinator {
     switcher: UnifiedSwitcherEngine,
     clipboard_engine: ClipboardSyncEngine,
     clipboard_provider: Box<dyn ClipboardProvider>,
+    /// Serves files copied here to the other PC.
+    file_server: Option<FileServer>,
+    /// Pulls files copied on the other PC while they are pasted here.
+    file_fetcher: Option<Arc<FileFetcher>>,
     topology: MonitorTopology,
     edge_detector: EdgeDetector,
     dpi_scaler: DpiDeltaScaler,
@@ -163,6 +168,8 @@ impl SessionCoordinator {
             switcher,
             clipboard_engine: ClipboardSyncEngine::new(clipboard_enabled),
             clipboard_provider,
+            file_server: None,
+            file_fetcher: None,
             topology: MonitorTopology::new(),
             edge_detector: EdgeDetector::default(),
             dpi_scaler: DpiDeltaScaler::default(),
@@ -205,6 +212,13 @@ impl SessionCoordinator {
 
     pub fn set_p2p_event_sender(&mut self, tx: flume::Sender<ControlMessage>) {
         self.p2p_ev_tx = Some(tx);
+    }
+
+    /// Turns on copying files between the PCs. The clipboard provider must paste through
+    /// the same `fetcher`.
+    pub fn set_file_transfer(&mut self, server: FileServer, fetcher: Arc<FileFetcher>) {
+        self.file_server = Some(server);
+        self.file_fetcher = Some(fetcher);
     }
 
     pub fn set_stream_event_sender(&mut self, tx: flume::Sender<ControlMessage>) {
@@ -581,6 +595,14 @@ impl SessionCoordinator {
         let count = msgs.len();
         for msg in msgs {
             let _ = self.session.send_control(msg);
+        }
+        if let Some((offer_id, paths)) = self.clipboard_engine.take_file_offer()
+            && let Some(server) = &self.file_server
+        {
+            server.offer(offer_id, paths);
+        }
+        if let Some(problem) = self.file_server.as_ref().and_then(FileServer::take_problem) {
+            self.clipboard_engine.note_event(problem);
         }
         Ok(count)
     }
@@ -1319,6 +1341,28 @@ impl SessionCoordinator {
                 };
                 self.topology.add_link(link);
                 self.topology.add_link(reciprocal);
+            }
+            ControlMessage::FileRead {
+                req_id,
+                transfer_id,
+                index,
+                offset,
+                len,
+            } => match &self.file_server {
+                Some(server) if self.clipboard_engine.is_enabled() => {
+                    server.read(req_id, transfer_id, index, offset, len);
+                }
+                _ => {
+                    let _ = self.session.send_control(ControlMessage::FileError {
+                        req_id,
+                        message: "clipboard sync is off on the other PC".into(),
+                    });
+                }
+            },
+            msg @ (ControlMessage::FileData { .. } | ControlMessage::FileError { .. }) => {
+                if let Some(fetcher) = &self.file_fetcher {
+                    fetcher.deliver(msg);
+                }
             }
             msg @ (ControlMessage::ClipboardOffer { .. }
             | ControlMessage::ClipboardChunk { .. }) => {
