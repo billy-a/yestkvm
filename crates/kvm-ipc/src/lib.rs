@@ -293,6 +293,10 @@ pub enum IpcRequest {
     StartWindowStream {
         window_id: WindowId,
     },
+    /// Open a window of the connected PC on this PC.
+    OpenPeerWindow {
+        window_id: WindowId,
+    },
     StartDisplayStream {
         monitor_id: String,
     },

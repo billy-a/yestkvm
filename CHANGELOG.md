@@ -2,6 +2,19 @@
 
 Release notes are taken from the section that matches the tag, so add one before tagging.
 
+## [0.1.0-beta.14]
+
+Use beta.14 on both PCs. Opening an app from the new list drops the connection when the other PC runs an older
+version.
+
+### Added
+- **Open an app of the other PC from the list.** The streaming list on the Link & Desk tab now also shows the apps on
+  the connected PC. **Open here** streams one to this PC, so you don't have to go to the other PC and drag it over.
+  Streaming must be on in Settings on both PCs. If the app can't be opened, the reason shows at the top of the window.
+
+### Changed
+- The list shows up to 20 apps per PC instead of 10.
+
 ## [0.1.0-beta.13]
 
 Copying files needs beta.13 on both PCs. Everything else works with beta.12 on the other PC.

@@ -46,6 +46,7 @@ enum UiCommand {
         quality_preset: String,
     },
     StartWindowStream(WindowId),
+    OpenPeerWindow(WindowId),
     StartDisplayStream(String),
     RefreshDisplayOutputs,
     InstallVdd,
@@ -789,6 +790,12 @@ fn apply_setup_snapshot(
         .collect();
     s.set_active_streams(ModelRc::from(Rc::new(VecModel::from(stream_rows))));
     s.set_has_connected_peer(has_peer);
+    s.set_connected_peer_name(
+        snap.connected_peer
+            .as_ref()
+            .map_or("the other PC", |p| p.display_name.as_str())
+            .into(),
+    );
 
     s.set_diag_rtt_text(rtt_text.into());
     let rtt_level = if !has_peer || d.rtt_us == 0 {
@@ -1035,6 +1042,40 @@ async fn apply_latest_snapshot(
     }
 }
 
+/// Apps to list for streaming: those on this PC, then those on the connected PC.
+fn streamable_windows(
+    local_peer: PeerId,
+    connected_peer: Option<PeerId>,
+    active_streams: &[kvm_ipc::ActiveStreamIpcItem],
+    windows: Vec<WindowInfo>,
+) -> (Vec<LocalWindowRow>, Vec<LocalWindowRow>) {
+    const MOST: usize = 20;
+    // The other PC lists the window that shows our app under the app's own name.
+    let ours_shown_there = |w: &WindowInfo| {
+        active_streams
+            .iter()
+            .any(|s| s.outbound && s.app_name == w.app_name && s.title == w.title)
+    };
+    let (local, others): (Vec<_>, Vec<_>) = windows
+        .into_iter()
+        .filter(|w| !kvm_daemon::runtime::is_own_window(&w.app_name, &w.title))
+        .partition(|w| w.peer_id == local_peer);
+    let row = |w: WindowInfo| LocalWindowRow {
+        window_id_str: w.window_id.0.to_string().into(),
+        app_name: w.app_name.into(),
+        title: w.title.into(),
+    };
+    (
+        local.into_iter().take(MOST).map(row).collect(),
+        others
+            .into_iter()
+            .filter(|w| Some(w.peer_id) == connected_peer && !ours_shown_there(w))
+            .take(MOST)
+            .map(row)
+            .collect(),
+    )
+}
+
 async fn send_ipc_command(
     cmd: UiCommand,
     weak_settings: &slint::Weak<SettingsWindow>,
@@ -1058,27 +1099,21 @@ async fn send_ipc_command(
             if let Ok(IpcResponse::SetupState(snap)) =
                 client.request(&IpcRequest::GetSetupState).await
             {
-                let local_windows: Vec<LocalWindowRow> = if snap.window_streaming_enabled
+                let (local_windows, peer_windows) = if snap.window_streaming_enabled
                     && let Ok(IpcResponse::Windows(wins)) = client
                         .request(&IpcRequest::ListWindows {
                             filter: String::new(),
                         })
                         .await
                 {
-                    wins.into_iter()
-                        .filter(|w| {
-                            w.peer_id == snap.local_peer_id
-                                && !kvm_daemon::runtime::is_own_window(&w.app_name, &w.title)
-                        })
-                        .take(10)
-                        .map(|w| LocalWindowRow {
-                            window_id_str: w.window_id.0.to_string().into(),
-                            app_name: w.app_name.into(),
-                            title: w.title.into(),
-                        })
-                        .collect()
+                    streamable_windows(
+                        snap.local_peer_id,
+                        snap.connected_peer.as_ref().map(|p| p.peer_id),
+                        &snap.active_streams,
+                        wins,
+                    )
                 } else {
-                    Vec::new()
+                    Default::default()
                 };
                 let weak_s = weak_settings.clone();
                 let cache_ref = Arc::clone(cache);
@@ -1090,6 +1125,7 @@ async fn send_ipc_command(
                     s.set_local_stream_windows(ModelRc::from(Rc::new(VecModel::from(
                         local_windows,
                     ))));
+                    s.set_peer_stream_windows(ModelRc::from(Rc::new(VecModel::from(peer_windows))));
                 });
             }
         }
@@ -1354,6 +1390,22 @@ async fn send_ipc_command(
             if let Ok(mut client) = IpcClient::connect(DEFAULT_IPC_ENDPOINT).await {
                 match client
                     .request(&IpcRequest::StartWindowStream { window_id })
+                    .await
+                {
+                    Ok(IpcResponse::Ok { message }) => {
+                        set_settings_banner(weak_settings, cache, message, false);
+                    }
+                    Ok(IpcResponse::Error(err)) => {
+                        set_settings_banner(weak_settings, cache, err, true);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        UiCommand::OpenPeerWindow(window_id) => {
+            if let Ok(mut client) = IpcClient::connect(DEFAULT_IPC_ENDPOINT).await {
+                match client
+                    .request(&IpcRequest::OpenPeerWindow { window_id })
                     .await
                 {
                     Ok(IpcResponse::Ok { message }) => {
@@ -2376,6 +2428,16 @@ fn main() {
         }
     });
 
+    settings.on_open_peer_window({
+        let tx = cmd_tx.clone();
+        move |wid_str| {
+            if let Ok(raw) = wid_str.parse::<u64>() {
+                let _ = tx.send(UiCommand::OpenPeerWindow(WindowId(raw)));
+                let _ = tx.send(UiCommand::RefreshSetupState);
+            }
+        }
+    });
+
     settings.on_start_window_stream({
         let tx = cmd_tx.clone();
         move |wid_str| {
@@ -2907,13 +2969,99 @@ mod tests {
         assert!(compute_overlay_height(15, true) > compute_overlay_height(15, false));
     }
 
-    /// Renders the switcher with 6, 14 and 40 windows to `target/switcher-*.png` for a look.
+    fn window_on(peer: PeerId, id: u64, app: &str, title: &str) -> WindowInfo {
+        WindowInfo {
+            peer_id: peer,
+            peer_name: String::new(),
+            window_id: WindowId(id),
+            app_name: app.into(),
+            title: title.into(),
+            icon_hash: None,
+            thumbnail_hash: None,
+            is_elevated: false,
+            last_active_ms: 0,
+        }
+    }
+
     #[test]
-    #[ignore = "writes images; run alone: cargo test -p kvm-ui -- --ignored render_switcher"]
-    fn render_switcher_preview() {
-        use slint::platform::software_renderer::{
-            MinimalSoftwareWindow, PremultipliedRgbaColor, RepaintBufferType,
+    fn streaming_list_separates_the_apps_of_both_pcs() {
+        let local = PeerId::from_bytes([1u8; 32]);
+        let remote = PeerId::from_bytes([2u8; 32]);
+        let windows = || {
+            vec![
+                window_on(local, 1, "Orca", "Orca"),
+                window_on(remote, 2, "chrome", "News"),
+                window_on(remote, 3, "yestkvm", "Yest KVM"),
+                window_on(remote, 4, "Code", "main.rs"),
+            ]
         };
+        let ids = |rows: &[LocalWindowRow]| -> Vec<String> {
+            rows.iter().map(|r| r.window_id_str.to_string()).collect()
+        };
+        let (here, there) = streamable_windows(local, None, &[], windows());
+        assert_eq!((ids(&here), ids(&there)), (vec!["1".into()], vec![]));
+
+        let (_, there) = streamable_windows(local, Some(remote), &[], windows());
+        assert_eq!(ids(&there), ["2", "4"]);
+
+        // `main.rs` runs here and is only shown there.
+        let sent = [kvm_ipc::ActiveStreamIpcItem {
+            stream_id: 9,
+            window_id: WindowId(8),
+            title: "main.rs".into(),
+            app_name: "Code".into(),
+            outbound: true,
+            width: 0,
+            height: 0,
+            fps: 0,
+            codec_name: String::new(),
+            game_mouse_locked: false,
+            is_display: false,
+        }];
+        let (_, there) = streamable_windows(local, Some(remote), &sent, windows());
+        assert_eq!(ids(&there), ["2"]);
+    }
+
+    /// Renders the streaming list to `target/streaming-list.png` for a look.
+    #[test]
+    #[ignore = "writes an image; run alone: cargo test -p kvm-ui -- --ignored render_streaming_list"]
+    fn render_streaming_list_preview() {
+        let window = offscreen_window();
+        let ui = SettingsWindow::new().unwrap();
+        let rows = |names: &[(&str, &str)]| {
+            let rows: Vec<_> = names
+                .iter()
+                .map(|(app, title)| LocalWindowRow {
+                    window_id_str: "1".into(),
+                    app_name: (*app).into(),
+                    title: (*title).into(),
+                })
+                .collect();
+            ModelRc::from(Rc::new(VecModel::from(rows)))
+        };
+        ui.set_window_streaming_enabled(true);
+        ui.set_has_connected_peer(true);
+        ui.set_connected_peer_name("BIL-TUF".into());
+        ui.set_display_outputs(ModelRc::from(Rc::new(VecModel::from(vec![
+            DisplayOutputRow {
+                title: "Primary Display".into(),
+                detail: "1920x1080 60 Hz".into(),
+                is_primary: true,
+                ..Default::default()
+            },
+        ]))));
+        ui.set_peer_stream_windows(rows(&[
+            ("chrome", "Inbox - Google Chrome"),
+            ("Code", "main.rs - Visual Studio Code"),
+            ("explorer", "Documents - File Explorer"),
+        ]));
+        ui.set_local_stream_windows(rows(&[("Orca", "Orca"), ("ms-teams", "Chat | Teams")]));
+        ui.show().unwrap();
+        write_window_png(&window, 980, 1100, "streaming-list");
+    }
+
+    fn offscreen_window() -> Rc<slint::platform::software_renderer::MinimalSoftwareWindow> {
+        use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
         struct Offscreen(Rc<MinimalSoftwareWindow>);
         impl slint::platform::Platform for Offscreen {
             fn create_window_adapter(
@@ -2924,6 +3072,44 @@ mod tests {
         }
         let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
         slint::platform::set_platform(Box::new(Offscreen(window.clone()))).unwrap();
+        window
+    }
+
+    /// Draws `window` at `w` x `h` into `target/<name>.png`.
+    fn write_window_png(
+        window: &slint::platform::software_renderer::MinimalSoftwareWindow,
+        w: usize,
+        h: usize,
+        name: &str,
+    ) {
+        use slint::platform::software_renderer::PremultipliedRgbaColor;
+        window.set_size(slint::PhysicalSize::new(w as u32, h as u32));
+        window.request_redraw();
+        let mut pixels = vec![PremultipliedRgbaColor::default(); w * h];
+        window.draw_if_needed(|renderer| {
+            renderer.render(&mut pixels, w);
+        });
+        let path = format!("{}/../../target/{name}.png", env!("CARGO_MANIFEST_DIR"));
+        let file = std::fs::File::create(&path).unwrap();
+        let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), w as u32, h as u32);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let rgba: Vec<u8> = pixels
+            .iter()
+            .flat_map(|p| [p.red, p.green, p.blue, 255])
+            .collect();
+        encoder
+            .write_header()
+            .unwrap()
+            .write_image_data(&rgba)
+            .unwrap();
+    }
+
+    /// Renders the switcher with 6, 14 and 40 windows to `target/switcher-*.png` for a look.
+    #[test]
+    #[ignore = "writes images; run alone: cargo test -p kvm-ui -- --ignored render_switcher"]
+    fn render_switcher_preview() {
+        let window = offscreen_window();
         let ui = UnifiedOverlay::new().unwrap();
         let local = PeerId::from_bytes([1u8; 32]);
         let remote = PeerId::from_bytes([2u8; 32]);
@@ -2960,30 +3146,8 @@ mod tests {
                 OVERLAY_WIDTH_PX as usize,
                 compute_overlay_height(shown, false) as usize,
             );
-            window.set_size(slint::PhysicalSize::new(w as u32, h as u32));
             ui.show().unwrap();
-            window.request_redraw();
-            let mut pixels = vec![PremultipliedRgbaColor::default(); w * h];
-            window.draw_if_needed(|renderer| {
-                renderer.render(&mut pixels, w);
-            });
-            let path = format!(
-                "{}/../../target/switcher-{count}.png",
-                env!("CARGO_MANIFEST_DIR")
-            );
-            let file = std::fs::File::create(&path).unwrap();
-            let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), w as u32, h as u32);
-            encoder.set_color(png::ColorType::Rgba);
-            encoder.set_depth(png::BitDepth::Eight);
-            let rgba: Vec<u8> = pixels
-                .iter()
-                .flat_map(|p| [p.red, p.green, p.blue, 255])
-                .collect();
-            encoder
-                .write_header()
-                .unwrap()
-                .write_image_data(&rgba)
-                .unwrap();
+            write_window_png(&window, w, h, &format!("switcher-{count}"));
         }
     }
 

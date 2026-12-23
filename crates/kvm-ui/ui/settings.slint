@@ -368,6 +368,39 @@ component SectionHeading inherits Text {
     letter-spacing: 0.4px;
 }
 
+/// Names the PC the apps below run on.
+component AppGroupHeading inherits Rectangle {
+    in property <string> text;
+    height: 30px;
+    Rectangle {
+        // Keeps the border of the list visible at both sides.
+        x: 1px;
+        width: parent.width - 2px;
+        background: Theme.bg-surface-subtle;
+    }
+    Rectangle {
+        y: 0px;
+        height: 1px;
+        background: Theme.border-subtle;
+    }
+    Rectangle {
+        y: parent.height - self.height;
+        height: 1px;
+        background: Theme.border-subtle;
+    }
+    Text {
+        x: 14px;
+        width: parent.width - 28px;
+        height: 100%;
+        text: root.text;
+        color: Theme.ink-secondary;
+        font-size: 11px;
+        font-weight: 600;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+}
+
 component WinScrollBar inherits Rectangle {
     in property <length> maximum: 0px;
     in property <length> page-size: 1px;
@@ -575,6 +608,8 @@ export component SettingsWindow inherits Window {
     in property <string> stream-capability-text: "";
     in property <bool> stream-hw-encoder: false;
     in property <[LocalWindowRow]> local-stream-windows: [];
+    in property <[LocalWindowRow]> peer-stream-windows: [];
+    in property <string> connected-peer-name: "the other PC";
     in property <[ActiveStreamRow]> active-streams: [];
     in property <bool> vdd-installed: false;
     in property <bool> vdd-extended: false;
@@ -627,6 +662,7 @@ export component SettingsWindow inherits Window {
     callback scan-direct-link();
     callback set-window-streaming(bool, bool, string);
     callback start-window-stream(string);
+    callback open-peer-window(string);
     callback start-display-stream(string);
     callback stop-window-stream(string);
     callback stop-all-window-streams();
@@ -1343,7 +1379,7 @@ export component SettingsWindow inherits Window {
                                 Text {
                                     text: root.active-streams.length > 0
                                         ? root.active-streams.length + " active · F11 fullscreen · Ctrl+Alt+D close · Ctrl+Alt+G mouse lock"
-                                        : (root.has-connected-peer ? "Drag an app to the edge next to the other PC, or pick one below" : "Connect to another PC first to start streaming");
+                                        : (root.has-connected-peer ? "Pick an app below, or drag one to the edge next to the other PC" : "Connect to another PC first to start streaming");
                                     color: root.active-streams.length > 0 ? Theme.accent : Theme.ink-muted;
                                     font-size: 11px;
                                     vertical-alignment: center;
@@ -1413,7 +1449,7 @@ export component SettingsWindow inherits Window {
                                     }
                                 }
 
-                                if root.display-outputs.length > 0 && (root.active-streams.length > 0 || root.local-stream-windows.length > 0): Rectangle {
+                                if root.display-outputs.length > 0 && root.active-streams.length > 0: Rectangle {
                                     height: 1px;
                                     background: Theme.border-subtle;
                                 }
@@ -1470,9 +1506,60 @@ export component SettingsWindow inherits Window {
                                     }
                                 }
 
-                                if root.active-streams.length > 0 && root.local-stream-windows.length > 0: Rectangle {
-                                    height: 1px;
-                                    background: Theme.border-subtle;
+                                if root.peer-stream-windows.length > 0: AppGroupHeading {
+                                    text: "Apps on " + root.connected-peer-name;
+                                }
+
+                                for win[widx] in root.peer-stream-windows: VerticalLayout {
+                                    if widx > 0: Rectangle {
+                                        height: 1px;
+                                        background: Theme.border-subtle;
+                                    }
+                                    Rectangle {
+                                        height: 44px;
+                                        HorizontalLayout {
+                                            padding-left: 14px;
+                                            padding-right: 14px;
+                                            spacing: 10px;
+
+                                            IconDevices {
+                                                y: (parent.height - self.height) / 2;
+                                                size: 14px;
+                                                color: Theme.ink-secondary;
+                                            }
+
+                                            VerticalLayout {
+                                                alignment: center;
+                                                horizontal-stretch: 1;
+                                                spacing: 1px;
+                                                Text {
+                                                    text: win.title;
+                                                    color: Theme.ink-primary;
+                                                    font-size: 12px;
+                                                    font-weight: 500;
+                                                    overflow: elide;
+                                                }
+                                                Text {
+                                                    text: win.app-name;
+                                                    color: Theme.ink-secondary;
+                                                    font-size: 11px;
+                                                    overflow: elide;
+                                                }
+                                            }
+
+                                            WinButton {
+                                                y: (parent.height - self.height) / 2;
+                                                label: "Open here";
+                                                variant: "primary";
+                                                disabled: !root.has-connected-peer;
+                                                clicked => { root.open-peer-window(win.window-id-str); }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                if root.local-stream-windows.length > 0: AppGroupHeading {
+                                    text: "Apps on this PC";
                                 }
 
                                 for win[widx] in root.local-stream-windows: VerticalLayout {
@@ -1523,7 +1610,7 @@ export component SettingsWindow inherits Window {
                                     }
                                 }
 
-                                if root.display-outputs.length == 0 && root.active-streams.length == 0 && root.local-stream-windows.length == 0: Rectangle {
+                                if root.display-outputs.length == 0 && root.active-streams.length == 0 && root.local-stream-windows.length == 0 && root.peer-stream-windows.length == 0: Rectangle {
                                     height: 44px;
                                     HorizontalLayout {
                                         padding-left: 14px;

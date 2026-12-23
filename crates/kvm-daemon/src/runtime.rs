@@ -874,6 +874,10 @@ enum DaemonCommand {
         window_id: WindowId,
         reply: oneshot::Sender<Result<u64, String>>,
     },
+    OpenPeerWindow {
+        window_id: WindowId,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
     StartDisplayStream {
         monitor_id: String,
         reply: oneshot::Sender<Result<u64, String>>,
@@ -1675,6 +1679,43 @@ fn spawn_local_ipc_server(
                                             "Connect to another PC first before streaming a window."
                                                 .into(),
                                         )
+                                    };
+                                    let _ = conn.send(&resp).await;
+                                }
+                                Ok(IpcRequest::OpenPeerWindow { window_id }) => {
+                                    let cmd_tx = state_ref
+                                        .lock()
+                                        .expect("ipc snapshot mutex")
+                                        .cmd_tx
+                                        .clone();
+                                    let (reply_tx, reply_rx) = oneshot::channel();
+                                    let sent = match cmd_tx {
+                                        Some(tx) => tx
+                                            .send(DaemonCommand::OpenPeerWindow {
+                                                window_id,
+                                                reply: reply_tx,
+                                            })
+                                            .await
+                                            .is_ok(),
+                                        None => false,
+                                    };
+                                    let resp = if !sent {
+                                        IpcResponse::Error("Connect to another PC first.".into())
+                                    } else {
+                                        match tokio::time::timeout(Duration::from_secs(5), reply_rx)
+                                            .await
+                                        {
+                                            Ok(Ok(Ok(()))) => IpcResponse::Ok {
+                                                message: "Opening the app on this PC.".into(),
+                                            },
+                                            Ok(Ok(Err(err))) => IpcResponse::Error(err),
+                                            Ok(Err(_)) => IpcResponse::Error(
+                                                "The connection to the other PC closed.".into(),
+                                            ),
+                                            Err(_) => IpcResponse::Error(
+                                                "The other PC did not answer.".into(),
+                                            ),
+                                        }
                                     };
                                     let _ = conn.send(&resp).await;
                                 }
@@ -3235,6 +3276,8 @@ struct ActiveVideoStreams {
     /// When a taskbar click on an app shown on the peer was last passed on.
     last_taskbar_toggle: Option<Instant>,
     receivers: HashMap<u64, WindowStreamReceiverHandle>,
+    /// Windows we asked the peer to stream here, and who waits for the answer.
+    asked_for: HashMap<WindowId, oneshot::Sender<Result<(), String>>>,
     closing: Vec<std::thread::JoinHandle<()>>,
     /// Hash of the app icon each viewer shows.
     viewer_icons: HashMap<u64, [u8; 32]>,
@@ -3281,6 +3324,7 @@ impl ActiveVideoStreams {
             active_parked: None,
             last_taskbar_toggle: None,
             receivers: HashMap::new(),
+            asked_for: HashMap::new(),
             closing: Vec::new(),
             viewer_icons: HashMap::new(),
             drag_released_seq: 0,
@@ -3709,6 +3753,61 @@ impl ActiveVideoStreams {
         out
     }
 
+    /// Asks the peer to stream its window `window_id` here. `reply` gets the peer's answer.
+    fn ask_for_window(
+        &mut self,
+        window_id: WindowId,
+        reply: oneshot::Sender<Result<(), String>>,
+        coordinator: &SessionCoordinator,
+    ) {
+        let refused = if !self.enabled {
+            Some("Streaming is off. Turn it on in Settings first.".to_string())
+        } else if self
+            .receivers
+            .values()
+            .map(WindowStreamReceiverHandle::stats)
+            .any(|s| !s.is_display && s.window_id == window_id)
+        {
+            Some("That app is already open on this PC.".into())
+        } else if self.receivers.len() >= 4 {
+            Some("At most 4 apps can be open here at once. Close one first.".into())
+        } else {
+            coordinator
+                .send_control_message(ControlMessage::WindowStreamRequest { window_id })
+                .err()
+        };
+        match refused {
+            Some(err) => {
+                let _ = reply.send(Err(err));
+            }
+            None => {
+                self.asked_for.insert(window_id, reply);
+            }
+        }
+    }
+
+    /// The peer wants to use our window `window_id` on its side.
+    fn send_window_on_request(
+        &mut self,
+        window_id: WindowId,
+        coordinator: &mut SessionCoordinator,
+    ) -> Result<(), String> {
+        if !self.enabled {
+            return Err("Streaming is off on the other PC. Turn it on in Settings there.".into());
+        }
+        let _ = coordinator.switcher_mut().refresh_local_windows();
+        if coordinator
+            .switcher()
+            .find_local_window(window_id)
+            .is_some()
+        {
+            // A minimized window has nothing to capture. Leaves the active window alone.
+            kvm_stream::unminimize_window(window_id.0);
+        }
+        self.start_outbound_window(window_id, StreamSpawnMode::NormalWindow, coordinator)
+            .map(|_| ())
+    }
+
     fn start_outbound_window(
         &mut self,
         window_id: WindowId,
@@ -3955,6 +4054,9 @@ impl ActiveVideoStreams {
                 stream_key,
                 connect_port,
             } => {
+                if let Some(reply) = self.asked_for.remove(&window_id) {
+                    let _ = reply.send(Ok(()));
+                }
                 if !self.enabled {
                     let _ = coordinator.send_control_message(ControlMessage::WindowStreamAnswer {
                         stream_id,
@@ -4132,6 +4234,22 @@ impl ActiveVideoStreams {
             ControlMessage::WindowStreamCursor { stream_id, cursor } => {
                 if let Some(receiver) = self.receivers.get(&stream_id) {
                     receiver.set_cursor(cursor);
+                }
+            }
+            ControlMessage::WindowStreamRequest { window_id } => {
+                match self.send_window_on_request(window_id, coordinator) {
+                    Ok(()) => turn_on_virtual_display_for_sent_app(ipc_state, coordinator),
+                    Err(reason) => {
+                        tracing::info!(%reason, ?window_id, "app asked for by the peer not sent");
+                        let _ = coordinator.send_control_message(
+                            ControlMessage::WindowStreamDeclined { window_id, reason },
+                        );
+                    }
+                }
+            }
+            ControlMessage::WindowStreamDeclined { window_id, reason } => {
+                if let Some(reply) = self.asked_for.remove(&window_id) {
+                    let _ = reply.send(Err(reason));
                 }
             }
             ControlMessage::WindowStreamToggle { stream_id } => {
@@ -5043,6 +5161,9 @@ async fn run_active_session(
                         }
                         let _ = reply.send(res);
                     }
+                    DaemonCommand::OpenPeerWindow { window_id, reply } => {
+                        video_streams.ask_for_window(window_id, reply, &coordinator);
+                    }
                     DaemonCommand::StartDisplayStream { monitor_id, reply } => {
                         let res = video_streams.start_outbound_display(monitor_id, &mut coordinator);
                         let _ = reply.send(res);
@@ -5340,6 +5461,7 @@ fn handle_daemon_command(
         | DaemonCommand::SetDirectP2p { .. }
         | DaemonCommand::SetWindowStreaming { .. }
         | DaemonCommand::StartWindowStream { .. }
+        | DaemonCommand::OpenPeerWindow { .. }
         | DaemonCommand::StartDisplayStream { .. }
         | DaemonCommand::StopWindowStream { .. }
         | DaemonCommand::ResyncMonitors
@@ -5469,6 +5591,151 @@ mod tests {
         );
         assert!(streams.apply_viewer_quality(3, wanted));
         assert_eq!(streams.pending_outbound[&3].preset, wanted);
+    }
+
+    /// Two PCs connected over loopback; the first has `windows` open.
+    async fn two_pcs(windows: Vec<WindowInfo>) -> [(SessionCoordinator, ActiveVideoStreams); 2] {
+        let any = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+        let id_a = DeviceIdentity::load_or_create(&mut InMemorySecretStore::new()).unwrap();
+        let id_b = DeviceIdentity::load_or_create(&mut InMemorySecretStore::new()).unwrap();
+        let config = HybridConfig::default();
+        let listener = HybridListener::bind(any, any, id_b.keypair.clone(), "B", config)
+            .await
+            .unwrap();
+        let addr = listener.local_tcp_addr().unwrap();
+        let allow = PeerAuthPolicy::TofuPairing(Arc::new(|_, _| true));
+        let (a, b) = tokio::join!(
+            HybridSession::connect_pairing(
+                addr,
+                any,
+                &id_a.keypair,
+                "A",
+                allow.clone(),
+                HybridConfig::default(),
+            ),
+            listener.accept(allow),
+        );
+        [(a.unwrap(), id_a, windows), (b.unwrap(), id_b, Vec::new())].map(|(sess, id, windows)| {
+            let coordinator = SessionCoordinator::start_full(
+                Arc::new(sess),
+                id.peer_id(),
+                Box::new(kvm_input_capture::mock::MockInputCapture::new()),
+                Box::new(kvm_input_emulation::mock::MockInputEmulation::default()),
+                Box::new(kvm_window_mgr::mock::MockWindowManager::new(windows)),
+                Box::new(MockClipboardProvider::default()),
+                None,
+                NetworkQuality::WifiGood,
+                false,
+                false,
+            )
+            .unwrap();
+            (coordinator, quality_test_streams())
+        })
+    }
+
+    /// Steps `coordinator` until a stream message arrives, and returns it.
+    async fn next_stream_message(coordinator: &mut SessionCoordinator) -> ControlMessage {
+        let (tx, rx) = flume::unbounded();
+        coordinator.set_stream_event_sender(tx);
+        for _ in 0..20 {
+            let _ = tokio::time::timeout(Duration::from_secs(2), coordinator.step())
+                .await
+                .expect("a message");
+            if let Ok(msg) = rx.try_recv() {
+                return msg;
+            }
+        }
+        panic!("no stream message arrived");
+    }
+
+    #[tokio::test]
+    async fn an_app_picked_from_the_other_pc_is_offered_or_the_reason_comes_back() {
+        // Not a real window handle on this PC.
+        let app = WindowId(0xFFFF_FFF1);
+        let [
+            (mut has_app, mut has_app_streams),
+            (mut wants, mut wants_streams),
+        ] = two_pcs(vec![WindowInfo {
+            peer_id: PeerId::from_bytes([0u8; 32]),
+            peer_name: "A".into(),
+            window_id: app,
+            app_name: "notepad".into(),
+            title: "notes.txt".into(),
+            icon_hash: None,
+            thumbnail_hash: None,
+            is_elevated: false,
+            last_active_ms: 1,
+        }])
+        .await;
+        let mut state = IpcSnapshotState::new(
+            PeerId::from_bytes([0u8; 32]),
+            Vec::new(),
+            serde_json::from_value(serde_json::json!({
+                "display_name": "A",
+                "listen_port": 0,
+                "udp_port": 0,
+                "clipboard_enabled": false,
+                "unified_alt_tab": false,
+                "network_profile": "",
+            }))
+            .unwrap(),
+            None,
+            true,
+            DirectLinkCapability::default(),
+            StreamCapabilities {
+                supported: true,
+                hw_encoder: false,
+                encoder_name: String::new(),
+                summary: String::new(),
+            },
+        );
+        // Keeps the test from switching on the real virtual monitor of this PC.
+        state.virtual_monitor_starting = true;
+        let state = Arc::new(Mutex::new(state));
+
+        // An open app: the other PC offers it.
+        let (reply, mut answer) = oneshot::channel();
+        wants_streams.ask_for_window(app, reply, &wants);
+        let msg = next_stream_message(&mut has_app).await;
+        assert_eq!(msg, ControlMessage::WindowStreamRequest { window_id: app });
+        has_app_streams.handle_control(msg, &mut has_app, &state);
+        let offer = next_stream_message(&mut wants).await;
+        assert!(
+            matches!(&offer, ControlMessage::WindowStreamOffer { window_id, title, .. }
+                if *window_id == app && title == "notes.txt"),
+            "{offer:?}"
+        );
+        assert!(answer.try_recv().is_err(), "answered before the offer");
+        wants_streams.handle_control(offer, &mut wants, &state);
+        assert_eq!(answer.await.unwrap(), Ok(()));
+
+        // An app closed in the meantime, then streaming switched off there.
+        let _ = next_stream_message(&mut has_app).await;
+        for (window, enabled, reason) in [
+            (WindowId(0xFFFF_FFF2), true, "no longer available"),
+            (app, false, "Streaming is off on the other PC"),
+        ] {
+            has_app_streams.enabled = enabled;
+            let (reply, answer) = oneshot::channel();
+            wants_streams.ask_for_window(window, reply, &wants);
+            let msg = loop {
+                let msg = next_stream_message(&mut has_app).await;
+                if matches!(msg, ControlMessage::WindowStreamRequest { .. }) {
+                    break msg;
+                }
+            };
+            has_app_streams.handle_control(msg, &mut has_app, &state);
+            let declined = next_stream_message(&mut wants).await;
+            wants_streams.handle_control(declined, &mut wants, &state);
+            let err = answer.await.unwrap().unwrap_err();
+            assert!(err.contains(reason), "{err}");
+        }
+
+        // Switched off here: nothing is sent at all.
+        wants_streams.enabled = false;
+        let (reply, answer) = oneshot::channel();
+        wants_streams.ask_for_window(app, reply, &wants);
+        assert!(answer.await.unwrap().is_err());
     }
 
     #[tokio::test]

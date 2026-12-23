@@ -1451,7 +1451,9 @@ impl SessionCoordinator {
             | ControlMessage::WindowStreamCursor { .. }
             | ControlMessage::WindowStreamKeyframeReq { .. }
             | ControlMessage::WindowStreamQuality { .. }
-            | ControlMessage::WindowStreamToggle { .. }) => {
+            | ControlMessage::WindowStreamToggle { .. }
+            | ControlMessage::WindowStreamRequest { .. }
+            | ControlMessage::WindowStreamDeclined { .. }) => {
                 if let Some(tx) = &self.stream_ev_tx {
                     let _ = tx.try_send(msg);
                 }

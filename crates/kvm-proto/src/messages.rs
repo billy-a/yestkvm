@@ -303,6 +303,15 @@ pub enum ControlMessage {
         req_id: u64,
         message: String,
     },
+    /// Asks the other PC to stream one of its windows here. It answers with a
+    /// `WindowStreamOffer` for that window or with `WindowStreamDeclined`.
+    WindowStreamRequest {
+        window_id: WindowId,
+    },
+    WindowStreamDeclined {
+        window_id: WindowId,
+        reason: String,
+    },
 }
 
 impl ControlMessage {
@@ -312,6 +321,8 @@ impl ControlMessage {
             Self::FocusWindowReq { .. }
             | Self::FocusWindowResp { .. }
             | Self::WindowStreamToggle { .. }
+            | Self::WindowStreamRequest { .. }
+            | Self::WindowStreamDeclined { .. }
             | Self::KeyEvent { .. }
             | Self::MouseButton { .. }
             | Self::MouseWheel { .. }
