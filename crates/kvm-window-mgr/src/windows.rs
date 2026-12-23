@@ -995,9 +995,12 @@ fn read_window_title(hwnd: HWND) -> String {
     if len <= 0 {
         return String::new();
     }
-    String::from_utf16_lossy(&buf[..len as usize])
-        .trim()
-        .to_string()
+    one_line(&String::from_utf16_lossy(&buf[..len as usize]))
+}
+
+/// Some pages put line breaks in their title. Windows shows those on one line, and so do we.
+fn one_line(title: &str) -> String {
+    title.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn exe_stem_or_default(exe_path: &str) -> String {
@@ -1532,6 +1535,15 @@ unsafe extern "system" fn win_event_proc(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn line_breaks_in_a_title_become_spaces() {
+        assert_eq!(
+            one_line(" First line\r\n\n Second  - App "),
+            "First line Second - App"
+        );
+        assert_eq!(one_line("Docs - Edited"), "Docs - Edited");
+    }
 
     #[test]
     fn cursors_are_sent_by_number_or_as_pixels() {

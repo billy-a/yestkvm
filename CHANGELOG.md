@@ -2,6 +2,12 @@
 
 Release notes are taken from the section that matches the tag, so add one before tagging.
 
+## [0.1.0-beta.16]
+
+### Fixed
+- Window titles with line breaks no longer run into the next row of the streaming list. Titles come from the PC the
+  app runs on, so update both PCs.
+
 ## [0.1.0-beta.15]
 
 Use beta.15 on both PCs. The fixes are on the PC the app is streamed from.
