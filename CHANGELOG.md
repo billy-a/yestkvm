@@ -2,6 +2,32 @@
 
 Release notes are taken from the section that matches the tag, so add one before tagging.
 
+## [0.1.0-beta.18]
+
+Use beta.18 on all PCs. With an older version on the other PC, the microphone and gamepads don't work, and moving it to
+another edge leaves the old edge active there.
+
+### Added
+- **More than two PCs.** Connect up to four other PCs and give each its own edge of the screen. The mouse also passes
+  through a PC in the middle to the next one. The shortcut to switch PC goes to each PC in turn. Copied text and images
+  reach all PCs. Streaming, Alt+Tab over both PCs and Wi-Fi Direct still work with one PC at a time, the one marked in
+  the list.
+- **Share this PC's microphone.** Programs on the other PC can record it. Install
+  [VB-CABLE](https://vb-audio.com/Cable/) on that PC and pick `CABLE Output` as the microphone there. Check your default
+  speakers afterwards, because installing it can change them.
+- **Share this PC's gamepads.** Games on the other PC get them while you control it. That PC needs the
+  [ViGEmBus](https://github.com/nefarius/ViGEmBus/releases) driver. Works with Xbox gamepads and those that act like one,
+  without vibration.
+- `yestkvm disconnect <PC>` disconnects from one PC.
+
+### Changed
+- Every PC keeps its own edge, and is found again by itself after a restart.
+- A PC can connect while another one is being used or is waiting for a pairing answer.
+
+### Fixed
+- Picking another edge no longer leaves the old one active as well.
+- Connecting works when Windows has reserved UDP port 24801 for something else.
+
 ## [0.1.0-beta.17]
 
 Use beta.17 on both PCs. An older version on the other PC drops the connection when you use a shortcut to switch PC or

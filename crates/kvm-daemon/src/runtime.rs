@@ -1103,6 +1103,25 @@ impl IpcSnapshotState {
         own
     }
 
+    /// Takes the session with `peer` off the list. Does nothing unless it crashed.
+    fn clear_session(&mut self, peer: PeerId) {
+        self.others.retain(|other| {
+            other
+                .lock()
+                .is_ok_and(|other| other.connected_peer != Some(peer))
+        });
+        if self.connected_peer == Some(peer) {
+            tracing::error!(peer = %peer.short_hex(), "the session ended without cleaning up");
+            self.connected_peer = None;
+            self.connected_peer_name = None;
+            self.active_peer = None;
+            self.cmd_tx = None;
+            self.active_streams.clear();
+            self.connection_status = READY.into();
+            self.end_p2p();
+        }
+    }
+
     /// Takes the main place for `peer` when it is free.
     fn claim_main(&mut self, peer: PeerId) -> bool {
         let kept_for_another = self
@@ -1285,7 +1304,9 @@ fn build_setup_state(state: &IpcSnapshotState, store: &dyn SecretStore) -> Setup
     });
     let connection_status = match connected_peers.as_slice() {
         [] => state.connection_status.clone(),
-        [only] if only.main => state.connection_status.clone(),
+        [only] if state.config.p2p_active => {
+            format!("Connected to {} (Direct P2P)", only.display_name)
+        }
         several => {
             let names: Vec<&str> = several.iter().map(|p| p.display_name.as_str()).collect();
             format!("Connected to {}", names.join(", "))
@@ -2787,6 +2808,7 @@ impl App {
                     }
                     PeerEvent::Ended(peer) => {
                         reconnects.remove(&peer);
+                        self.lock().clear_session(peer);
                         if let Some(ended) = live.remove(&peer)
                             && let Ok(new) = ended.left.try_recv()
                         {
@@ -6441,6 +6463,13 @@ mod tests {
         a.until(|a| a.edge_to(&b) == Some(ScreenEdge::Left)).await;
         assert_eq!(a.edge_to(&c), Some(ScreenEdge::Right));
         b.until(|b| b.edge_to(&a) == Some(ScreenEdge::Right)).await;
+
+        // Trying another PC in vain leaves the status alone.
+        a.app.lock().connection_status = "Ready. Connection timed out.".into();
+        let status = build_setup_state(&a.app.lock(), &InMemorySecretStore::new());
+        assert_eq!(status.connection_status, "Connected to B, C");
+        assert_eq!(status.connected_peer.map(|p| p.peer_id), Some(b.id()));
+        assert_eq!(status.links.len(), 4, "there and back for both");
 
         // A setting reaches every session.
         tell_sessions(&a.app.state, |reply| DaemonCommand::SetCursorLocked {

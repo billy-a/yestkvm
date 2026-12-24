@@ -5,7 +5,7 @@
 <h1 align="center">Yest KVM</h1>
 
 <p align="center">
-  <strong>One mouse and keyboard for two Windows PCs on the same network.</strong><br>
+  <strong>One mouse and keyboard for the Windows PCs on your desk.</strong><br>
   Move the cursor past the edge of the screen and you are on the other PC.
 </p>
 
@@ -24,9 +24,9 @@
   <a href="https://github.com/sponsors/billy-a"><img src="https://img.shields.io/badge/Sponsor-billy--a-EA4AAA?logo=githubsponsors&logoColor=white" alt="Sponsor on GitHub"></a>
 </p>
 
-If you have two PCs on your desk, you do not need two keyboards. Yest KVM lets one mouse and keyboard control both. It is free and open source, there is no account and no cloud server, and traffic between the PCs is encrypted.
+If you have two PCs on your desk, you do not need two keyboards. Yest KVM lets one mouse and keyboard control both, and up to four other PCs if you have more. It is free and open source, there is no account and no cloud server, and traffic between the PCs is encrypted.
 
-Copy text or an image on one PC and you can paste it on the other. Files and folders work too, in Explorer and in apps that accept files from the clipboard, or you can drag them past the edge of the screen. You can also hear the other PC on this one. Files and sound are new and still experimental.
+Copy text or an image on one PC and you can paste it on the other. Files and folders work too, in Explorer and in apps that accept files from the clipboard, or you can drag them past the edge of the screen. You can also hear the other PC on this one, and share your microphone and gamepad with it. Those two need a free driver on the other PC, VB-CABLE or ViGEmBus, which you install yourself. Files, sound, microphone, gamepads and using more than two PCs are new and still experimental.
 
 Two more things are in there, both still experimental and off by default. You can drag a window to the screen edge and use it on the other PC while it keeps running on the first, or pick an app of the other PC from a list and open it here. You can also have Alt+Tab list the windows of both PCs.
 
@@ -40,6 +40,7 @@ You need Yest KVM on both PCs, in the same version. Get it from [Releases](https
 2. On one PC, click Connect next to the other PC. If it is not listed, type its IP address.
 3. Both PCs show a 6-digit code. If the codes match, click Approve & Pair on the PC that received the request.
 4. Pick the screen edge that faces the other PC: left, right, top or bottom.
+5. More PCs? Connect them the same way and give each its own edge.
 
 Now push the cursor past that edge. If it ever gets stuck on the wrong side, press `Ctrl+Alt+Backspace` or tap `Scroll Lock` twice and you have your mouse back.
 

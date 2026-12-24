@@ -177,6 +177,9 @@ When remote streaming or Unified Alt+Tab is explicitly enabled:
 7. Input routing identifies the active destination unambiguously.
 8. Disconnecting one peer restores local control without disrupting local workflows.
 9. Users can disconnect cleanly without restarting the daemon.
+10. Up to four PCs can be connected at once, each at its own edge. Putting a PC at an edge that is taken moves the other one to a free edge.
+11. Only one PC has the mouse and keyboard at a time. What a PC in the middle passes on ends when its peer takes the mouse back or disconnects.
+12. Features that work with one PC at a time (streaming, shared Alt+Tab, Wi-Fi Direct) say so and stay with the PC that connected first.
 
 ### 10. Resolution & Display Rules
 
@@ -317,11 +320,11 @@ A UI toggle or control never counts as an implemented feature on its own.
 
 ### G. Peripheral & Audio Management
 
-Optional extensions (sound, file transfer) stay separate from the core KVM, which keeps working without them. Sound is off by default. Microphone, USB, gamepad and printer redirection need third-party drivers and are not built.
+Optional extensions (sound, file transfer) stay separate from the core KVM, which keeps working without them. Sound, microphone and gamepads are off by default. The microphone and gamepads can only be turned on at the PC they are plugged into. They need a driver of someone else on the receiving PC (VB-CABLE, ViGEmBus), which the user installs; without it Yest KVM says what is missing. USB and printer redirection are out of scope. Windows can share printers by itself.
 
 ### H. Session & Workspace Persistence
 
-Persists workspace preferences (`preferred_edge`, `dpi_scaling_enabled`, `mouse_sensitivity_pct`, `clipboard_enabled`, `unified_alt_tab`, `drag_to_stream_enabled`, `stream_quality_preset`, and safe `window_streaming_enabled: false` default) plus cryptographic identity and paired peer pins across restarts.
+Persists workspace preferences (the edge and address of each PC, `dpi_scaling_enabled`, `mouse_sensitivity_pct`, `clipboard_enabled`, `unified_alt_tab`, `drag_to_stream_enabled`, `stream_quality_preset`, and safe `window_streaming_enabled: false` default) plus cryptographic identity and paired peer pins across restarts.
 
 ### I. Privacy & Security
 

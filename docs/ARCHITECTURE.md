@@ -14,6 +14,15 @@ Mouse movement goes over UDP and everything else over TCP, so a slow clipboard t
 - TCP (`TCP_NODELAY`) sends by priority. Focus requests, keys, clicks and edge events go first, then window and monitor lists, then icons, 16 KiB clipboard chunks and 56 KiB pieces of copied files.
 - Pairing uses Noise `XX` and shows a 6-digit code to compare on both PCs. Later connections use Noise `IK`.
 
+## Several PCs
+
+Each connected PC has its own session on its own thread, with its own `SessionCoordinator`, clipboard engine and edge links. What a process can only have once is shared:
+
+- The input capture. `InputHub` starts it once and gives everything to the session that has the turn. When the PC of one session controls this one and its cursor crosses to another PC, that session hands its input to the hub as if it was made here.
+- Streaming, the shared Alt+Tab and Wi-Fi Direct belong to the main session. If its PC is gone for 20 seconds, or the user disconnects it, the next session takes over.
+
+One listener accepts all sessions and video sockets. The first session gets UDP port 24801 and the others get any free port, which the handshake tells the other side.
+
 ## Fast mice
 
 Mice that report at 1000 to 8000 Hz would flood the network. The OS hook only adds movement to a lock-free counter and never waits. A separate task sends the total 250 to 1000 times a second, which is 87.5% to 96.9% fewer packets at 8000 Hz. Clicks and keys flush it right away. Fractions of a pixel left over from display scaling are kept for the next move (`DpiDeltaScaler`).
@@ -31,11 +40,12 @@ The macOS app is not signed. Its bundle files are [`Info.plist`](../packaging/ma
 | [`crates/kvm-core`](../crates/kvm-core) | OS-agnostic state machine, lock-free 8000Hz coalescer, `MonitorTopology`, `EdgeDetector`, `DpiDeltaScaler`, modifier anti-stuck-keys tracker, `nucleo-matcher` MRU Unified Alt+Tab aggregator |
 | [`crates/kvm-proto`](../crates/kvm-proto) | 40-byte ChaCha20-Poly1305 UDP fast datagrams + replay guard, Noise `XX`/`IK` `HybridSession`, priority-scheduled `TCP_NODELAY` control channel, SHA-256 icon cache |
 | [`crates/kvm-discovery`](../crates/kvm-discovery) | `mdns-sd` (`_yestkvm._tcp.local.`), manual IP fallback, 6-digit TOFU codes, Windows Credential Manager (`CredWriteW`) & `INetworkListManager` firewall detection, macOS `/usr/bin/security` Keychain backend |
-| [`crates/kvm-input-capture`](../crates/kvm-input-capture) | `InputCapture` trait + Windows `GetMessageW` `WH_KEYBOARD_LL` / Raw Input mouse-only capture + Alt+Tab swallow + macOS `CGEventTap` stub + `MockInputCapture` |
+| [`crates/kvm-input-capture`](../crates/kvm-input-capture) | `InputCapture` trait + Windows `GetMessageW` `WH_KEYBOARD_LL` / Raw Input mouse-only capture + Alt+Tab swallow + `InputHub` that shares one capture between sessions + macOS `CGEventTap` stub + `MockInputCapture` |
 | [`crates/kvm-input-emulation`](../crates/kvm-input-emulation) | `InputEmulation` trait + Windows `SendInput` (`dwExtraInfo` echo tag + `release_modifiers`) + macOS `CGEventPost` stub + `MockInputEmulation` |
 | [`crates/kvm-window-mgr`](../crates/kvm-window-mgr) | `WindowManager` trait + Windows 4-layer `EnumWindows`/`DWMWA_CLOAKED` filter, `SendMessageTimeoutW` icons, `EnumDisplayMonitors`/`GetDpiForMonitor`, `SetWinEventHook` watcher + macOS Accessibility-first / 3× Electron retry logic |
 | [`crates/kvm-ipc`](../crates/kvm-ipc) | Local daemon <-> UI/CLI IPC protocol (`\\.\pipe\yestkvm-daemon` with remote client rejection on Windows; Unix socket on macOS/Linux) |
 | [`crates/kvm-daemon`](../crates/kvm-daemon) | Persistent background daemon binary (`yestkvm-daemon`) with `SessionCoordinator`, `UnifiedSwitcherEngine`, `ClipboardSyncEngine` (UTF-8, PNG) the file copy in `clipboard_files.rs` and file dragging in `file_drag.rs` |
-| [`crates/kvm-audio`](../crates/kvm-audio) | Records what this PC plays, without Yest KVM itself (WASAPI process loopback), and plays the other PC's sound through a small buffer |
+| [`crates/kvm-audio`](../crates/kvm-audio) | Records what this PC plays, without Yest KVM itself (WASAPI process loopback), and plays the other PC's sound through a small buffer. Does the same for the microphone, into VB-CABLE |
+| [`crates/kvm-gamepad`](../crates/kvm-gamepad) | Reads XInput gamepads, and shows those of another PC to games through the ViGEmBus driver |
 | [`crates/kvm-ui`](../crates/kvm-ui) | Produces the single `yestkvm` executable bundling the Slint CPU Software Renderer (`--settings`, `--tray`, Unified Alt+Tab overlay), embedded background KVM daemon, and CLI (`--daemon`, `status`, etc.) |
 | [`crates/kvm-cli`](../crates/kvm-cli) | CLI control & diagnostics (`yestkvm-cli`: `status`, `config`, `monitors`, `clipboard`, `set`, `windows`, `peers`, `connect`, `disconnect`, `add-peer`, `unpair`) |
