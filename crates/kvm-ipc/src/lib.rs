@@ -294,6 +294,11 @@ pub enum IpcRequest {
         enabled: bool,
     },
     ScanDirectLink,
+    /// With `hold` nothing uses the microphone and gamepad drivers, so one can be removed. Without
+    /// it other PCs are told that they can send their microphone and gamepads again.
+    HoldDrivers {
+        hold: bool,
+    },
     SetWindowStreaming {
         enabled: bool,
         drag_to_stream: bool,

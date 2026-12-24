@@ -27,6 +27,16 @@ export struct PairedPeerRow {
     connected: bool,
 }
 
+// A driver of someone else that Yest KVM can install and remove.
+export struct DriverRow {
+    id: string,
+    title: string,
+    detail: string,
+    installed: bool,
+    // Being installed or removed.
+    busy: bool,
+}
+
 // A PC with a running session.
 export struct ConnectedPeerRow {
     name: string,
@@ -742,6 +752,7 @@ export component SettingsWindow inherits Window {
     in property <string> connected-peer-name: "the other PC";
     in property <[ActiveStreamRow]> active-streams: [];
     in property <bool> vdd-installed: false;
+    in property <[DriverRow]> drivers: [];
     in property <bool> vdd-extended: false;
     in property <string> vdd-status-text: "Checking displays...";
     in property <[DisplayOutputRow]> display-outputs: [];
@@ -806,6 +817,7 @@ export component SettingsWindow inherits Window {
     callback open-display-settings();
     callback refresh-displays();
     callback connect-peer(string);
+    callback change-driver(/* id */ string, /* install */ bool);
     callback disconnect-peer(/* peer-hex */ string);
     callback approve-pairing(bool);
     callback unpair-peer(string);
@@ -2633,7 +2645,7 @@ export component SettingsWindow inherits Window {
 
                             OptionRow {
                                 title: "Share this PC's microphone";
-                                detail: "Programs on the other PC can record it. That PC needs VB-CABLE, with CABLE Output picked as microphone";
+                                detail: "Programs on the other PC can record it. It needs a driver there, see Drivers below";
                                 WinToggle {
                                     y: (parent.height - self.height) / 2;
                                     checked: root.send-microphone;
@@ -2651,7 +2663,7 @@ export component SettingsWindow inherits Window {
 
                             OptionRow {
                                 title: "Share this PC's gamepads";
-                                detail: "Games on the other PC get them while you control it. That PC needs the ViGEmBus driver";
+                                detail: "Games on the other PC get them while you control it. It needs a driver there, see Drivers below";
                                 WinToggle {
                                     y: (parent.height - self.height) / 2;
                                     checked: root.send-gamepad;
@@ -3024,6 +3036,37 @@ export component SettingsWindow inherits Window {
                                         label: "Refresh";
                                         variant: "secondary";
                                         clicked => { root.refresh-displays(); }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    SectionHeading { text: "DRIVERS"; }
+
+                    Rectangle {
+                        border-radius: 6px;
+                        background: Theme.bg-surface;
+                        border-width: 1px;
+                        border-color: Theme.border-subtle;
+
+                        VerticalLayout {
+                            for d[idx] in root.drivers: VerticalLayout {
+                                if idx > 0: Rectangle {
+                                    height: 1px;
+                                    background: Theme.border-subtle;
+                                }
+
+                                OptionRow {
+                                    title: d.title;
+                                    detail: d.detail;
+                                    WinButton {
+                                        width: 92px;
+                                        y: (parent.height - self.height) / 2;
+                                        label: d.busy ? "Working..." : (d.installed ? "Uninstall" : "Install");
+                                        variant: d.installed ? "secondary" : "primary";
+                                        disabled: d.busy;
+                                        clicked => { root.change-driver(d.id, !d.installed); }
                                     }
                                 }
                             }

@@ -26,7 +26,7 @@
 
 If you have two PCs on your desk, you do not need two keyboards. Yest KVM lets one mouse and keyboard control both, and up to four other PCs if you have more. It is free and open source, there is no account and no cloud server, and traffic between the PCs is encrypted.
 
-Copy text or an image on one PC and you can paste it on the other. Files and folders work too, in Explorer and in apps that accept files from the clipboard, or you can drag them past the edge of the screen. You can also hear the other PC on this one, and share your microphone and gamepad with it. Those two need a free driver on the other PC, VB-CABLE or ViGEmBus, which you install yourself. Files, sound, microphone, gamepads and using more than two PCs are new and still experimental.
+Copy text or an image on one PC and you can paste it on the other. Files and folders work too, in Explorer and in apps that accept files from the clipboard, or you can drag them past the edge of the screen. You can also hear the other PC on this one, and share your microphone and gamepad with it. Those two need a free driver on the other PC, VB-CABLE or ViGEmBus. Settings > Drivers there installs and removes them. Files, sound, microphone, gamepads and using more than two PCs are new and still experimental.
 
 Two more things are in there, both still experimental and off by default. You can drag a window to the screen edge and use it on the other PC while it keeps running on the first, or pick an app of the other PC from a list and open it here. You can also have Alt+Tab list the windows of both PCs.
 

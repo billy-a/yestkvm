@@ -1,4 +1,5 @@
 use kvm_core::{Options, WindowId};
+use kvm_drivers::Driver;
 use kvm_ipc::{DEFAULT_IPC_ENDPOINT, IpcClient, IpcRequest, IpcResponse, PeerId};
 use kvm_stream::StreamQualityPreset;
 
@@ -21,6 +22,7 @@ pub fn is_cli_subcommand(arg: &str) -> bool {
             | "unpair"
             | "p2p"
             | "stream"
+            | "drivers"
             | "lock"
             | "unlock"
             | "diag"
@@ -53,6 +55,9 @@ pub fn print_help() {
     println!("    disconnect [PC]     Disconnect from one PC, by name or hex-id, or from all");
     println!("    unpair <hex-id>     Remove a pinned peer from OS keystore");
     println!("    p2p <scan|on|off>   Scan or toggle Direct Wi-Fi P2P (\"net-merge\") transport");
+    println!(
+        "    drivers [...]       List, install or uninstall drivers (microphone, gamepad, monitor)"
+    );
     println!(
         "    stream <subcmd>     Control window & display streaming (status|on|off|drag|list|start|stop|self-test|display|vdd)"
     );
@@ -279,6 +284,7 @@ where
                 }
             }
         }
+        Some("drivers") => handle_drivers_cli(args.collect()),
         Some("set") => {
             let change = match (args.next(), args.next()) {
                 (None, _) => None,
@@ -952,7 +958,7 @@ fn handle_stream_cli(mut args: std::vec::IntoIter<String>) -> i32 {
         Some(other) => {
             eprintln!("Unknown stream subcommand '{other}'.");
             eprintln!(
-                "Usage: yestkvm stream <status|on [preset]|off|drag <on|off>|list|start <id_or_title>|stop [id]|self-test [ms]|display <list|start [id]|self-test [ms]>|vdd <status|install|extend|detach>>"
+                "Usage: yestkvm stream <status|on [preset]|off|drag <on|off>|list|start <id_or_title>|stop [id]|self-test [ms]|display <list|start [id]|self-test [ms]>|vdd <status|install|uninstall|extend|detach>>"
             );
             2
         }
@@ -1076,6 +1082,83 @@ fn vdd_daemon_request(request: IpcRequest) -> Option<i32> {
     }
 }
 
+/// Installs or removes the driver called `name`, one of [`DRIVER_NAMES`], and tells the running
+/// Yest KVM. Shows an administrator prompt and can take a minute.
+pub async fn change_driver(name: &str, install: bool) -> Result<String, String> {
+    let blocking = async |work: fn() -> Result<String, String>| {
+        tokio::task::spawn_blocking(work)
+            .await
+            .map_err(|e| format!("the installer stopped: {e}"))?
+    };
+    if name == "monitor" {
+        if install {
+            return blocking(kvm_stream::install_vdd_driver).await;
+        }
+        // Brings back the apps that are on it.
+        if let Ok(IpcResponse::Error(err)) = query_daemon(IpcRequest::DetachVirtualDisplay).await {
+            return Err(err);
+        }
+        return blocking(kvm_stream::uninstall_vdd_driver).await;
+    }
+    let driver = Driver::from_name(name).ok_or_else(|| format!("there is no driver '{name}'"))?;
+    let hold = async |hold| {
+        let _ = query_daemon(IpcRequest::HoldDrivers { hold }).await;
+    };
+    if !install {
+        hold(true).await;
+    }
+    let result = blocking(match (driver, install) {
+        (Driver::Microphone, true) => || Driver::Microphone.install(),
+        (Driver::Microphone, false) => || Driver::Microphone.uninstall(),
+        (Driver::Gamepad, true) => || Driver::Gamepad.install(),
+        (Driver::Gamepad, false) => || Driver::Gamepad.uninstall(),
+    })
+    .await;
+    hold(false).await;
+    result
+}
+
+pub const DRIVER_NAMES: [&str; 3] = ["microphone", "gamepad", "monitor"];
+
+fn change_driver_blocking(name: &str, install: bool) -> Result<String, String> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("build CLI runtime")
+        .block_on(change_driver(name, install))
+}
+
+fn handle_drivers_cli(args: Vec<String>) -> i32 {
+    // Internal: the half of `install` and `uninstall` that runs as administrator.
+    if let Some((first, rest)) = args.split_first()
+        && first == "elevated"
+    {
+        return kvm_drivers::run_elevated_part(rest);
+    }
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    match args[..] {
+        [] => {
+            for driver in Driver::ALL {
+                println!(
+                    "{:<12} {:?} ({})",
+                    driver.name(),
+                    driver.state(),
+                    driver.product()
+                );
+            }
+            println!("{:<12} {:?}", "monitor", kvm_stream::vdd_state());
+            0
+        }
+        [action @ ("install" | "uninstall"), name] if DRIVER_NAMES.contains(&name) => {
+            report(change_driver_blocking(name, action == "install"))
+        }
+        _ => {
+            eprintln!("Usage: yestkvm drivers [<install|uninstall> <microphone|gamepad|monitor>]");
+            2
+        }
+    }
+}
+
 fn report(result: Result<String, String>) -> i32 {
     match result {
         Ok(msg) => {
@@ -1113,6 +1196,9 @@ fn handle_stream_vdd_cli(mut args: std::vec::IntoIter<String>) -> i32 {
             0
         }
         Some("install") => report(kvm_stream::install_vdd_driver()),
+        Some("uninstall") => report(change_driver_blocking("monitor", false)),
+        // Internal: the elevated half of `uninstall`.
+        Some("uninstall-driver") => kvm_stream::uninstall_vdd_driver_elevated(),
         // Internal: the elevated half of `install`.
         Some("install-driver") => {
             let inf = args.next().unwrap_or_default();
@@ -1141,7 +1227,7 @@ fn handle_stream_vdd_cli(mut args: std::vec::IntoIter<String>) -> i32 {
         }
         Some(other) => {
             eprintln!("Unknown 'stream vdd' subcommand '{other}'.");
-            eprintln!("Usage: yestkvm stream vdd <status|install|extend|detach>");
+            eprintln!("Usage: yestkvm stream vdd <status|install|uninstall|extend|detach>");
             2
         }
     }

@@ -15,6 +15,7 @@ path = "src/main.rs"
 
 [dependencies]
 kvm-core = { workspace = true }
+kvm-drivers = { workspace = true }
 kvm-ipc = { workspace = true }
 kvm-stream = { workspace = true }
 tokio = { workspace = true }

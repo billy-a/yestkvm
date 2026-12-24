@@ -1,0 +1,29 @@
+[package]
+name = "kvm-drivers"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+kvm-audio = { workspace = true }
+kvm-gamepad = { workspace = true }
+sha2 = { workspace = true }
+zip = { workspace = true }
+windows = { workspace = true, features = [
+    "Win32_Devices_DeviceAndDriverInstallation",
+    "Win32_Devices_Properties",
+    "Win32_Foundation",
+    "Win32_Networking_WinHttp",
+    "Win32_System_ApplicationInstallationAndServicing",
+    "Win32_System_Com",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+
+[lints]
+workspace = true

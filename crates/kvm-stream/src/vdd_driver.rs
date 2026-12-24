@@ -3,96 +3,30 @@
 //! No scripts and no PowerShell.
 
 use crate::vdd_display::DriverPresence;
+use kvm_drivers::device::DeviceKind;
+use kvm_drivers::elevated;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use windows::Win32::Devices::DeviceAndDriverInstallation::{
     CM_DEVNODE_STATUS_FLAGS, CM_Enable_DevNode, CM_Get_DevNode_Status, CM_PROB, CR_SUCCESS,
-    DICD_GENERATE_ID, DIF_REGISTERDEVICE, DIGCF_PRESENT, DN_STARTED, GUID_DEVCLASS_DISPLAY,
-    INSTALLFLAG_FORCE, SP_DEVINFO_DATA, SPDRP_HARDWAREID, SetupDiCallClassInstaller,
-    SetupDiCreateDeviceInfoList, SetupDiCreateDeviceInfoW, SetupDiDestroyDeviceInfoList,
-    SetupDiEnumDeviceInfo, SetupDiGetClassDevsW, SetupDiGetDeviceRegistryPropertyW,
-    SetupDiSetDeviceRegistryPropertyW, UpdateDriverForPlugAndPlayDevicesW,
+    DN_STARTED, GUID_DEVCLASS_DISPLAY,
 };
-use windows::Win32::Foundation::{CloseHandle, ERROR_CANCELLED};
-use windows::Win32::System::Threading::{GetExitCodeProcess, INFINITE, WaitForSingleObject};
-use windows::Win32::UI::Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
-use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
-use windows::core::{BOOL, PCWSTR, w};
 
-const HARDWARE_ID: &str = r"Root\MttVDD";
+const DEVICE: DeviceKind = DeviceKind {
+    class: GUID_DEVCLASS_DISPLAY,
+    class_name: "Display",
+    hardware_ids: &[r"Root\MttVDD", "MttVDD"],
+};
 const WINGET_ID: &str = "VirtualDrivers.Virtual-Display-Driver";
 const WINGET_UPDATE_NOT_APPLICABLE: i32 = 0x8A15_002Bu32 as i32;
 const WINGET_ALREADY_INSTALLED: i32 = 0x8A15_0061u32 as i32;
 const WINGET_ADMIN_USER_SCOPE_BLOCKED: i32 = 0x8A15_007Du32 as i32;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(Some(0)).collect()
-}
-
-struct DevNode {
-    instance: u32,
-}
-
-/// Finds the present display-class device whose hardware IDs include `Root\MttVDD`.
-fn find_devnode() -> Option<DevNode> {
-    // SAFETY: Standard SetupAPI enumeration; the list is destroyed before returning.
-    unsafe {
-        let list = SetupDiGetClassDevsW(
-            Some(&GUID_DEVCLASS_DISPLAY),
-            PCWSTR::null(),
-            None,
-            DIGCF_PRESENT,
-        )
-        .ok()?;
-        let mut found = None;
-        for index in 0.. {
-            let mut data = SP_DEVINFO_DATA {
-                cbSize: std::mem::size_of::<SP_DEVINFO_DATA>() as u32,
-                ..Default::default()
-            };
-            if SetupDiEnumDeviceInfo(list, index, &raw mut data).is_err() {
-                break;
-            }
-            let mut buf = [0u8; 1024];
-            if SetupDiGetDeviceRegistryPropertyW(
-                list,
-                &raw const data,
-                SPDRP_HARDWAREID,
-                None,
-                Some(&mut buf),
-                None,
-            )
-            .is_err()
-            {
-                continue;
-            }
-            let ids: Vec<u16> = buf
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|c| u16::from_le_bytes([c[0], c[1]]))
-                .collect();
-            let matches = ids.split(|&c| c == 0).any(|id| {
-                let id = String::from_utf16_lossy(id);
-                id.eq_ignore_ascii_case(HARDWARE_ID) || id.eq_ignore_ascii_case("MttVDD")
-            });
-            if matches {
-                found = Some(DevNode {
-                    instance: data.DevInst,
-                });
-                break;
-            }
-        }
-        let _ = SetupDiDestroyDeviceInfoList(list);
-        found
-    }
-}
-
 /// Reports whether the driver's device exists and is running.
 pub fn driver_presence() -> DriverPresence {
-    let Some(node) = find_devnode() else {
+    let Some(node) = DEVICE.find() else {
         return DriverPresence::Missing {
             package_downloaded: find_signed_inf().is_some(),
         };
@@ -100,7 +34,7 @@ pub fn driver_presence() -> DriverPresence {
     let mut status = CM_DEVNODE_STATUS_FLAGS(0);
     let mut problem = CM_PROB(0);
     // SAFETY: Out-pointers to locals for a devnode we just enumerated.
-    let rc = unsafe { CM_Get_DevNode_Status(&raw mut status, &raw mut problem, node.instance, 0) };
+    let rc = unsafe { CM_Get_DevNode_Status(&raw mut status, &raw mut problem, node, 0) };
     if rc == CR_SUCCESS && status.0 & DN_STARTED.0 != 0 && problem.0 == 0 {
         DriverPresence::Started
     } else {
@@ -159,16 +93,21 @@ fn winget_exe() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("winget.exe"))
 }
 
-fn run_winget(user_scope: bool) -> Result<(Option<i32>, String), String> {
+fn winget(args: &[&str]) -> Command {
     let mut cmd = Command::new(winget_exe());
-    cmd.args(["install", "--id", WINGET_ID, "-e"]);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW);
+    cmd
+}
+
+fn run_winget(user_scope: bool) -> Result<(Option<i32>, String), String> {
+    let mut cmd = winget(&["install", "--id", WINGET_ID, "-e"]);
     if user_scope {
         cmd.args(["--scope", "user"]);
     }
     let out = cmd
         .args(["--accept-package-agreements", "--accept-source-agreements"])
-        .stdin(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW)
         .output()
         .map_err(|e| {
             format!("Could not run winget ({e}). Install App Installer from Microsoft Store.")
@@ -211,73 +150,6 @@ fn acquire_package() -> Result<PathBuf, String> {
         .ok_or_else(|| "WinGet finished but MttVDD.inf was not found in the package.".into())
 }
 
-/// Runs this executable elevated with `args` and waits for its exit code.
-fn run_elevated(args: &str) -> Result<u32, String> {
-    let exe = std::env::current_exe().map_err(|e| format!("cannot locate own executable: {e}"))?;
-    let exe_w = wide(&exe.to_string_lossy());
-    let args_w = wide(args);
-    let mut info = SHELLEXECUTEINFOW {
-        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
-        fMask: SEE_MASK_NOCLOSEPROCESS,
-        lpVerb: w!("runas"),
-        lpFile: PCWSTR(exe_w.as_ptr()),
-        lpParameters: PCWSTR(args_w.as_ptr()),
-        nShow: SW_HIDE.0,
-        ..Default::default()
-    };
-    // SAFETY: All strings outlive the call; the process handle is closed below.
-    unsafe {
-        ShellExecuteExW(&raw mut info).map_err(|e| {
-            if e.code() == ERROR_CANCELLED.to_hresult() {
-                "The administrator prompt was cancelled.".to_string()
-            } else {
-                format!("Could not start the elevated installer: {e}")
-            }
-        })?;
-        let _ = WaitForSingleObject(info.hProcess, INFINITE);
-        let mut code = 1u32;
-        let got = GetExitCodeProcess(info.hProcess, &raw mut code);
-        let _ = CloseHandle(info.hProcess);
-        got.map_err(|e| format!("installer exit code: {e}"))?;
-        Ok(code)
-    }
-}
-
-/// Creates the root-enumerated `Root\MttVDD` device node, as `devcon install` does.
-fn create_root_device() -> Result<(), String> {
-    // SAFETY: Standard SetupAPI device creation; the list is destroyed before returning.
-    unsafe {
-        let list = SetupDiCreateDeviceInfoList(Some(&GUID_DEVCLASS_DISPLAY), None)
-            .map_err(|e| format!("SetupDiCreateDeviceInfoList: {e}"))?;
-        let mut data = SP_DEVINFO_DATA {
-            cbSize: std::mem::size_of::<SP_DEVINFO_DATA>() as u32,
-            ..Default::default()
-        };
-        // REG_MULTI_SZ: the ID followed by two terminators.
-        let id: Vec<u8> = HARDWARE_ID
-            .encode_utf16()
-            .chain([0, 0])
-            .flat_map(u16::to_le_bytes)
-            .collect();
-        let result = SetupDiCreateDeviceInfoW(
-            list,
-            w!("Display"),
-            &GUID_DEVCLASS_DISPLAY,
-            PCWSTR::null(),
-            None,
-            DICD_GENERATE_ID,
-            Some(&raw mut data),
-        )
-        .and_then(|()| {
-            SetupDiSetDeviceRegistryPropertyW(list, &raw mut data, SPDRP_HARDWAREID, Some(&id))
-        })
-        .and_then(|()| SetupDiCallClassInstaller(DIF_REGISTERDEVICE, list, Some(&raw const data)))
-        .map_err(|e| format!("could not create the virtual display device: {e}"));
-        let _ = SetupDiDestroyDeviceInfoList(list);
-        result
-    }
-}
-
 /// Elevated half of the install: enables the device or creates it and binds the signed INF.
 /// Windows itself verifies the catalog signature of the INF.
 pub fn install_driver_elevated(inf: &Path) -> Result<(), String> {
@@ -287,30 +159,44 @@ pub fn install_driver_elevated(inf: &Path) -> Result<(), String> {
     if !is_vdd_inf || !inf.is_file() {
         return Err("expected the path of MttVDD.inf".into());
     }
-    match find_devnode() {
+    match DEVICE.find() {
         Some(node) => {
             // SAFETY: Enables a devnode we just enumerated; a no-op when already enabled.
-            let _ = unsafe { CM_Enable_DevNode(node.instance, 0) };
+            let _ = unsafe { CM_Enable_DevNode(node, 0) };
             if driver_presence() == DriverPresence::Started {
                 return Ok(());
             }
         }
-        None => create_root_device()?,
+        None => DEVICE
+            .create()
+            .map_err(|e| format!("could not create the virtual display device: {e}"))?,
     }
-    let id = wide(HARDWARE_ID);
-    let path = wide(&inf.to_string_lossy());
-    let mut reboot = BOOL(0);
-    // SAFETY: Null-terminated strings; newdev validates and installs the signed package.
-    unsafe {
-        UpdateDriverForPlugAndPlayDevicesW(
-            None,
-            PCWSTR(id.as_ptr()),
-            PCWSTR(path.as_ptr()),
-            INSTALLFLAG_FORCE,
-            Some(&raw mut reboot),
-        )
-    }
-    .map_err(|e| format!("driver installation failed: {e}"))
+    DEVICE
+        .install_driver(inf)
+        .map(|_| ())
+        .map_err(|e| format!("driver installation failed: {e}"))
+}
+
+/// Elevated half of [`uninstall_driver`].
+pub fn uninstall_driver_elevated() -> i32 {
+    elevated::exit_code(DEVICE.remove())
+}
+
+/// Removes the driver after one UAC prompt, and then the WinGet package. The virtual monitor must
+/// be off.
+pub fn uninstall_driver() -> Result<String, String> {
+    let restart = if DEVICE.find().is_some() {
+        elevated::run("stream vdd uninstall-driver").and_then(elevated::read_exit_code)?
+    } else {
+        false
+    };
+    // What stays of the package is only a downloaded copy, so a failure here is not a problem.
+    let _ = winget(&["uninstall", "--id", WINGET_ID, "-e"]).output();
+    Ok(if restart {
+        "The Virtual Display Driver was removed. Restart Windows to finish.".into()
+    } else {
+        "The Virtual Display Driver was removed.".into()
+    })
 }
 
 /// Downloads the package if needed, then installs or enables the driver with one UAC prompt.
@@ -319,7 +205,7 @@ pub fn install_driver() -> Result<String, String> {
         return Ok("Virtual Display Driver is already installed and running.".into());
     }
     let inf = acquire_package()?;
-    let code = run_elevated(&format!("stream vdd install-driver \"{}\"", inf.display()))?;
+    let code = elevated::run(&format!("stream vdd install-driver \"{}\"", inf.display()))?;
     match driver_presence() {
         DriverPresence::Started => Ok("Virtual Display Driver installed.".into()),
         _ => Err(format!(

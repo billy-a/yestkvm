@@ -3,9 +3,13 @@
 
 mod buffer;
 #[cfg(target_os = "windows")]
+mod default_devices;
+#[cfg(target_os = "windows")]
 mod windows;
 
 pub use buffer::JitterBuffer;
+#[cfg(target_os = "windows")]
+pub use default_devices::DefaultDevices;
 #[cfg(target_os = "windows")]
 pub use windows::{SoundCapture, SoundPlayer, virtual_microphone};
 

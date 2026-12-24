@@ -5,7 +5,7 @@
 ## Core Privacy Commitments
 
 1. **100% Local LAN Operation — Zero Cloud / Relay Servers**
-   All discovery, pairing, input forwarding, window enumeration, and focus switching happen directly between your own devices over your local area network (LAN / Wi-Fi / direct Ethernet). `yestkvm` never connects to external servers, cloud relays, or analytics endpoints. The one download is the optional virtual display driver, which Windows Package Manager (WinGet) fetches if you install it from Settings.
+   All discovery, pairing, input forwarding, window enumeration, and focus switching happen directly between your own devices over your local area network (LAN / Wi-Fi / direct Ethernet). `yestkvm` never connects to external servers, cloud relays, or analytics endpoints. The only downloads are drivers, and only when you click Install in Settings: the virtual display driver through Windows Package Manager (WinGet), VB-CABLE from vb-audio.com and ViGEmBus from github.com.
 
 2. **Zero Telemetry**
    `yestkvm` collects, records, and transmits **zero** telemetry, usage analytics, crash reports, or keystroke logs.

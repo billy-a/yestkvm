@@ -2,6 +2,16 @@
 
 Release notes are taken from the section that matches the tag, so add one before tagging.
 
+## [0.1.0-beta.19]
+
+### Added
+- **Install drivers from the app.** Settings > Drivers installs and uninstalls what the microphone (VB-CABLE) and the
+  gamepads (ViGEmBus) of another PC need, on the PC where you want to use them. The files come from their makers and
+  are checked before use. Windows asks for permission once. Your default speakers and microphone stay as they are.
+- The virtual monitor driver can be uninstalled there as well.
+- When a driver was missing and gets installed, the other PC starts sending its microphone or gamepads by itself.
+- `yestkvm drivers` does the same on the command line.
+
 ## [0.1.0-beta.18]
 
 Use beta.18 on all PCs. With an older version on the other PC, the microphone and gamepads don't work, and moving it to

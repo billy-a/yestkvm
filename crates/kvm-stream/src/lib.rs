@@ -283,6 +283,30 @@ pub fn install_vdd_driver_elevated(inf: &std::path::Path) -> Result<(), String> 
     }
 }
 
+/// Removes the Virtual Display Driver (one UAC prompt). Turn the virtual monitor off first.
+pub fn uninstall_vdd_driver() -> Result<String, String> {
+    #[cfg(target_os = "windows")]
+    {
+        vdd_driver::uninstall_driver()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Err("The Virtual Display Driver is Windows-only.".into())
+    }
+}
+
+/// Elevated half of [`uninstall_vdd_driver`]. Returns the exit code of the process.
+pub fn uninstall_vdd_driver_elevated() -> i32 {
+    #[cfg(target_os = "windows")]
+    {
+        vdd_driver::uninstall_driver_elevated()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        2
+    }
+}
+
 /// Extends the desktop onto the virtual monitor and returns its GDI name.
 /// `want` is the preferred `(width, height, refresh)`.
 pub fn extend_virtual_display(want: Option<(u32, u32, u32)>) -> Result<String, String> {

@@ -2847,7 +2847,7 @@ dependencies = [
 
 [[package]]
 name = "kvm-audio"
-version = "0.1.0-beta.18"
+version = "0.1.0-beta.19"
 dependencies = [
  "flume",
  "tracing",
@@ -2857,9 +2857,10 @@ dependencies = [
 
 [[package]]
 name = "kvm-cli"
-version = "0.1.0-beta.18"
+version = "0.1.0-beta.19"
 dependencies = [
  "kvm-core",
+ "kvm-drivers",
  "kvm-ipc",
  "kvm-stream",
  "tokio",
@@ -2867,7 +2868,7 @@ dependencies = [
 
 [[package]]
 name = "kvm-core"
-version = "0.1.0-beta.18"
+version = "0.1.0-beta.19"
 dependencies = [
  "nucleo-matcher",
  "serde",
@@ -2876,7 +2877,7 @@ dependencies = [
 
 [[package]]
 name = "kvm-daemon"
-version = "0.1.0-beta.18"
+version = "0.1.0-beta.19"
 dependencies = [
  "flume",
  "getrandom 0.4.4",
@@ -2905,7 +2906,7 @@ dependencies = [
 
 [[package]]
 name = "kvm-discovery"
-version = "0.1.0-beta.18"
+version = "0.1.0-beta.19"
 dependencies = [
  "flume",
  "kvm-core",
@@ -2920,8 +2921,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "kvm-drivers"
+version = "0.1.0-beta.19"
+dependencies = [
+ "kvm-audio",
+ "kvm-gamepad",
+ "sha2",
+ "windows 0.101.0",
+ "zip",
+]
+
+[[package]]
 name = "kvm-gamepad"
-version = "0.1.0-beta.18"
+version = "0.1.0-beta.19"
 dependencies = [
  "flume",
  "kvm-core",
@@ -2931,7 +2943,7 @@ dependencies = [
 
 [[package]]
 name = "kvm-input-capture"
-version = "0.1.0-beta.18"
+version = "0.1.0-beta.19"
 dependencies = [
  "flume",
  "kvm-core",
@@ -2941,7 +2953,7 @@ dependencies = [
 
 [[package]]
 name = "kvm-input-emulation"
-version = "0.1.0-beta.18"
+version = "0.1.0-beta.19"
 dependencies = [
  "kvm-core",
  "thiserror 2.0.21",
@@ -2950,7 +2962,7 @@ dependencies = [
 
 [[package]]
 name = "kvm-ipc"
-version = "0.1.0-beta.18"
+version = "0.1.0-beta.19"
 dependencies = [
  "kvm-core",
  "kvm-proto",
@@ -2962,7 +2974,7 @@ dependencies = [
 
 [[package]]
 name = "kvm-proto"
-version = "0.1.0-beta.18"
+version = "0.1.0-beta.19"
 dependencies = [
  "chacha20poly1305",
  "flume",
@@ -2980,12 +2992,13 @@ dependencies = [
 
 [[package]]
 name = "kvm-stream"
-version = "0.1.0-beta.18"
+version = "0.1.0-beta.19"
 dependencies = [
  "chacha20poly1305",
  "flume",
  "getrandom 0.4.4",
  "kvm-core",
+ "kvm-drivers",
  "png",
  "postcard",
  "serde",
@@ -2998,12 +3011,13 @@ dependencies = [
 
 [[package]]
 name = "kvm-ui"
-version = "0.1.0-beta.18"
+version = "0.1.0-beta.19"
 dependencies = [
  "flume",
  "kvm-cli",
  "kvm-core",
  "kvm-daemon",
+ "kvm-drivers",
  "kvm-ipc",
  "kvm-stream",
  "png",
@@ -3021,7 +3035,7 @@ dependencies = [
 
 [[package]]
 name = "kvm-window-mgr"
-version = "0.1.0-beta.18"
+version = "0.1.0-beta.19"
 dependencies = [
  "flume",
  "kvm-core",
@@ -5571,6 +5585,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "typed-path"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9ce898823d8cd0f028662d2f349694b1af0a5cc9be83f1d213a00d3147445e1e"
+
+[[package]]
 name = "typenum"
 version = "1.20.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6976,6 +6996,20 @@ name = "zeroize"
 version = "1.9.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa"
+dependencies = [
+ "zeroize_derive",
+]
+
+[[package]]
+name = "zeroize_derive"
+version = "1.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3c50655cbb0fe3fc43170059e702f1ce5e19b84cec58dc87b037a09935c2f328"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
 
 [[package]]
 name = "zerotrie"
@@ -7010,6 +7044,25 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "zip"
+version = "9.10.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2818a6b0a5ec71ca380f55ac6af397b26bfdb8e3764115e2e628245e096a6611"
+dependencies = [
+ "constant_time_eq",
+ "crc32fast",
+ "flate2",
+ "getrandom 0.4.4",
+ "indexmap",
+ "libc",
+ "memchr",
+ "nix",
+ "typed-path",
+ "windows-sys 0.101.0",
+ "zeroize",
 ]
 
 [[package]]

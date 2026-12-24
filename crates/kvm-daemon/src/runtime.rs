@@ -912,6 +912,10 @@ enum DaemonCommand {
     },
     ProbeLatency,
     PanicReclaim,
+    HoldDrivers {
+        hold: bool,
+        reply: oneshot::Sender<()>,
+    },
     Disconnect,
     ResyncP2pCapability,
     SetDirectP2p {
@@ -1766,6 +1770,24 @@ fn spawn_local_ipc_server(
                                             let _ = conn.send(&IpcResponse::Config(cfg)).await;
                                         }
                                     }
+                                }
+                                Ok(IpcRequest::HoldDrivers { hold }) => {
+                                    let sessions = state_ref
+                                        .lock()
+                                        .expect("ipc snapshot mutex")
+                                        .all_sessions();
+                                    for tx in sessions {
+                                        let (reply, done) = oneshot::channel();
+                                        let command = DaemonCommand::HoldDrivers { hold, reply };
+                                        if tx.send(command).await.is_ok() {
+                                            let _ = done.await;
+                                        }
+                                    }
+                                    let _ = conn
+                                        .send(&IpcResponse::Ok {
+                                            message: "Drivers updated.".into(),
+                                        })
+                                        .await;
                                 }
                                 Ok(IpcRequest::ScanDirectLink) => {
                                     let display_name = {
@@ -5538,6 +5560,10 @@ async fn run_active_session(
                         let cfg = ipc_state.lock().expect("ipc snapshot mutex").config.clone();
                         let _ = reply.send(cfg);
                     }
+                    DaemonCommand::HoldDrivers { hold, reply } => {
+                        devices.hold_drivers(hold);
+                        let _ = reply.send(());
+                    }
                     DaemonCommand::ResyncMonitors => {
                         coordinator.note_display_change();
                         let _ = coordinator.sync_local_monitors();
@@ -5941,6 +5967,7 @@ fn handle_daemon_command(
             coordinator.panic_reclaim();
         }
         DaemonCommand::Disconnect
+        | DaemonCommand::HoldDrivers { .. }
         | DaemonCommand::SetOptions { .. }
         | DaemonCommand::ResyncP2pCapability
         | DaemonCommand::SetDirectP2p { .. }

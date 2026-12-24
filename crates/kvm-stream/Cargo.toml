@@ -19,6 +19,7 @@ tokio = { workspace = true }
 tracing = { workspace = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
+kvm-drivers = { workspace = true }
 windows = { workspace = true, features = [
     "Foundation",
     "Graphics",

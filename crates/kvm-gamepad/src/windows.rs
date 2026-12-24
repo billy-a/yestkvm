@@ -98,6 +98,11 @@ impl Drop for Plugged {
     }
 }
 
+/// Whether the ViGEmBus driver is installed and running.
+pub fn driver_ready() -> bool {
+    Client::connect().is_ok()
+}
+
 fn plug_in() -> Result<Plugged, Error> {
     let mut pad = Xbox360Wired::new(Client::connect()?, TargetId::XBOX360_WIRED);
     pad.plugin()?;
@@ -109,7 +114,7 @@ fn plug_in() -> Result<Plugged, Error> {
 
 fn explain(err: Error) -> String {
     match err {
-        Error::BusNotFound => "the ViGEmBus driver is not installed on it".into(),
+        Error::BusNotFound => "the ViGEmBus driver is not installed on it. Open Yest KVM there and click Install under Settings > Drivers".into(),
         err => format!("its ViGEmBus driver reports: {err}"),
     }
 }

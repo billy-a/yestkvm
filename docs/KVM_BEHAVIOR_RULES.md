@@ -320,7 +320,7 @@ A UI toggle or control never counts as an implemented feature on its own.
 
 ### G. Peripheral & Audio Management
 
-Optional extensions (sound, file transfer) stay separate from the core KVM, which keeps working without them. Sound, microphone and gamepads are off by default. The microphone and gamepads can only be turned on at the PC they are plugged into. They need a driver of someone else on the receiving PC (VB-CABLE, ViGEmBus), which the user installs; without it Yest KVM says what is missing. USB and printer redirection are out of scope. Windows can share printers by itself.
+Optional extensions (sound, file transfer) stay separate from the core KVM, which keeps working without them. Sound, microphone and gamepads are off by default. The microphone and gamepads can only be turned on at the PC they are plugged into. They need a driver of someone else on the receiving PC (VB-CABLE, ViGEmBus). Settings installs and removes it, only when the user asks, from its maker and with a known hash; without it Yest KVM says what is missing. Installing one must not change the default speakers or microphone. VB-CABLE has to be shown with its origin (www.vb-cable.com) and as donationware. USB and printer redirection are out of scope. Windows can share printers by itself.
 
 ### H. Session & Workspace Persistence
 

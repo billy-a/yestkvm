@@ -1836,7 +1836,8 @@ impl SessionCoordinator {
             | ControlMessage::MicStop
             | ControlMessage::MicError { .. }
             | ControlMessage::GamepadState { .. }
-            | ControlMessage::GamepadError { .. }) => {
+            | ControlMessage::GamepadError { .. }
+            | ControlMessage::DriverReady) => {
                 if let Some(tx) = &self.device_ev_tx {
                     let _ = tx.try_send(msg);
                 }

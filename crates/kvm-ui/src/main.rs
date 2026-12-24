@@ -51,7 +51,8 @@ enum UiCommand {
     OpenPeerWindow(WindowId),
     StartDisplayStream(String),
     RefreshDisplayOutputs,
-    InstallVdd,
+    /// Installs (or removes) the driver with this name, see [`kvm_cli::DRIVER_NAMES`].
+    ChangeDriver(String, bool),
     ExtendVdd,
     DetachVdd,
     StopWindowStream(Option<u64>),
@@ -98,7 +99,11 @@ struct UiCache {
     desired_tray: (TrayStatus, String),
     desired_checks: (bool, bool, bool, bool),
     desired_p2p: (bool, bool),
-    vdd_install_in_flight: bool,
+    drivers: Vec<DriverRow>,
+    drivers_shown: Vec<DriverRow>,
+    drivers_checked: Option<std::time::Instant>,
+    /// The one that is being installed or removed.
+    changing_driver: Option<String>,
 }
 
 impl Default for UiCache {
@@ -131,7 +136,10 @@ impl Default for UiCache {
             ),
             desired_checks: (false, true, false, false),
             desired_p2p: (false, false),
-            vdd_install_in_flight: false,
+            drivers: Vec::new(),
+            drivers_shown: Vec::new(),
+            drivers_checked: None,
+            changing_driver: None,
         }
     }
 }
@@ -1084,6 +1092,91 @@ async fn apply_latest_snapshot(
     }
 }
 
+fn driver_row(name: &str) -> DriverRow {
+    use kvm_core::VddState;
+    use kvm_drivers::{Driver, DriverState};
+    let (title, needs, state) = match name {
+        // Its maker asks for these words where other programs install it.
+        "microphone" => (
+            "Use another PC's microphone here",
+            "Needs VB-CABLE from www.vb-cable.com. It is donationware, all participations are welcome",
+            Driver::Microphone.state(),
+        ),
+        "gamepad" => (
+            "Use another PC's gamepads here",
+            "Needs ViGEmBus from Nefarius, which is free and open source",
+            Driver::Gamepad.state(),
+        ),
+        _ => (
+            "Virtual monitor for sent apps",
+            "Needs the Virtual Display Driver, which is free and open source",
+            match kvm_stream::vdd_state() {
+                VddState::NotInstalled | VddState::PackageDownloaded => DriverState::NotInstalled,
+                _ => DriverState::Installed,
+            },
+        ),
+    };
+    let detail = match (state, name) {
+        (DriverState::NotInstalled, _) => needs,
+        (DriverState::NeedsRestart, _) => "Installed. Restart Windows to use it",
+        (DriverState::Installed, "microphone") => {
+            "VB-CABLE is installed. Pick CABLE Output as the microphone in your programs"
+        }
+        (DriverState::Installed, "gamepad") => "ViGEmBus is installed",
+        (DriverState::Installed, _) => "The Virtual Display Driver is installed",
+    };
+    DriverRow {
+        id: name.into(),
+        title: title.into(),
+        detail: detail.into(),
+        installed: state != DriverState::NotInstalled,
+        busy: false,
+    }
+}
+
+/// Looks at the drivers again, unless it just did.
+fn check_drivers(weak_settings: &slint::Weak<SettingsWindow>, cache: &Arc<Mutex<UiCache>>) {
+    const RECENT: std::time::Duration = std::time::Duration::from_secs(5);
+    {
+        let mut guard = cache.lock().expect("ui cache mutex");
+        if guard.changing_driver.is_some()
+            || guard
+                .drivers_checked
+                .is_some_and(|at| at.elapsed() < RECENT)
+        {
+            return;
+        }
+        guard.drivers_checked = Some(std::time::Instant::now());
+    }
+    let (settings, cache) = (weak_settings.clone(), Arc::clone(cache));
+    tokio::task::spawn_blocking(move || {
+        let rows: Vec<DriverRow> = kvm_cli::DRIVER_NAMES.into_iter().map(driver_row).collect();
+        cache.lock().expect("ui cache mutex").drivers = rows;
+        show_drivers(&settings, &cache);
+    });
+}
+
+fn show_drivers(weak_settings: &slint::Weak<SettingsWindow>, cache: &Arc<Mutex<UiCache>>) {
+    let (settings, cache) = (weak_settings.clone(), Arc::clone(cache));
+    let _ = slint::invoke_from_event_loop(move || {
+        let Some(s) = settings.upgrade() else { return };
+        let mut guard = cache.lock().expect("ui cache mutex");
+        let rows: Vec<DriverRow> = guard
+            .drivers
+            .iter()
+            .map(|row| DriverRow {
+                busy: guard.changing_driver.as_deref() == Some(row.id.as_str()),
+                ..row.clone()
+            })
+            .collect();
+        // New rows would swallow a click that is under way.
+        if guard.drivers_shown != rows {
+            guard.drivers_shown = rows.clone();
+            s.set_drivers(ModelRc::from(Rc::new(VecModel::from(rows))));
+        }
+    });
+}
+
 fn connected_peer(cache: &Mutex<UiCache>, short_id: &str) -> Option<PeerId> {
     let guard = cache.lock().expect("ui cache mutex");
     let peers = &guard.latest_setup.as_ref()?.connected_peers;
@@ -1136,6 +1229,9 @@ async fn send_ipc_command(
 ) {
     match cmd {
         UiCommand::RefreshSetupState => {
+            if settings_visible.load(Ordering::Acquire) {
+                check_drivers(weak_settings, cache);
+            }
             let Ok(mut client) = IpcClient::connect(DEFAULT_IPC_ENDPOINT).await else {
                 let weak_s = weak_settings.clone();
                 let _ = slint::invoke_from_event_loop(move || {
@@ -1518,26 +1614,27 @@ async fn send_ipc_command(
             }
         }
         // Driver install and display changes take seconds; run them beside the command loop.
-        UiCommand::InstallVdd => {
+        UiCommand::ChangeDriver(name, install) => {
             let (settings, cache, visible) = (
                 weak_settings.clone(),
                 Arc::clone(cache),
                 Arc::clone(settings_visible),
             );
+            show_drivers(&settings, &cache);
             tokio::spawn(async move {
-                let res = tokio::task::spawn_blocking(kvm_stream::install_vdd_driver).await;
-                if let Ok(mut guard) = cache.lock() {
-                    guard.vdd_install_in_flight = false;
+                let result = kvm_cli::change_driver(&name, install).await;
+                {
+                    let mut guard = cache.lock().expect("ui cache mutex");
+                    guard.changing_driver = None;
+                    guard.drivers_checked = None;
                 }
-                let (message, is_error) = match res {
-                    Ok(Ok(msg)) => (msg, false),
-                    Ok(Err(err)) => (err, true),
-                    Err(err) => (format!("VDD installer task failed: {err}"), true),
-                };
+                check_drivers(&settings, &cache);
                 if let Ok(mut client) = IpcClient::connect(DEFAULT_IPC_ENDPOINT).await {
                     let _ = client.request(&IpcRequest::RefreshDisplayOutputs).await;
                     apply_latest_snapshot(&mut client, &settings, &cache, &visible).await;
                 }
+                let is_error = result.is_err();
+                let message = result.unwrap_or_else(|err| err);
                 set_settings_banner(&settings, &cache, message, is_error);
             });
         }
@@ -2549,38 +2646,36 @@ fn main() {
         open_system_display_settings();
     });
 
-    settings.on_install_vdd({
+    let change_driver = {
         let tx = cmd_tx.clone();
         let weak_s = settings.as_weak();
         let cache_ref = Arc::clone(&cache);
-        move || {
-            let already_running = {
+        move |name: &str, install: bool| {
+            let (message, started) = {
                 let mut guard = cache_ref.lock().expect("ui cache mutex");
-                if guard.vdd_install_in_flight {
-                    true
+                if guard.changing_driver.is_some() {
+                    ("One driver is still being installed or removed.", false)
                 } else {
-                    guard.vdd_install_in_flight = true;
-                    false
+                    guard.changing_driver = Some(name.into());
+                    let message = if install {
+                        "Installing. Approve the administrator prompt."
+                    } else {
+                        "Uninstalling. Approve the administrator prompt."
+                    };
+                    (message, true)
                 }
             };
-            if already_running {
-                set_settings_banner(
-                    &weak_s,
-                    &cache_ref,
-                    "VDD installation is already running...".into(),
-                    false,
-                );
-                return;
+            set_settings_banner(&weak_s, &cache_ref, message.into(), false);
+            if started {
+                let _ = tx.send(UiCommand::ChangeDriver(name.into(), install));
             }
-            set_settings_banner(
-                &weak_s,
-                &cache_ref,
-                "Installing Virtual Display Driver. Approve the administrator prompt.".into(),
-                false,
-            );
-            let _ = tx.send(UiCommand::InstallVdd);
         }
+    };
+    settings.on_install_vdd({
+        let change_driver = change_driver.clone();
+        move || change_driver("monitor", true)
     });
+    settings.on_change_driver(move |name, install| change_driver(&name, install));
 
     settings.on_extend_vdd({
         let tx = cmd_tx.clone();
@@ -3187,9 +3282,13 @@ mod tests {
         ui.set_active_tab(2);
         ui.set_switch_hotkey("Ctrl+Alt+S".into());
         ui.set_clipboard_images(false);
+        let mut drivers: Vec<DriverRow> =
+            kvm_cli::DRIVER_NAMES.into_iter().map(driver_row).collect();
+        drivers[1].busy = true;
+        ui.set_drivers(ModelRc::from(Rc::new(VecModel::from(drivers))));
         ui.show().unwrap();
-        write_window_png(&window, 980, 1700, "settings-wide");
-        write_window_png(&window, 740, 1700, "settings-narrow");
+        write_window_png(&window, 980, 1900, "settings-wide");
+        write_window_png(&window, 740, 1900, "settings-narrow");
     }
 
     fn offscreen_window() -> Rc<slint::platform::software_renderer::MinimalSoftwareWindow> {

@@ -38,10 +38,10 @@ fn format() -> WAVEFORMATEX {
     }
 }
 
-struct Com(bool);
+pub struct Com(bool);
 
 impl Com {
-    fn new() -> Self {
+    pub fn new() -> Self {
         Self(unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok())
     }
 }
@@ -280,32 +280,51 @@ impl Drop for SoundPlayer {
 fn default_output(devices: &IMMDeviceEnumerator) -> Result<(IMMDevice, String)> {
     unsafe {
         let device = devices.GetDefaultAudioEndpoint(eRender, eConsole)?;
-        let id = device.GetId()?;
-        let name = id.to_string().unwrap_or_default();
-        CoTaskMemFree(Some(id.0 as _));
-        Ok((device, name))
+        let id = device_id(&device)?;
+        Ok((device, id))
     }
+}
+
+pub fn device_id(device: &IMMDevice) -> Result<String> {
+    unsafe {
+        let id = device.GetId()?;
+        let text = id.to_string().unwrap_or_default();
+        CoTaskMemFree(Some(id.0 as _));
+        Ok(text)
+    }
+}
+
+pub fn device_name(device: &IMMDevice) -> Result<String> {
+    let name = unsafe {
+        device
+            .OpenPropertyStore(STGM_READ)?
+            .GetValue(&PKEY_Device_FriendlyName)?
+    };
+    Ok(String::from_utf16_lossy(&BSTR::try_from(&name)?))
 }
 
 /// The playing end of VB-CABLE and its name, when it is installed.
 fn cable_input(devices: &IMMDeviceEnumerator) -> Result<Option<(IMMDevice, String)>> {
+    let mut found = None;
     unsafe {
         let outputs = devices.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)?;
         for i in 0..outputs.GetCount()? {
             let device = outputs.Item(i)?;
-            let value = device
-                .OpenPropertyStore(STGM_READ)?
-                .GetValue(&PKEY_Device_FriendlyName)?;
-            let name = String::from_utf16_lossy(&BSTR::try_from(&value)?);
-            if is_cable(&name) {
-                return Ok(Some((device, name)));
+            let name = device_name(&device)?;
+            // There is a second one for 16 channels.
+            let stereo = name.starts_with("CABLE Input");
+            if is_cable(&name) && (stereo || found.is_none()) {
+                found = Some((device, name));
+                if stereo {
+                    break;
+                }
             }
         }
-        Ok(None)
     }
+    Ok(found)
 }
 
-fn is_cable(name: &str) -> bool {
+pub fn is_cable(name: &str) -> bool {
     name.contains("VB-Audio Virtual Cable")
 }
 

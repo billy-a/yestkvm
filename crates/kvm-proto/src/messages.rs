@@ -345,6 +345,8 @@ pub enum ControlMessage {
     GamepadError {
         message: String,
     },
+    /// The sender got a driver for microphones or gamepads, so ones it refused can be sent again.
+    DriverReady,
 }
 
 impl ControlMessage {
@@ -392,6 +394,7 @@ impl ControlMessage {
             | Self::MicStop
             | Self::MicError { .. }
             | Self::GamepadError { .. }
+            | Self::DriverReady
             | Self::FileError { .. } => ControlPriority::Normal,
             Self::IconChunk { .. }
             | Self::ClipboardOffer { .. }
