@@ -1568,8 +1568,10 @@ async fn a_waiting_cursor_that_windows_moved_goes_back_to_its_corner() {
     coord_a.switch_pc();
     step_for(&mut coord_b, &wm_b, 4).await;
     assert_eq!(wm_b.cursor_pos(), corner);
-    coord_b.note_display_change();
+    // The cursor moves first; that the monitors changed is only known a moment later.
     wm_b.set_cursor_pos(centre);
+    coord_b.keep_cursor_parked();
+    coord_b.note_display_change();
     coord_b.keep_cursor_parked();
     assert_eq!(wm_b.cursor_pos(), corner);
 

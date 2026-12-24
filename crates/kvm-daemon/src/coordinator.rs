@@ -519,17 +519,18 @@ impl SessionCoordinator {
         if near((px, py)) || viewer_uses_it {
             return;
         }
-        let recentred = self
+        let centred = self
+            .topology
+            .primary_center(self.switcher.local_peer_id())
+            .is_some_and(near);
+        let displays_changed = self
             .displays_changed
-            .is_some_and(|at| at.elapsed() < SETTLE)
-            && self
-                .topology
-                .primary_center(self.switcher.local_peer_id())
-                .is_some_and(near);
-        if self.forwarding_active || recentred {
+            .is_some_and(|at| at.elapsed() < SETTLE);
+        if self.forwarding_active || (centred && displays_changed) {
             tracing::info!(x, y, "the waiting cursor was moved, parking it again");
             self.park_local_cursor();
-        } else {
+        } else if !centred {
+            // In the centre it may be Windows, whose word about the monitors comes later.
             // Someone is using the mouse of this PC.
             self.parked = None;
         }
