@@ -76,7 +76,7 @@ pub struct SessionCoordinator {
     unified_alt_tab: bool,
     p2p_ev_tx: Option<flume::Sender<ControlMessage>>,
     stream_ev_tx: Option<flume::Sender<ControlMessage>>,
-    sound_ev_tx: Option<flume::Sender<ControlMessage>>,
+    device_ev_tx: Option<flume::Sender<ControlMessage>>,
     drag_stream_tx: Option<flume::Sender<(WindowId, i32, i32)>>,
     drag_release_tx: Option<flume::Sender<()>>,
     exit_fullscreen_tx: Option<flume::Sender<()>>,
@@ -214,7 +214,7 @@ impl SessionCoordinator {
             unified_alt_tab: true,
             p2p_ev_tx: None,
             stream_ev_tx: None,
-            sound_ev_tx: None,
+            device_ev_tx: None,
             drag_stream_tx: None,
             drag_release_tx: None,
             exit_fullscreen_tx: None,
@@ -268,8 +268,8 @@ impl SessionCoordinator {
         self.stream_ev_tx = Some(tx);
     }
 
-    pub fn set_sound_event_sender(&mut self, tx: flume::Sender<ControlMessage>) {
-        self.sound_ev_tx = Some(tx);
+    pub fn set_device_event_sender(&mut self, tx: flume::Sender<ControlMessage>) {
+        self.device_ev_tx = Some(tx);
     }
 
     pub fn set_drag_stream_sender(&mut self, tx: flume::Sender<(WindowId, i32, i32)>) {
@@ -1750,8 +1750,13 @@ impl SessionCoordinator {
             }
             msg @ (ControlMessage::SoundRequest { .. }
             | ControlMessage::SoundData { .. }
-            | ControlMessage::SoundError { .. }) => {
-                if let Some(tx) = &self.sound_ev_tx {
+            | ControlMessage::SoundError { .. }
+            | ControlMessage::MicData { .. }
+            | ControlMessage::MicStop
+            | ControlMessage::MicError { .. }
+            | ControlMessage::GamepadState { .. }
+            | ControlMessage::GamepadError { .. }) => {
+                if let Some(tx) = &self.device_ev_tx {
                     let _ = tx.try_send(msg);
                 }
             }

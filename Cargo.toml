@@ -10,6 +10,7 @@ members = [
     "crates/kvm-ipc",
     "crates/kvm-stream",
     "crates/kvm-audio",
+    "crates/kvm-gamepad",
     "crates/kvm-daemon",
     "crates/kvm-ui",
     "crates/kvm-cli",
@@ -34,6 +35,7 @@ kvm-window-mgr = { path = "crates/kvm-window-mgr" }
 kvm-ipc = { path = "crates/kvm-ipc" }
 kvm-stream = { path = "crates/kvm-stream" }
 kvm-audio = { path = "crates/kvm-audio" }
+kvm-gamepad = { path = "crates/kvm-gamepad" }
 kvm-daemon = { path = "crates/kvm-daemon" }
 kvm-cli = { path = "crates/kvm-cli" }
 
@@ -56,6 +58,7 @@ tokio = { version = "1.54.2", features = ["io-util", "macros", "net", "rt-multi-
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 tray-icon = "0.28.0"
+vigem-client = "0.1.4"
 # Every feature any crate uses, so building one crate alone reuses the same `windows` build
 # instead of compiling another copy. Add new features here as well as in the crate.
 windows = { version = "0.101.0", features = [
@@ -70,6 +73,7 @@ windows = { version = "0.101.0", features = [
     "Networking",
     "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_Devices_Display",
+    "Win32_Devices_FunctionDiscovery",
     "Win32_Foundation",
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D11",
@@ -110,6 +114,7 @@ windows = { version = "0.101.0", features = [
     "Win32_UI_HiDpi",
     "Win32_UI_Input",
     "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Input_XboxController",
     "Win32_UI_Shell",
     "Win32_UI_Shell_PropertiesSystem",
     "Win32_UI_WindowsAndMessaging",

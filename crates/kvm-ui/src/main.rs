@@ -733,6 +733,8 @@ fn apply_setup_snapshot(
     s.set_clipboard_files(options.clipboard_files);
     s.set_drag_files(options.drag_files);
     s.set_peer_sound(options.play_peer_sound);
+    s.set_send_microphone(options.send_microphone);
+    s.set_send_gamepad(options.send_gamepad);
     s.set_connect_on_start(options.connect_on_start);
     // Only after a change, so a refresh does not overwrite what is being typed.
     let hotkeys = (options.switch_hotkey, options.lock_hotkey);

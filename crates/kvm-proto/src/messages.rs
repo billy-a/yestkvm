@@ -1,6 +1,6 @@
 use kvm_core::{
-    MonitorLink, MonitorRect, PeerId, ScreenEdge, StreamCursor, StreamInputEvent, StreamSpawnMode,
-    StreamTarget, WindowId, WindowInfo,
+    MonitorLink, MonitorRect, PadState, PeerId, ScreenEdge, StreamCursor, StreamInputEvent,
+    StreamSpawnMode, StreamTarget, WindowId, WindowInfo,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -327,6 +327,24 @@ pub enum ControlMessage {
     SoundError {
         message: String,
     },
+    /// The sender's microphone, in the same format as `SoundData`.
+    MicData {
+        pcm: Vec<u8>,
+    },
+    MicStop,
+    /// Answer to `MicData` when the receiver can't pass it on to its programs.
+    MicError {
+        message: String,
+    },
+    /// Gamepad `index` of the sender changed, or was unplugged when there is no state.
+    GamepadState {
+        index: u8,
+        state: Option<PadState>,
+    },
+    /// Answer to `GamepadState` when the receiver can't show it to games.
+    GamepadError {
+        message: String,
+    },
 }
 
 impl ControlMessage {
@@ -342,6 +360,7 @@ impl ControlMessage {
             | Self::MouseButton { .. }
             | Self::MouseWheel { .. }
             | Self::ScreenEdgeEnter { .. }
+            | Self::GamepadState { .. }
             | Self::SwitchEnter
             | Self::ScreenEdgeLeave
             | Self::ScreenEdgeReturn { .. }
@@ -369,6 +388,10 @@ impl ControlMessage {
             | Self::SoundRequest { .. }
             | Self::SoundData { .. }
             | Self::SoundError { .. }
+            | Self::MicData { .. }
+            | Self::MicStop
+            | Self::MicError { .. }
+            | Self::GamepadError { .. }
             | Self::FileError { .. } => ControlPriority::Normal,
             Self::IconChunk { .. }
             | Self::ClipboardOffer { .. }

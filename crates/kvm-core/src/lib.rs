@@ -19,6 +19,17 @@ pub use types::{
     VddState, WindowId, WindowInfo,
 };
 
+/// State of one gamepad, with the ranges and button bits of XInput.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct PadState {
+    pub buttons: u16,
+    pub left_trigger: u8,
+    pub right_trigger: u8,
+    /// Right and up are positive.
+    pub left_stick: (i16, i16),
+    pub right_stick: (i16, i16),
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

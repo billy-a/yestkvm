@@ -58,6 +58,10 @@ pub struct Options {
     pub drag_files: bool,
     /// Play the sound of the other PC here.
     pub play_peer_sound: bool,
+    /// Let programs on the other PC use the microphone of this one.
+    pub send_microphone: bool,
+    /// Let games on the other PC use the gamepads of this one.
+    pub send_gamepad: bool,
     /// Connect to the last PC when Yest KVM starts.
     pub connect_on_start: bool,
     /// Moves the mouse and keyboard to the other PC and back.
@@ -75,6 +79,8 @@ impl Default for Options {
             clipboard_files: true,
             drag_files: true,
             play_peer_sound: false,
+            send_microphone: false,
+            send_gamepad: false,
             connect_on_start: true,
             switch_hotkey: None,
             lock_hotkey: None,
@@ -84,13 +90,15 @@ impl Default for Options {
 
 impl Options {
     /// Names [`Options::set`] takes, as used on the command line.
-    pub const NAMES: [&'static str; 9] = [
+    pub const NAMES: [&'static str; 11] = [
         "clipboard-direction",
         "clipboard-text",
         "clipboard-images",
         "clipboard-files",
         "drag-files",
         "peer-sound",
+        "send-microphone",
+        "send-gamepad",
         "connect-on-start",
         "switch-hotkey",
         "lock-hotkey",
@@ -115,6 +123,8 @@ impl Options {
             "clipboard-files" => new.clipboard_files = on_off()?,
             "drag-files" => new.drag_files = on_off()?,
             "peer-sound" => new.play_peer_sound = on_off()?,
+            "send-microphone" => new.send_microphone = on_off()?,
+            "send-gamepad" => new.send_gamepad = on_off()?,
             "connect-on-start" => new.connect_on_start = on_off()?,
             "switch-hotkey" => new.switch_hotkey = hotkey()?,
             "lock-hotkey" => new.lock_hotkey = hotkey()?,
@@ -138,6 +148,8 @@ impl Options {
             "clipboard-files" => on_off(self.clipboard_files),
             "drag-files" => on_off(self.drag_files),
             "peer-sound" => on_off(self.play_peer_sound),
+            "send-microphone" => on_off(self.send_microphone),
+            "send-gamepad" => on_off(self.send_gamepad),
             "connect-on-start" => on_off(self.connect_on_start),
             "switch-hotkey" => hotkey(self.switch_hotkey),
             "lock-hotkey" => hotkey(self.lock_hotkey),
@@ -332,7 +344,7 @@ mod tests {
                 "clipboard-direction" => "receive",
                 "switch-hotkey" => "Ctrl+Alt+S",
                 "lock-hotkey" => "Pause",
-                "peer-sound" => "on",
+                "peer-sound" | "send-microphone" | "send-gamepad" => "on",
                 _ => "off",
             };
             assert_ne!(options.get(name).as_deref(), Some(value), "{name}");

@@ -1,0 +1,17 @@
+[package]
+name = "kvm-gamepad"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+kvm-core = { workspace = true }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+flume = { workspace = true }
+vigem-client = { workspace = true }
+windows = { workspace = true, features = ["Win32_UI_Input_XboxController"] }
+
+[lints]
+workspace = true

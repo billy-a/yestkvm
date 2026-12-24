@@ -690,6 +690,8 @@ export component SettingsWindow inherits Window {
     in-out property <bool> clipboard-files: true;
     in-out property <bool> drag-files: true;
     in-out property <bool> peer-sound: false;
+    in-out property <bool> send-microphone: false;
+    in-out property <bool> send-gamepad: false;
     in-out property <bool> connect-on-start: true;
     in-out property <string> switch-hotkey: "";
     in-out property <string> lock-hotkey: "";
@@ -2570,6 +2572,42 @@ export component SettingsWindow inherits Window {
                                     toggled => {
                                         root.peer-sound = !root.peer-sound;
                                         root.set-option("peer-sound", root.peer-sound ? "on" : "off");
+                                    }
+                                }
+                            }
+
+                            Rectangle {
+                                height: 1px;
+                                background: Theme.border-subtle;
+                            }
+
+                            OptionRow {
+                                title: "Share this PC's microphone";
+                                detail: "Programs on the other PC can record it. That PC needs VB-CABLE, with CABLE Output picked as microphone";
+                                WinToggle {
+                                    y: (parent.height - self.height) / 2;
+                                    checked: root.send-microphone;
+                                    toggled => {
+                                        root.send-microphone = !root.send-microphone;
+                                        root.set-option("send-microphone", root.send-microphone ? "on" : "off");
+                                    }
+                                }
+                            }
+
+                            Rectangle {
+                                height: 1px;
+                                background: Theme.border-subtle;
+                            }
+
+                            OptionRow {
+                                title: "Share this PC's gamepads";
+                                detail: "Games on the other PC get them while you control it. That PC needs the ViGEmBus driver";
+                                WinToggle {
+                                    y: (parent.height - self.height) / 2;
+                                    checked: root.send-gamepad;
+                                    toggled => {
+                                        root.send-gamepad = !root.send-gamepad;
+                                        root.set-option("send-gamepad", root.send-gamepad ? "on" : "off");
                                     }
                                 }
                             }

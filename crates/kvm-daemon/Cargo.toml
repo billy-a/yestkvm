@@ -20,6 +20,7 @@ getrandom = { workspace = true }
 kvm-audio = { workspace = true }
 kvm-core = { workspace = true }
 kvm-discovery = { workspace = true }
+kvm-gamepad = { workspace = true }
 kvm-input-capture = { workspace = true }
 kvm-input-emulation = { workspace = true }
 kvm-ipc = { workspace = true }

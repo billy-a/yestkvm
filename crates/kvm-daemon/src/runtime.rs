@@ -1,9 +1,9 @@
+use crate::device_link::DeviceLink;
 use crate::file_link::{FileLink, FileLinks};
 use crate::p2p::{
     DirectLinkCapability, DirectP2pEndpoints, DirectP2pManager, format_p2p_status_summary,
     generate_p2p_pin, is_p2p_ip, probe_local_p2p_capability,
 };
-use crate::sound_link::SoundLink;
 use crate::{
     ClipboardPayload, ClipboardSyncEngine, MockClipboardProvider, SessionCoordinator,
     UnifiedSwitcherEngine, encode_icon_blob, encode_thumbnail_blob,
@@ -4694,7 +4694,11 @@ async fn run_active_session(
     // File copy messages come from worker threads and are sent from the session loop.
     let (file_out_tx, file_out_rx) = flume::unbounded::<ControlMessage>();
     let file_link = file_links.connect(remote_peer_id, file_out_tx);
-    let mut sound = SoundLink::new(Arc::clone(&session) as Arc<dyn TransportSession>);
+    let (problem_tx, problem_rx) = flume::unbounded::<String>();
+    let mut devices = DeviceLink::new(
+        Arc::clone(&session) as Arc<dyn TransportSession>,
+        problem_tx,
+    );
     let mut coordinator = SessionCoordinator::start_full(
         session,
         local_peer_id,
@@ -4717,9 +4721,9 @@ async fn run_active_session(
         coordinator.set_file_drag(Arc::clone(drag) as Arc<dyn crate::file_drag::FileDragPort>);
     }
     coordinator.set_options(initial_options);
-    let (sound_ev_tx, sound_ev_rx) = flume::unbounded::<ControlMessage>();
-    coordinator.set_sound_event_sender(sound_ev_tx);
-    sound.set_wanted(initial_options.play_peer_sound);
+    let (device_ev_tx, device_ev_rx) = flume::unbounded::<ControlMessage>();
+    coordinator.set_device_event_sender(device_ev_tx);
+    devices.set_options(&initial_options);
     let (p2p_ev_tx, p2p_ev_rx) = flume::unbounded::<ControlMessage>();
     coordinator.set_p2p_event_sender(p2p_ev_tx);
     let (stream_ev_tx, stream_ev_rx) = flume::unbounded::<ControlMessage>();
@@ -5281,7 +5285,7 @@ async fn run_active_session(
                     }
                     DaemonCommand::SetOptions { options, reply } => {
                         coordinator.set_options(options);
-                        sound.set_wanted(options.play_peer_sound);
+                        devices.set_options(&options);
                         let cfg = ipc_state.lock().expect("ipc snapshot mutex").config.clone();
                         let _ = reply.send(cfg);
                     }
@@ -5324,11 +5328,12 @@ async fn run_active_session(
             event = file_link.next_drag_event() => {
                 coordinator.handle_file_drag(event);
             }
-            Ok(sound_msg) = sound_ev_rx.recv_async() => {
-                if let Some(problem) = sound.handle(sound_msg) {
-                    tracing::warn!("{problem}");
-                    ipc_state.lock().expect("ipc snapshot mutex").last_error = Some(problem);
-                }
+            Ok(device_msg) = device_ev_rx.recv_async() => {
+                devices.handle(device_msg);
+            }
+            Ok(problem) = problem_rx.recv_async() => {
+                tracing::warn!("{problem}");
+                ipc_state.lock().expect("ipc snapshot mutex").last_error = Some(problem);
             }
             Ok(stream_msg) = stream_ev_rx.recv_async() => {
                 video_streams.handle_control(stream_msg, &mut coordinator, ipc_state);
@@ -5454,6 +5459,13 @@ async fn run_active_session(
             }
             _ = ipc_sync_tick.tick() => {
                 coordinator.keep_cursor_parked();
+                devices.set_gamepad_active(
+                    coordinator.is_forwarding_active()
+                        || video_streams
+                            .viewer_windows()
+                            .keys()
+                            .any(|w| coordinator.switcher().is_foreground_window(*w)),
+                );
                 video_streams.sync_parked_windows(&mut coordinator);
                 video_streams.follow_sent_app_picked_here(&mut coordinator);
                 coordinator.set_viewer_windows(&video_streams.viewer_windows());
@@ -5845,7 +5857,7 @@ mod tests {
     async fn sound_messages_cross_the_session_unchanged() {
         let [(sender, _s), (mut listener, _l)] = two_pcs(Vec::new()).await;
         let (tx, rx) = flume::unbounded();
-        listener.set_sound_event_sender(tx);
+        listener.set_device_event_sender(tx);
         let packets = [
             ControlMessage::SoundRequest { on: true },
             ControlMessage::SoundData {

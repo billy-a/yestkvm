@@ -1,8 +1,9 @@
-use crate::{CHANNELS, CaptureEvent, FRAME_BYTES, JitterBuffer, SAMPLE_RATE};
+use crate::{CHANNELS, CaptureEvent, FRAME_BYTES, JitterBuffer, Output, SAMPLE_RATE, Source};
 use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Media::Audio::*;
 use windows::Win32::System::Com::StructuredStorage::{
@@ -10,11 +11,11 @@ use windows::Win32::System::Com::StructuredStorage::{
 };
 use windows::Win32::System::Com::{
     BLOB, CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
-    CoUninitialize,
+    CoUninitialize, STGM_READ,
 };
 use windows::Win32::System::Threading::{CreateEventW, GetCurrentProcessId, WaitForSingleObject};
 use windows::Win32::System::Variant::VT_BLOB;
-use windows::core::{HRESULT, IUnknown, Interface, Ref, Result, implement};
+use windows::core::{BSTR, HRESULT, IUnknown, Interface, Ref, Result, implement};
 
 /// 10 ms of sound, the size of one message.
 const PACKET: usize = SAMPLE_RATE as usize / 100 * FRAME_BYTES;
@@ -71,20 +72,22 @@ impl Drop for Event {
     }
 }
 
-/// Records everything this PC plays except Yest KVM itself, so sound from the other PC is
-/// never sent back to it.
+/// Records a [`Source`].
 pub struct SoundCapture {
     stop: Arc<AtomicBool>,
 }
 
 impl SoundCapture {
     /// `on_event` runs on the recording thread.
-    pub fn start(mut on_event: impl FnMut(CaptureEvent<'_>) + Send + 'static) -> Self {
+    pub fn start(
+        source: Source,
+        mut on_event: impl FnMut(CaptureEvent<'_>) + Send + 'static,
+    ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = stop.clone();
         std::thread::spawn(move || {
             let _com = Com::new();
-            if let Err(e) = capture(&stopped, &mut on_event) {
+            if let Err(e) = capture(source, &stopped, &mut on_event) {
                 on_event(CaptureEvent::Failed(e.message()));
             }
         });
@@ -164,24 +167,44 @@ fn peak(pcm: &[u8]) -> u16 {
         .unwrap_or(0)
 }
 
-fn capture(stop: &AtomicBool, on_event: &mut impl FnMut(CaptureEvent<'_>)) -> Result<()> {
-    let client = open_loopback()?;
-    let event = Event::new()?;
+fn open_microphone() -> Result<IAudioClient> {
+    unsafe {
+        let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+        devices
+            .GetDefaultAudioEndpoint(eCapture, eCommunications)?
+            .Activate(CLSCTX_ALL, None)
+    }
+}
+
+/// Ready to record after `Start`. `event` is set whenever there is something to read.
+fn open(source: Source, event: &Event) -> Result<IAudioClient> {
+    let (client, kind) = match source {
+        Source::OtherPrograms => (open_loopback()?, AUDCLNT_STREAMFLAGS_LOOPBACK),
+        Source::Microphone => (open_microphone()?, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY),
+    };
     let format = format();
-    let source: IAudioCaptureClient = unsafe {
+    unsafe {
         client.Initialize(
             AUDCLNT_SHAREMODE_SHARED,
-            AUDCLNT_STREAMFLAGS_LOOPBACK
-                | AUDCLNT_STREAMFLAGS_EVENTCALLBACK
-                | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
+            kind | AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
             DEVICE_BUFFER_100NS,
             0,
             &format,
             None,
         )?;
         client.SetEventHandle(event.0)?;
-        client.GetService()?
-    };
+    }
+    Ok(client)
+}
+
+fn capture(
+    source: Source,
+    stop: &AtomicBool,
+    on_event: &mut impl FnMut(CaptureEvent<'_>),
+) -> Result<()> {
+    let event = Event::new()?;
+    let client = open(source, &event)?;
+    let source: IAudioCaptureClient = unsafe { client.GetService()? };
     unsafe { client.Start()? };
     let mut pending: Vec<u8> = Vec::with_capacity(PACKET * 4);
     let mut silent = SILENT_TAIL;
@@ -219,21 +242,21 @@ fn capture(stop: &AtomicBool, on_event: &mut impl FnMut(CaptureEvent<'_>)) -> Re
     Ok(())
 }
 
-/// Plays the other PC's sound on the default output, and moves along when that changes.
+/// Plays sound on an [`Output`], and moves along when Windows gets another default one.
 pub struct SoundPlayer {
     stop: Arc<AtomicBool>,
     buffer: Arc<Mutex<JitterBuffer>>,
 }
 
 impl SoundPlayer {
-    pub fn start() -> Self {
+    pub fn start(output: Output) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let buffer = Arc::new(Mutex::new(JitterBuffer::default()));
         let (stopped, queue) = (stop.clone(), buffer.clone());
         std::thread::spawn(move || {
             let _com = Com::new();
             while !stopped.load(Ordering::Relaxed) {
-                if let Err(e) = play(&stopped, &queue) {
+                if let Err(e) = play(output, &stopped, &queue) {
                     // Also the normal case while no speakers are connected.
                     tracing::debug!("sound output: {e}");
                     std::thread::sleep(RETRY);
@@ -264,11 +287,46 @@ fn default_output(devices: &IMMDeviceEnumerator) -> Result<(IMMDevice, String)> 
     }
 }
 
+/// The playing end of VB-CABLE and its name, when it is installed.
+fn cable_input(devices: &IMMDeviceEnumerator) -> Result<Option<(IMMDevice, String)>> {
+    unsafe {
+        let outputs = devices.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)?;
+        for i in 0..outputs.GetCount()? {
+            let device = outputs.Item(i)?;
+            let value = device
+                .OpenPropertyStore(STGM_READ)?
+                .GetValue(&PKEY_Device_FriendlyName)?;
+            let name = String::from_utf16_lossy(&BSTR::try_from(&value)?);
+            if is_cable(&name) {
+                return Ok(Some((device, name)));
+            }
+        }
+        Ok(None)
+    }
+}
+
+fn is_cable(name: &str) -> bool {
+    name.contains("VB-Audio Virtual Cable")
+}
+
+/// Name of the virtual microphone cable on this PC, if there is one.
+pub fn virtual_microphone() -> Option<String> {
+    let _com = Com::new();
+    let devices: IMMDeviceEnumerator =
+        unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }.ok()?;
+    Some(cable_input(&devices).ok()??.1)
+}
+
 /// Returns when asked to stop or when another output became the default.
-fn play(stop: &AtomicBool, buffer: &Mutex<JitterBuffer>) -> Result<()> {
+fn play(output: Output, stop: &AtomicBool, buffer: &Mutex<JitterBuffer>) -> Result<()> {
     let devices: IMMDeviceEnumerator =
         unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)? };
-    let (device, id) = default_output(&devices)?;
+    let (device, id) = match output {
+        Output::Speakers => default_output(&devices)?,
+        Output::VirtualMicrophone => {
+            cable_input(&devices)?.ok_or_else(windows::core::Error::empty)?
+        }
+    };
     let event = Event::new()?;
     let format = format();
     let (client, sink, size) = unsafe {
@@ -303,7 +361,7 @@ fn play(stop: &AtomicBool, buffer: &Mutex<JitterBuffer>) -> Result<()> {
         }
         if checked.elapsed() >= RETRY {
             checked = Instant::now();
-            if default_output(&devices)?.1 != id {
+            if output == Output::Speakers && default_output(&devices)?.1 != id {
                 break;
             }
         }
@@ -316,10 +374,17 @@ fn play(stop: &AtomicBool, buffer: &Mutex<JitterBuffer>) -> Result<()> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn only_the_cable_counts_as_a_virtual_microphone() {
+        assert!(is_cable("CABLE Input (VB-Audio Virtual Cable)"));
+        assert!(!is_cable("Speakers (Realtek(R) Audio)"));
+        let _ = virtual_microphone();
+    }
+
     /// Records for `time` and returns the packets that were not silent.
     fn record(time: Duration) -> Vec<Vec<u8>> {
         let (tx, rx) = flume::unbounded();
-        let capture = SoundCapture::start(move |event| {
+        let capture = SoundCapture::start(Source::OtherPrograms, move |event| {
             let _ = tx.send(match event {
                 CaptureEvent::Pcm(pcm) => Ok(pcm.to_vec()),
                 CaptureEvent::Failed(message) => Err(message),
@@ -337,7 +402,7 @@ mod tests {
     #[test]
     #[ignore = "needs a Windows session with speakers and no other sound"]
     fn our_own_playback_is_not_recorded() {
-        let player = SoundPlayer::start();
+        let player = SoundPlayer::start(Output::Speakers);
         let playing = Arc::new(AtomicBool::new(true));
         let feeding = playing.clone();
         let feeder = std::thread::spawn(move || {
@@ -352,6 +417,16 @@ mod tests {
         let queued = feeder.join().unwrap();
         assert!(queued < 120, "nothing plays: {queued} ms queued");
         assert_eq!(heard.len(), 0);
+    }
+
+    /// Doesn't record anything.
+    #[test]
+    #[ignore = "needs a microphone"]
+    fn the_microphone_can_be_opened() {
+        let _com = Com::new();
+        let event = Event::new().unwrap();
+        let client = open(Source::Microphone, &event).unwrap();
+        let _: IAudioCaptureClient = unsafe { client.GetService() }.unwrap();
     }
 
     /// Run while another program plays sound.
