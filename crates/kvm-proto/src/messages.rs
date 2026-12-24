@@ -312,6 +312,21 @@ pub enum ControlMessage {
         window_id: WindowId,
         reason: String,
     },
+    /// The mouse and keyboard come to the receiver because of a hotkey. Its cursor goes back to
+    /// where it was used last.
+    SwitchEnter,
+    /// Asks the other PC to start or stop sending what it plays.
+    SoundRequest {
+        on: bool,
+    },
+    /// 16-bit little-endian stereo samples at 48 kHz.
+    SoundData {
+        pcm: Vec<u8>,
+    },
+    /// Answer to `SoundRequest` when the sound can't be sent.
+    SoundError {
+        message: String,
+    },
 }
 
 impl ControlMessage {
@@ -327,6 +342,7 @@ impl ControlMessage {
             | Self::MouseButton { .. }
             | Self::MouseWheel { .. }
             | Self::ScreenEdgeEnter { .. }
+            | Self::SwitchEnter
             | Self::ScreenEdgeLeave
             | Self::ScreenEdgeReturn { .. }
             | Self::DirectLinkOffer { .. }
@@ -350,6 +366,9 @@ impl ControlMessage {
             | Self::WindowStreamQuality { .. }
             | Self::WindowStreamAnswer { .. }
             | Self::FileRead { .. }
+            | Self::SoundRequest { .. }
+            | Self::SoundData { .. }
+            | Self::SoundError { .. }
             | Self::FileError { .. } => ControlPriority::Normal,
             Self::IconChunk { .. }
             | Self::ClipboardOffer { .. }

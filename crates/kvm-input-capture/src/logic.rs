@@ -1,6 +1,6 @@
 use crate::CapturedInputEvent;
-use kvm_core::ModifierKey;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use kvm_core::{Hotkey, ModifierKey};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 /// Magic `dwExtraInfo` tag identifying `yestkvm`-injected synthetic events so capture hooks ignore them.
 pub const YESTKVM_INJECT_TAG: usize = 0x5945_5354;
@@ -97,6 +97,66 @@ impl PanicChordDetector {
         }
 
         false
+    }
+}
+
+/// What the keyboard hook does with a key that belongs to a hotkey.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum HotkeyAction {
+    Emit(CapturedInputEvent),
+    /// Auto-repeat or release of a hotkey that already fired.
+    SwallowOnly,
+}
+
+/// Lock-free matcher for the hotkeys a user can set, for use inside `WH_KEYBOARD_LL`.
+#[derive(Debug, Default)]
+pub struct HotkeyMatcher {
+    /// [`Hotkey::packed`], 0 when not set.
+    switch_pc: AtomicU32,
+    toggle_lock: AtomicU32,
+    held_mods: AtomicU8,
+    /// Key of the hotkey that fired and is still held, 0 for none.
+    fired_vk: AtomicU32,
+}
+
+impl HotkeyMatcher {
+    pub fn set(&self, switch_pc: Option<Hotkey>, toggle_lock: Option<Hotkey>) {
+        let packed = |key: Option<Hotkey>| key.map_or(0, Hotkey::packed);
+        self.switch_pc.store(packed(switch_pc), Ordering::Relaxed);
+        self.toggle_lock
+            .store(packed(toggle_lock), Ordering::Relaxed);
+    }
+
+    /// Keeps track of the held modifiers. Call it for every key, also ones handled elsewhere.
+    pub fn track(&self, vk: u32, pressed: bool) {
+        let bit = Hotkey::modifier_bit(vk);
+        if pressed {
+            self.held_mods.fetch_or(bit, Ordering::Relaxed);
+        } else {
+            self.held_mods.fetch_and(!bit, Ordering::Relaxed);
+        }
+    }
+
+    pub fn on_key(&self, vk: u32, pressed: bool) -> Option<HotkeyAction> {
+        if vk != 0 && self.fired_vk.load(Ordering::Relaxed) == vk {
+            if !pressed {
+                self.fired_vk.store(0, Ordering::Relaxed);
+            }
+            return Some(HotkeyAction::SwallowOnly);
+        }
+        if !pressed || vk == 0 {
+            return None;
+        }
+        let combo = u32::from(self.held_mods.load(Ordering::Relaxed)) << 16 | (vk & 0xFFFF);
+        let event = if combo == self.switch_pc.load(Ordering::Relaxed) {
+            CapturedInputEvent::SwitchPc
+        } else if combo == self.toggle_lock.load(Ordering::Relaxed) {
+            CapturedInputEvent::ToggleCursorLock
+        } else {
+            return None;
+        };
+        self.fired_vk.store(vk, Ordering::Relaxed);
+        Some(HotkeyAction::Emit(event))
     }
 }
 
@@ -215,6 +275,40 @@ mod tests {
         assert!(!detector.on_key(VK_LCONTROL, true, 2000));
         assert!(!detector.on_key(VK_LMENU, true, 2010));
         assert!(detector.on_key(VK_BACK, true, 2020));
+    }
+
+    #[test]
+    fn a_hotkey_fires_once_per_press_and_only_with_its_exact_modifiers() {
+        const VK_S: u32 = 0x53;
+        let keys = HotkeyMatcher::default();
+        let press = |vk, down| {
+            keys.track(vk, down);
+            keys.on_key(vk, down)
+        };
+        assert_eq!(press(VK_S, true), None);
+        press(VK_S, false);
+
+        keys.set(
+            Some("Ctrl+Alt+S".parse().unwrap()),
+            Some("Pause".parse().unwrap()),
+        );
+        assert_eq!(press(VK_LCONTROL, true), None);
+        assert_eq!(press(VK_S, true), None);
+        assert_eq!(press(VK_S, false), None);
+        assert_eq!(press(VK_LMENU, true), None);
+        assert_eq!(
+            press(VK_S, true),
+            Some(HotkeyAction::Emit(CapturedInputEvent::SwitchPc))
+        );
+        assert_eq!(press(VK_S, true), Some(HotkeyAction::SwallowOnly));
+        assert_eq!(press(VK_LMENU, false), None);
+        assert_eq!(press(VK_S, false), Some(HotkeyAction::SwallowOnly));
+        press(VK_LCONTROL, false);
+        assert_eq!(press(VK_S, true), None);
+        assert_eq!(
+            press(0x13, true),
+            Some(HotkeyAction::Emit(CapturedInputEvent::ToggleCursorLock))
+        );
     }
 
     #[test]

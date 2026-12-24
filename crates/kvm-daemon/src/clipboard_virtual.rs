@@ -6,8 +6,8 @@
 //!
 //! The clipboard object lives on its own OLE thread, apart from the thread that syncs text
 //! and images. Calls into the object and its streams run on that thread, one at a time, and a
-//! stream read blocks it until the bytes arrive. The thread stays up for the whole session
-//! because OLE drops what it put on the clipboard when the thread ends.
+//! stream read blocks it until the bytes arrive. The thread stays up as long as the other PC
+//! may still be needed, because OLE drops what it put on the clipboard when the thread ends.
 
 use crate::clipboard_files::{FileEntry, FileFetcher, FileManifest, RemoteFile};
 use std::mem::ManuallyDrop;
@@ -57,7 +57,8 @@ unsafe extern "system" {
 
 /// Owner of the OLE thread that puts the other PC's files on this PC's clipboard.
 pub struct VirtualClipboard {
-    manifests: flume::Sender<FileManifest>,
+    /// `None` clears the clipboard, if it still holds files from here.
+    manifests: flume::Sender<Option<FileManifest>>,
     thread_id: u32,
     worker: Option<JoinHandle<()>>,
 }
@@ -86,6 +87,15 @@ impl VirtualClipboard {
     /// Replaces this PC's clipboard with `manifest`. Returns at once; the OLE thread may be
     /// busy with a paste.
     pub fn set(&self, manifest: FileManifest) {
+        self.send(Some(manifest));
+    }
+
+    /// Takes the other PC's files off the clipboard, unless something else was copied since.
+    pub fn clear(&self) {
+        self.send(None);
+    }
+
+    fn send(&self, manifest: Option<FileManifest>) {
         if self.manifests.send(manifest).is_ok() {
             // SAFETY: Wakes the OLE thread's message loop; it reads the channel afterwards.
             unsafe {
@@ -144,7 +154,7 @@ impl Formats {
 }
 
 fn run(
-    manifests: &flume::Receiver<FileManifest>,
+    manifests: &flume::Receiver<Option<FileManifest>>,
     fetcher: &Arc<FileFetcher>,
     init: &flume::Sender<u32>,
 ) {
@@ -153,7 +163,6 @@ fn run(
         let _ = init.send(0);
         return;
     }
-    let formats = Formats::register();
     let mut msg = MSG::default();
     // SAFETY: Creates this thread's message queue so posted messages are not lost.
     unsafe {
@@ -179,14 +188,12 @@ fn run(
         // Read the channel after every message: a thread message posted while a modal
         // loop runs can be lost, the next message still gets here.
         while let Ok(manifest) = manifests.try_recv() {
+            let Some(manifest) = manifest else {
+                take_off_clipboard(current.take());
+                continue;
+            };
             let files = manifest.file_count();
-            let object: IDataObject = VirtualFiles {
-                manifest,
-                fetcher: Arc::clone(fetcher),
-                formats,
-                copying: AtomicBool::new(false),
-            }
-            .into();
+            let object = virtual_files(manifest, Arc::clone(fetcher));
             // SAFETY: `object` is a complete IDataObject owned by this OLE thread.
             match with_clipboard_retry(|| unsafe { OleSetClipboard(&object) }) {
                 Ok(()) => {
@@ -200,18 +207,32 @@ fn run(
         }
     }
 
-    if let Some(object) = current.take() {
-        // SAFETY: Only empties the clipboard when it still holds our object, so whatever the
-        // user copied since stays.
-        unsafe {
-            if ole_is_current_clipboard(object.as_raw()) == S_OK {
-                let _ = with_clipboard_retry(|| OleSetClipboard(None));
-            }
-        }
-    }
-    drop(current);
+    take_off_clipboard(current);
     // SAFETY: Paired with the successful `OleInitialize` above.
     unsafe { OleUninitialize() };
+}
+
+fn take_off_clipboard(object: Option<IDataObject>) {
+    let Some(object) = object else { return };
+    // SAFETY: Only empties the clipboard when it still holds our object, so whatever the user
+    // copied since stays.
+    unsafe {
+        if ole_is_current_clipboard(object.as_raw()) == S_OK {
+            let _ = with_clipboard_retry(|| OleSetClipboard(None));
+        }
+    }
+}
+
+/// The other PC's files as an object that can go on the clipboard or be dragged. Create it on
+/// the OLE thread that will own it.
+pub(crate) fn virtual_files(manifest: FileManifest, fetcher: Arc<FileFetcher>) -> IDataObject {
+    VirtualFiles {
+        manifest,
+        fetcher,
+        formats: Formats::register(),
+        copying: AtomicBool::new(false),
+    }
+    .into()
 }
 
 #[implement(IDataObject, IDataObjectAsyncCapability)]
@@ -623,8 +644,9 @@ impl IStream_Impl for RemoteStream_Impl {
 mod tests {
     use super::{Formats, IDataObject, IDataObjectAsyncCapability, VirtualFiles};
     use crate::clipboard::{ClipboardPayload, ClipboardProvider, WindowsClipboardProvider};
-    use crate::clipboard_files::FILE_CHUNK;
     use crate::clipboard_files::tests::{TempDir, loopback, pattern};
+    use crate::clipboard_files::{FILE_CHUNK, FileFetcher, FileServer, Outbox};
+    use crate::file_link::FileLink;
     use std::path::Path;
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
@@ -785,8 +807,15 @@ mod tests {
         let single = src.0.join("a.txt");
         std::fs::write(&single, b"hello").unwrap();
 
+        let paste_through = |fetcher: &Arc<FileFetcher>| {
+            let server = FileServer::new(Outbox::default());
+            let link = FileLink::with_parts(Outbox::default(), server, Arc::clone(fetcher));
+            let link = Arc::new(link);
+            let provider = WindowsClipboardProvider::with_file_paste(Arc::clone(&link));
+            (link, provider)
+        };
         let lb = loopback(std::slice::from_ref(&single));
-        let provider = WindowsClipboardProvider::with_file_paste(Arc::clone(&lb.fetcher));
+        let (link, provider) = paste_through(&lb.fetcher);
         let before = sequence();
         provider
             .write(&ClipboardPayload::RemoteFiles(lb.manifest.clone()))
@@ -802,14 +831,18 @@ mod tests {
             "would be sent back to the other PC"
         );
 
-        // Disconnecting takes the files off the clipboard.
+        // They stay while the connection may come back, and go when it does not.
         drop(provider);
-        // SAFETY: Plain query.
-        assert_eq!(unsafe { CountClipboardFormats() }, 0);
+        // SAFETY: Plain queries.
+        assert_ne!(unsafe { CountClipboardFormats() }, 0);
+        link.close();
+        pump_until("an empty clipboard", || {
+            (unsafe { CountClipboardFormats() }) == 0
+        });
 
         // But it leaves alone what the user copied in the meantime.
         let lb = loopback(std::slice::from_ref(&single));
-        let provider = WindowsClipboardProvider::with_file_paste(Arc::clone(&lb.fetcher));
+        let (link, provider) = paste_through(&lb.fetcher);
         let before = sequence();
         provider
             .write(&ClipboardPayload::RemoteFiles(lb.manifest.clone()))
@@ -818,7 +851,7 @@ mod tests {
         provider
             .write(&ClipboardPayload::Text("newer".into()))
             .expect("write text");
-        drop(provider);
+        drop((provider, link));
         let provider = WindowsClipboardProvider::new();
         assert_eq!(
             provider.read(),

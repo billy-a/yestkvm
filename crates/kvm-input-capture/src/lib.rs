@@ -7,7 +7,7 @@ pub mod windows;
 #[cfg(target_os = "macos")]
 pub mod macos;
 
-use kvm_core::LockFreeDeltaCoalescer;
+use kvm_core::{Hotkey, LockFreeDeltaCoalescer};
 use std::sync::Arc;
 use thiserror::Error;
 
@@ -40,6 +40,10 @@ pub enum CapturedInputEvent {
     OverlayCommit,
     OverlayCancel,
     PanicReclaim,
+    /// The hotkey that moves the mouse and keyboard to the other PC or back.
+    SwitchPc,
+    /// The hotkey that turns the cursor lock on or off.
+    ToggleCursorLock,
 }
 
 /// Configuration for the platform input capture hook.
@@ -79,6 +83,8 @@ pub trait InputCapture: Send {
     fn set_overlay_active(&mut self, _active: bool) {}
 
     fn set_swallow_alt_tab(&mut self, _swallow: bool) {}
+
+    fn set_hotkeys(&mut self, _switch_pc: Option<Hotkey>, _toggle_lock: Option<Hotkey>) {}
 
     fn stop(&mut self) -> Result<(), CaptureError>;
 }

@@ -17,6 +17,7 @@ path = "src/main.rs"
 [dependencies]
 flume = { workspace = true }
 getrandom = { workspace = true }
+kvm-audio = { workspace = true }
 kvm-core = { workspace = true }
 kvm-discovery = { workspace = true }
 kvm-input-capture = { workspace = true }
@@ -58,10 +59,14 @@ windows = { workspace = true, features = [
 # `#[implement]` for the virtual-file clipboard object expands to `windows_core` paths.
 windows-core = { workspace = true }
 
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+
 [target.'cfg(target_os = "windows")'.dev-dependencies]
 windows = { workspace = true, features = [
     "Win32_System_StationsAndDesktops",
     "Win32_System_SystemServices",
+    "Win32_UI_Input_KeyboardAndMouse",
 ] }
 
 [target.'cfg(all(windows, target_env = "msvc"))'.build-dependencies]

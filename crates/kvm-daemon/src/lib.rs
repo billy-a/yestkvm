@@ -4,8 +4,12 @@ pub mod clipboard_files;
 #[cfg(target_os = "windows")]
 mod clipboard_virtual;
 pub mod coordinator;
+pub mod file_drag;
+pub mod file_link;
+
 pub mod p2p;
 pub mod runtime;
+pub mod sound_link;
 pub mod window_sync;
 
 #[cfg(target_os = "windows")]

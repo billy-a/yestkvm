@@ -1,12 +1,14 @@
 pub mod coalescer;
 pub mod modifiers;
 pub mod mru;
+pub mod options;
 pub mod topology;
 pub mod types;
 
 pub use coalescer::{CoalescedDelta, LockFreeDeltaCoalescer, NetworkQuality};
 pub use modifiers::{ModifierKey, ModifierState, MouseButtonState};
 pub use mru::{OverlaySessionState, UnifiedWindowAggregator};
+pub use options::{ClipboardDirection, Hotkey, Options};
 pub use topology::{
     DpiDeltaScaler, EdgeDetector, EdgeTransition, MonitorLink, MonitorTopology,
     map_edge_coordinates,

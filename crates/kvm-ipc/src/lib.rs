@@ -1,6 +1,8 @@
 pub mod transport;
 
-use kvm_core::{DisplayOutputInfo, MonitorLink, MonitorRect, VddState, WindowId, WindowInfo};
+use kvm_core::{
+    DisplayOutputInfo, MonitorLink, MonitorRect, Options, VddState, WindowId, WindowInfo,
+};
 pub use kvm_core::{PeerId, ScreenEdge};
 use kvm_proto::FocusOutcome;
 use serde::{Deserialize, Serialize};
@@ -128,6 +130,8 @@ pub struct DaemonConfigSummary {
     pub drag_to_stream_enabled: bool,
     #[serde(default)]
     pub stream_quality_preset: String,
+    #[serde(default)]
+    pub options: Options,
 }
 
 /// Live summary of an active outbound or inbound streamed window.
@@ -254,6 +258,8 @@ pub struct SetupStateSnapshot {
     pub vdd_state: VddState,
     #[serde(default)]
     pub display_outputs: Vec<DisplayOutputInfo>,
+    #[serde(default)]
+    pub options: Options,
 }
 
 /// Commands issued by `yestkvm-ui` or `yestkvm-cli` to `yestkvm-daemon`.
@@ -281,6 +287,7 @@ pub enum IpcRequest {
     SetCursorLocked {
         locked: bool,
     },
+    SetOptions(Options),
     SetDirectP2p {
         enabled: bool,
     },
@@ -484,6 +491,10 @@ mod tests {
                 endpoint: "192.168.1.50:24800".into(),
             },
             IpcRequest::DisconnectPeer,
+            IpcRequest::SetOptions(Options {
+                switch_hotkey: Some("Ctrl+Alt+S".parse().unwrap()),
+                ..Options::default()
+            }),
             IpcRequest::RespondPairing {
                 peer_id: PeerId::from_bytes([3u8; 32]),
                 approve: true,
@@ -553,6 +564,7 @@ mod tests {
                 device_path: String::new(),
                 refresh_hz: 60,
             }],
+            options: Options::default(),
         }));
         assert_eq!(
             serde_json::from_str::<IpcResponse>(&serde_json::to_string(&setup_resp).unwrap())

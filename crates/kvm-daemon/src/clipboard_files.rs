@@ -12,11 +12,13 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Wire MIME type of a [`FileManifest`] sent through `ClipboardOffer`.
 pub const MIME_FILES: &str = "application/x-yestkvm-files";
+/// Like [`MIME_FILES`], for files being dragged to the other PC. They don't touch its clipboard.
+pub const MIME_FILE_DRAG: &str = "application/x-yestkvm-file-drag";
 /// Bytes per `FileData`. Small enough that one message fits one encrypted TCP frame, so a key
 /// press never waits behind more than one frame of file data.
 pub const FILE_CHUNK: u32 = 56 * 1024;
@@ -29,6 +31,8 @@ pub const MAX_FILE_ENTRIES: usize = 10_000;
 pub const MAX_PATH_UTF16: usize = 259;
 /// How long one piece may take before the paste fails.
 pub const READ_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a paste waits for a lost connection to come back before it fails.
+pub const RECONNECT_WAIT: Duration = Duration::from_secs(60);
 /// Earlier copies still served, so a paste that started before a new copy can finish.
 const KEPT_TRANSFERS: usize = 4;
 /// Seconds between 1601-01-01 (Windows `FILETIME`) and 1970-01-01.
@@ -235,9 +239,33 @@ pub fn offer_messages(offer_id: u64, mime: &str, wire: &[u8]) -> Vec<ControlMess
     msgs
 }
 
+/// Where file messages leave this PC. It outlives a session: while the PCs are not connected
+/// messages are dropped, and the next session plugs itself in again.
+#[derive(Clone, Default)]
+pub struct Outbox(Arc<Mutex<Option<flume::Sender<ControlMessage>>>>);
+
+impl Outbox {
+    pub fn new(out: flume::Sender<ControlMessage>) -> Self {
+        let outbox = Self::default();
+        outbox.set(Some(out));
+        outbox
+    }
+
+    pub(crate) fn set(&self, out: Option<flume::Sender<ControlMessage>>) {
+        *self.0.lock().expect("file outbox poisoned") = out;
+    }
+
+    /// False when the PCs are not connected.
+    fn send(&self, msg: ControlMessage) -> bool {
+        let out = self.0.lock().expect("file outbox poisoned");
+        out.as_ref().is_some_and(|out| out.send(msg).is_ok())
+    }
+}
+
 enum ServerJob {
     Offer {
         offer_id: u64,
+        mime: &'static str,
         paths: Vec<PathBuf>,
     },
     Read {
@@ -259,7 +287,7 @@ pub struct FileServer {
 
 impl FileServer {
     /// `out` carries the messages to send to the other PC.
-    pub fn new(out: flume::Sender<ControlMessage>) -> Self {
+    pub fn new(out: Outbox) -> Self {
         let (jobs, rx) = flume::unbounded();
         let (problem_tx, problems) = flume::unbounded();
         let spawned = std::thread::Builder::new()
@@ -273,7 +301,20 @@ impl FileServer {
 
     /// Lists `paths` and sends the list as clipboard offer `offer_id`.
     pub fn offer(&self, offer_id: u64, paths: Vec<PathBuf>) {
-        self.send(ServerJob::Offer { offer_id, paths });
+        self.send(ServerJob::Offer {
+            offer_id,
+            mime: MIME_FILES,
+            paths,
+        });
+    }
+
+    /// Lists files that are being dragged to the other PC.
+    pub fn offer_drag(&self, paths: Vec<PathBuf>) {
+        self.send(ServerJob::Offer {
+            offer_id: new_transfer_id(),
+            mime: MIME_FILE_DRAG,
+            paths,
+        });
     }
 
     pub fn read(&self, req_id: u64, transfer_id: u64, index: u32, offset: u64, len: u32) {
@@ -298,8 +339,8 @@ impl FileServer {
 
 struct Transfer {
     id: u64,
-    /// Local path and listed size of each file, `None` for folders.
-    sources: Vec<Option<(PathBuf, u64)>>,
+    /// Local path, listed size and listed write time of each file, `None` for folders.
+    sources: Vec<Option<(PathBuf, u64, u64)>>,
 }
 
 /// Lists `paths` into a transfer and its encoded manifest.
@@ -308,7 +349,7 @@ fn prepare_offer(paths: &[PathBuf]) -> Result<(Transfer, Vec<u8>), String> {
     let sources = sources
         .into_iter()
         .zip(&entries)
-        .map(|(path, entry)| path.map(|p| (p, entry.size)))
+        .map(|(path, entry)| path.map(|p| (p, entry.size, entry.modified)))
         .collect();
     let manifest = FileManifest {
         transfer_id: new_transfer_id(),
@@ -330,16 +371,16 @@ fn prepare_offer(paths: &[PathBuf]) -> Result<(Transfer, Vec<u8>), String> {
     Ok((transfer, wire))
 }
 
-fn serve_files(
-    jobs: &flume::Receiver<ServerJob>,
-    out: &flume::Sender<ControlMessage>,
-    problems: &flume::Sender<String>,
-) {
+fn serve_files(jobs: &flume::Receiver<ServerJob>, out: &Outbox, problems: &flume::Sender<String>) {
     let mut transfers: VecDeque<Transfer> = VecDeque::new();
     let mut open: Option<((u64, u32), File)> = None;
     while let Ok(job) = jobs.recv() {
         match job {
-            ServerJob::Offer { offer_id, paths } => {
+            ServerJob::Offer {
+                offer_id,
+                mime,
+                paths,
+            } => {
                 let (transfer, wire) = match prepare_offer(&paths) {
                     Ok(ready) => ready,
                     Err(err) => {
@@ -352,8 +393,8 @@ fn serve_files(
                 while transfers.len() > KEPT_TRANSFERS {
                     transfers.pop_front();
                 }
-                for msg in offer_messages(offer_id, MIME_FILES, &wire) {
-                    let _ = out.send(msg);
+                for msg in offer_messages(offer_id, mime, &wire) {
+                    out.send(msg);
                 }
             }
             ServerJob::Read {
@@ -371,7 +412,7 @@ fn serve_files(
                         ControlMessage::FileError { req_id, message }
                     }
                 };
-                let _ = out.send(reply);
+                out.send(reply);
             }
         }
     }
@@ -394,14 +435,20 @@ fn read_piece(
             .iter()
             .find(|t| t.id == transfer_id)
             .ok_or("these files are no longer on the other PC's clipboard")?;
-        let (path, listed_size) = transfer
+        let (path, listed_size, listed_time) = transfer
             .sources
             .get(index as usize)
             .and_then(Option::as_ref)
             .ok_or("no such file")?;
         let file = File::open(path).map_err(|e| format!("can't open {}: {e}", path.display()))?;
         // The other PC only asks for the size it was told, so a file that grew would arrive cut.
-        if file.metadata().map(|m| m.len()).ok() != Some(*listed_size) {
+        // The write time also catches an edit that kept the size, which matters when a paste goes
+        // on after a reconnect.
+        let now = file
+            .metadata()
+            .map_err(|e| format!("can't read file: {e}"))?;
+        let time = now.modified().map(filetime_ticks).unwrap_or(0);
+        if now.len() != *listed_size || time != *listed_time {
             return Err(format!("{} changed after it was copied", path.display()));
         }
         *open = Some((key, file));
@@ -416,30 +463,47 @@ fn read_piece(
     Ok(data)
 }
 
-type Reply = Result<Vec<u8>, String>;
+enum ReadError {
+    /// The connection dropped while the answer was on its way. Ask again once it is back.
+    ConnectionLost,
+    Failed(String),
+}
+
+type Reply = Result<Vec<u8>, ReadError>;
 
 #[derive(Default)]
 struct FetchState {
     next_req: u64,
     pending: HashMap<u64, flume::Sender<Reply>>,
     closed: Option<String>,
+    /// Since when the PCs are not connected.
+    paused: Option<Instant>,
 }
 
 /// Runs on the PC where files are pasted: sends `FileRead`s and hands each answer to the
 /// reader waiting for it. Answers may arrive on any thread.
 pub struct FileFetcher {
-    out: flume::Sender<ControlMessage>,
+    out: Outbox,
     state: Mutex<FetchState>,
+    resumed: Condvar,
+    reconnect_wait: Duration,
 }
 
 impl FileFetcher {
-    pub fn new(out: flume::Sender<ControlMessage>) -> Arc<Self> {
+    pub fn new(out: Outbox) -> Arc<Self> {
+        Self::with_reconnect_wait(out, RECONNECT_WAIT)
+    }
+
+    fn with_reconnect_wait(out: Outbox, reconnect_wait: Duration) -> Arc<Self> {
         Arc::new(Self {
             out,
             state: Mutex::new(FetchState::default()),
+            resumed: Condvar::new(),
+            reconnect_wait,
         })
     }
 
+    /// Sends a `FileRead`. While the PCs are not connected it waits for them to reconnect.
     fn request(
         &self,
         transfer_id: u64,
@@ -450,23 +514,34 @@ impl FileFetcher {
         let (tx, rx) = flume::bounded(1);
         let req_id = {
             let mut state = self.state.lock().expect("file fetcher poisoned");
-            if let Some(reason) = &state.closed {
-                return Err(reason.clone());
+            loop {
+                if let Some(reason) = &state.closed {
+                    return Err(reason.clone());
+                }
+                let Some(since) = state.paused else { break };
+                let left = self
+                    .reconnect_wait
+                    .checked_sub(since.elapsed())
+                    .ok_or("the other PC did not come back")?;
+                state = self
+                    .resumed
+                    .wait_timeout(state, left)
+                    .expect("file fetcher poisoned")
+                    .0;
             }
             state.next_req = state.next_req.wrapping_add(1);
             let req_id = state.next_req;
             state.pending.insert(req_id, tx);
             req_id
         };
-        self.out
-            .send(ControlMessage::FileRead {
-                req_id,
-                transfer_id,
-                index,
-                offset,
-                len,
-            })
-            .map_err(|_| "the connection to the other PC is closed".to_string())?;
+        // When it can't be sent the session is ending, and `pause` or `close` answers the reader.
+        self.out.send(ControlMessage::FileRead {
+            req_id,
+            transfer_id,
+            index,
+            offset,
+            len,
+        });
         Ok((req_id, rx))
     }
 
@@ -483,7 +558,9 @@ impl FileFetcher {
     pub fn deliver(&self, msg: ControlMessage) {
         let (req_id, reply) = match msg {
             ControlMessage::FileData { req_id, data } => (req_id, Ok(data)),
-            ControlMessage::FileError { req_id, message } => (req_id, Err(message)),
+            ControlMessage::FileError { req_id, message } => {
+                (req_id, Err(ReadError::Failed(message)))
+            }
             _ => return,
         };
         let waiter = self
@@ -497,15 +574,33 @@ impl FileFetcher {
         }
     }
 
-    /// Fails every read in flight and every later one, for example when the PCs disconnect.
+    /// The connection dropped. Reads wait for [`Self::resume`] and then go on where they were.
+    pub fn pause(&self) {
+        let pending = {
+            let mut state = self.state.lock().expect("file fetcher poisoned");
+            state.paused.get_or_insert_with(Instant::now);
+            std::mem::take(&mut state.pending)
+        };
+        for (_, waiter) in pending {
+            let _ = waiter.send(Err(ReadError::ConnectionLost));
+        }
+    }
+
+    pub fn resume(&self) {
+        self.state.lock().expect("file fetcher poisoned").paused = None;
+        self.resumed.notify_all();
+    }
+
+    /// Fails every read in flight and every later one, for example when the user disconnects.
     pub fn close(&self, reason: &str) {
         let pending = {
             let mut state = self.state.lock().expect("file fetcher poisoned");
             state.closed = Some(reason.to_string());
             std::mem::take(&mut state.pending)
         };
+        self.resumed.notify_all();
         for (_, waiter) in pending {
-            let _ = waiter.send(Err(reason.to_string()));
+            let _ = waiter.send(Err(ReadError::Failed(reason.to_string())));
         }
     }
 
@@ -601,7 +696,12 @@ impl RemoteFile {
             let piece = self.ahead.pop_front().expect("fill queued a read");
             let data = match piece.rx.recv_timeout(self.timeout) {
                 Ok(Ok(data)) => data,
-                Ok(Err(err)) => return Err(err),
+                Ok(Err(ReadError::Failed(err))) => return Err(err),
+                Ok(Err(ReadError::ConnectionLost)) => {
+                    self.drop_ahead();
+                    self.next_offset = self.pos;
+                    return self.read_some(out);
+                }
                 Err(flume::RecvTimeoutError::Timeout) => {
                     self.fetcher.forget(piece.req_id);
                     return Err("the other PC stopped sending the file".into());
@@ -702,8 +802,8 @@ pub(crate) mod tests {
     pub(crate) fn loopback(roots: &[PathBuf]) -> Loopback {
         let (server_tx, server_rx) = flume::unbounded();
         let (fetch_tx, fetch_rx) = flume::unbounded();
-        let server = FileServer::new(server_tx);
-        let fetcher = FileFetcher::new(fetch_tx);
+        let server = FileServer::new(Outbox::new(server_tx));
+        let fetcher = FileFetcher::new(Outbox::new(fetch_tx));
 
         server.offer(7, roots.to_vec());
         let mut wire = Vec::new();
@@ -907,7 +1007,7 @@ pub(crate) mod tests {
     #[test]
     fn reads_fail_at_once_after_disconnect() {
         let (out, _rx) = flume::unbounded();
-        let fetcher = FileFetcher::new(out);
+        let fetcher = FileFetcher::new(Outbox::new(out));
         let mut file =
             RemoteFile::new(Arc::clone(&fetcher), 1, 0, 1000).with_timeout(Duration::from_secs(30));
         let closer = Arc::clone(&fetcher);
@@ -921,6 +1021,85 @@ pub(crate) mod tests {
         assert!(started.elapsed() < Duration::from_secs(5));
         t.join().unwrap();
         assert!(file.read_full(&mut buf).is_err());
+    }
+
+    /// Answers `FileRead`s for a file with contents `data`, `count` times.
+    fn answer(rx: &flume::Receiver<ControlMessage>, to: &FileFetcher, data: &[u8], count: usize) {
+        for _ in 0..count {
+            let msg = rx.recv_timeout(Duration::from_secs(5)).expect("a read");
+            deliver_piece(msg, to, data);
+        }
+    }
+
+    fn deliver_piece(read: ControlMessage, to: &FileFetcher, data: &[u8]) {
+        let ControlMessage::FileRead {
+            req_id,
+            offset,
+            len,
+            ..
+        } = read
+        else {
+            panic!("unexpected {read:?}");
+        };
+        let at = offset as usize;
+        to.deliver(ControlMessage::FileData {
+            req_id,
+            data: data[at..at + len as usize].to_vec(),
+        });
+    }
+
+    #[test]
+    fn a_paste_goes_on_where_it_was_after_a_reconnect() {
+        let pieces = READ_AHEAD * 2;
+        let data = pattern(FILE_CHUNK as usize * pieces, 21);
+        let outbox = Outbox::default();
+        let (first_tx, first_rx) = flume::unbounded();
+        outbox.set(Some(first_tx));
+        let fetcher = FileFetcher::new(outbox.clone());
+
+        let reader = Arc::clone(&fetcher);
+        let size = data.len();
+        let paste = std::thread::spawn(move || {
+            let mut file = RemoteFile::new(reader, 1, 0, size as u64);
+            let mut got = vec![0u8; size];
+            file.read_full(&mut got).map(|n| (n, got))
+        });
+
+        answer(&first_rx, &fetcher, &data, 5);
+        outbox.set(None);
+        fetcher.pause();
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!paste.is_finished(), "the paste gave up at the disconnect");
+
+        let (second_tx, second_rx) = flume::unbounded();
+        outbox.set(Some(second_tx));
+        fetcher.resume();
+        // A piece may be asked for twice around the drop, but never one that had arrived.
+        while !paste.is_finished() {
+            match second_rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(msg) => {
+                    let ControlMessage::FileRead { offset, .. } = &msg else {
+                        panic!("unexpected {msg:?}");
+                    };
+                    assert!(*offset >= u64::from(FILE_CHUNK) * 5, "started over");
+                    deliver_piece(msg, &fetcher, &data);
+                }
+                Err(_) => continue,
+            }
+        }
+        let (n, got) = paste.join().unwrap().expect("paste");
+        assert_eq!(n, size);
+        assert!(got == data, "bytes differ after the reconnect");
+    }
+
+    #[test]
+    fn a_paste_fails_when_the_other_pc_stays_away() {
+        let fetcher =
+            FileFetcher::with_reconnect_wait(Outbox::default(), Duration::from_millis(50));
+        fetcher.pause();
+        let mut file = RemoteFile::new(Arc::clone(&fetcher), 1, 0, 10);
+        let err = file.read_full(&mut [0u8; 10]).expect_err("nobody there");
+        assert!(err.contains("did not come back"), "{err}");
     }
 
     #[test]
@@ -938,7 +1117,7 @@ pub(crate) mod tests {
     #[test]
     fn files_that_cannot_be_listed_are_reported() {
         let (out, _rx) = flume::unbounded();
-        let server = FileServer::new(out);
+        let server = FileServer::new(Outbox::new(out));
         server.offer(1, vec![std::env::temp_dir().join("yestkvm-no-such-file")]);
         let problem = server
             .problems

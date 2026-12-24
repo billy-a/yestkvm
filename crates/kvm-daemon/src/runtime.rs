@@ -1,14 +1,16 @@
+use crate::file_link::{FileLink, FileLinks};
 use crate::p2p::{
     DirectLinkCapability, DirectP2pEndpoints, DirectP2pManager, format_p2p_status_summary,
     generate_p2p_pin, is_p2p_ip, probe_local_p2p_capability,
 };
+use crate::sound_link::SoundLink;
 use crate::{
     ClipboardPayload, ClipboardSyncEngine, MockClipboardProvider, SessionCoordinator,
     UnifiedSwitcherEngine, encode_icon_blob, encode_thumbnail_blob,
 };
 use kvm_core::{
     DisplayOutputInfo, DpiDeltaScaler, DpiScale, EdgeDetector, LockFreeDeltaCoalescer, MonitorLink,
-    MonitorRect, MonitorTopology, NetworkQuality, PeerId, ScreenEdge, StreamInputEvent,
+    MonitorRect, MonitorTopology, NetworkQuality, Options, PeerId, ScreenEdge, StreamInputEvent,
     StreamSpawnMode, StreamTarget, UnifiedWindowAggregator, VddState, WindowId, WindowInfo,
 };
 use kvm_discovery::{
@@ -63,6 +65,13 @@ fn default_stream_preset() -> String {
     "balanced".into()
 }
 
+/// The PC to connect to again, also after a restart of Yest KVM.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+struct LastPeer {
+    peer_id: PeerId,
+    addr: SocketAddr,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct PersistedPrefs {
     #[serde(default)]
@@ -81,6 +90,10 @@ struct PersistedPrefs {
     drag_to_stream_enabled: bool,
     #[serde(default = "default_stream_preset")]
     stream_quality_preset: String,
+    #[serde(default)]
+    options: Options,
+    #[serde(default)]
+    last_peer: Option<LastPeer>,
 }
 
 impl Default for PersistedPrefs {
@@ -94,6 +107,8 @@ impl Default for PersistedPrefs {
             window_streaming_enabled: false,
             drag_to_stream_enabled: true,
             stream_quality_preset: default_stream_preset(),
+            options: Options::default(),
+            last_peer: None,
         }
     }
 }
@@ -812,16 +827,14 @@ fn create_platform_window_mgr(local_peer_id: PeerId, name: &str) -> Box<dyn Wind
     }
 }
 
-fn create_platform_clipboard(
-    fetcher: Arc<crate::clipboard_files::FileFetcher>,
-) -> Box<dyn crate::ClipboardProvider> {
+fn create_platform_clipboard(link: Arc<FileLink>) -> Box<dyn crate::ClipboardProvider> {
     #[cfg(target_os = "windows")]
     {
-        Box::new(crate::WindowsClipboardProvider::with_file_paste(fetcher))
+        Box::new(crate::WindowsClipboardProvider::with_file_paste(link))
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = fetcher;
+        let _ = link;
         Box::new(MockClipboardProvider::default())
     }
 }
@@ -847,6 +860,10 @@ enum DaemonCommand {
     },
     SetCursorLocked {
         locked: bool,
+        reply: oneshot::Sender<DaemonConfigSummary>,
+    },
+    SetOptions {
+        options: Options,
         reply: oneshot::Sender<DaemonConfigSummary>,
     },
     SetMonitorLink {
@@ -940,6 +957,7 @@ struct IpcSnapshotState {
     standby_image_cache: ImageCacheMap,
     last_connected_addr: Option<SocketAddr>,
     saved_lan_addr: Option<SocketAddr>,
+    last_peer: Option<LastPeer>,
     user_disconnected: bool,
     p2p_local_cap: DirectLinkCapability,
     p2p_remote_cap: Option<DirectLinkCapability>,
@@ -992,6 +1010,7 @@ impl IpcSnapshotState {
             standby_image_cache: Arc::new(Mutex::new(HashMap::new())),
             last_connected_addr: None,
             saved_lan_addr: None,
+            last_peer: None,
             user_disconnected: false,
             p2p_local_cap,
             p2p_remote_cap: None,
@@ -1008,17 +1027,41 @@ impl IpcSnapshotState {
         }
     }
 
-    /// Where to reconnect after a lost connection.
-    fn reconnect_target(&self) -> Option<SocketAddr> {
-        (!self.user_disconnected)
-            .then_some(self.last_connected_addr)
-            .flatten()
+    /// Where to reconnect after a lost connection. Every second attempt uses the address the PC
+    /// announces now, because its address may have changed.
+    fn reconnect_target(&self, attempt: u32) -> Option<SocketAddr> {
+        if self.user_disconnected {
+            return None;
+        }
+        let saved = self.last_connected_addr?;
+        let announced = self
+            .last_peer
+            .and_then(|last| {
+                self.discovered_peers
+                    .iter()
+                    .find(|p| p.peer_id == last.peer_id)
+            })
+            .and_then(|p| p.endpoint.parse().ok());
+        Some(announced.filter(|_| attempt % 2 == 1).unwrap_or(saved))
+    }
+
+    /// Two PCs that dial each other at the same moment both miss the call, so the one with the
+    /// higher id waits longer than one attempt of the other takes.
+    fn reconnect_delay(&self, backoff: Duration) -> Duration {
+        const ONE_ATTEMPT: Duration = Duration::from_secs(4);
+        match self.last_peer {
+            Some(last) if self.local_peer_id.as_bytes() > last.peer_id.as_bytes() => {
+                backoff + ONE_ATTEMPT
+            }
+            _ => backoff,
+        }
     }
 
     /// After a disconnect by the user, on either PC: no reconnecting until someone asks for it.
     fn stay_disconnected(&mut self) {
         self.user_disconnected = true;
         self.last_connected_addr = None;
+        self.last_peer = None;
         self.resume_extend_peer = None;
     }
 
@@ -1052,6 +1095,8 @@ fn persist_state_prefs(state_ref: &Arc<Mutex<IpcSnapshotState>>) {
                 window_streaming_enabled: guard.config.window_streaming_enabled,
                 drag_to_stream_enabled: guard.config.drag_to_stream_enabled,
                 stream_quality_preset: guard.config.stream_quality_preset.clone(),
+                options: guard.config.options,
+                last_peer: guard.last_peer,
             },
         )
     };
@@ -1145,6 +1190,7 @@ fn build_setup_state(state: &IpcSnapshotState, store: &dyn SecretStore) -> Setup
         vdd_status_text: state.vdd_state.summary().to_string(),
         vdd_state: state.vdd_state,
         display_outputs: state.display_outputs.clone(),
+        options: state.config.options,
     }
 }
 
@@ -1323,6 +1369,7 @@ fn spawn_local_ipc_server(
                                         }
                                         guard.cmd_tx.clone()
                                     };
+                                    persist_state_prefs(&state_ref);
                                     if let Some(tx) = cmd_tx {
                                         let _ = tx.send(DaemonCommand::Disconnect).await;
                                         let _ = conn
@@ -1402,6 +1449,36 @@ fn spawn_local_ipc_server(
                                             .await
                                             .is_ok()
                                             && let Ok(updated) = reply_rx.await
+                                        {
+                                            let _ = conn.send(&IpcResponse::Config(updated)).await;
+                                            continue;
+                                        }
+                                    }
+                                    let _ = conn.send(&IpcResponse::Config(cfg)).await;
+                                }
+                                Ok(IpcRequest::SetOptions(options)) => {
+                                    if options.switch_hotkey.is_some()
+                                        && options.switch_hotkey == options.lock_hotkey
+                                    {
+                                        let _ = conn
+                                            .send(&IpcResponse::Error(
+                                                "Both shortcuts use the same keys.".into(),
+                                            ))
+                                            .await;
+                                        continue;
+                                    }
+                                    let (cmd_tx, cfg) = {
+                                        let mut guard =
+                                            state_ref.lock().expect("ipc snapshot mutex");
+                                        guard.config.options = options;
+                                        (guard.cmd_tx.clone(), guard.config.clone())
+                                    };
+                                    persist_state_prefs(&state_ref);
+                                    if let Some(tx) = cmd_tx {
+                                        let (reply, done) = oneshot::channel();
+                                        let cmd = DaemonCommand::SetOptions { options, reply };
+                                        if tx.send(cmd).await.is_ok()
+                                            && let Ok(updated) = done.await
                                         {
                                             let _ = conn.send(&IpcResponse::Config(updated)).await;
                                             continue;
@@ -2099,6 +2176,7 @@ fn spawn_local_ipc_server(
                                         )),
                                         Err(e) => IpcResponse::Error(format!("unpair failed: {e}")),
                                     };
+                                    persist_state_prefs(&state_ref);
                                     let _ = conn.send(&resp).await;
                                 }
                                 Ok(IpcRequest::GetIcon { hash }) => {
@@ -2224,6 +2302,7 @@ async fn async_main(args: DaemonArgs, shutdown_flag: Arc<AtomicBool>, shutdown: 
         window_streaming_enabled: prefs.window_streaming_enabled,
         drag_to_stream_enabled: prefs.drag_to_stream_enabled,
         stream_quality_preset: canonical_stream_preset,
+        options: prefs.options,
     };
     let mut initial_state = IpcSnapshotState::new(
         local_peer_id,
@@ -2234,6 +2313,16 @@ async fn async_main(args: DaemonArgs, shutdown_flag: Arc<AtomicBool>, shutdown: 
         local_p2p_cap,
         local_stream_cap,
     );
+    if let Some(last) = prefs.last_peer {
+        let paired = {
+            let guard = store.lock().expect("secret store mutex");
+            PinnedPeerStore::is_pinned(guard.as_ref(), &last.peer_id).unwrap_or(false)
+        };
+        if paired {
+            initial_state.last_peer = Some(last);
+            initial_state.last_connected_addr = prefs.options.connect_on_start.then_some(last.addr);
+        }
+    }
     if let Ok(local_mons) =
         create_platform_window_mgr(local_peer_id, &args.display_name).list_monitors()
     {
@@ -2326,6 +2415,7 @@ async fn async_main(args: DaemonArgs, shutdown_flag: Arc<AtomicBool>, shutdown: 
     };
 
     let p2p_mgr = Arc::new(DirectP2pManager::new());
+    let file_links = FileLinks::default();
 
     if let Some(target_addr) = args.connect {
         let udp_bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
@@ -2368,6 +2458,7 @@ async fn async_main(args: DaemonArgs, shutdown_flag: Arc<AtomicBool>, shutdown: 
                     &ipc_state,
                     &store,
                     &p2p_mgr,
+                    &file_links,
                     &shutdown_flag,
                     &shutdown,
                 )
@@ -2421,30 +2512,31 @@ async fn async_main(args: DaemonArgs, shutdown_flag: Arc<AtomicBool>, shutdown: 
 
         let mut reconnect_backoff = Duration::from_secs(2);
         let mut next_reconnect_at: Option<tokio::time::Instant> = None;
+        let mut attempt = 0;
 
         loop {
             if shutdown_flag.load(Ordering::Acquire) {
                 break;
             }
-            let wanted_peer = || {
+            let wanted_peer = |attempt| {
                 ipc_state
                     .lock()
                     .expect("ipc snapshot mutex")
-                    .reconnect_target()
+                    .reconnect_target(attempt)
             };
-            let reconnect_target = wanted_peer();
+            let reconnect_target = wanted_peer(attempt);
             if let Some(addr) = reconnect_target {
                 if next_reconnect_at.is_none() {
-                    next_reconnect_at = Some(tokio::time::Instant::now() + reconnect_backoff);
                     let mut guard = ipc_state.lock().expect("ipc snapshot mutex");
-                    guard.connection_status = format!(
-                        "Reconnecting to {addr} in {}s...",
-                        reconnect_backoff.as_secs()
-                    );
+                    let delay = guard.reconnect_delay(reconnect_backoff);
+                    next_reconnect_at = Some(tokio::time::Instant::now() + delay);
+                    guard.connection_status =
+                        format!("Reconnecting to {addr} in {}s...", delay.as_secs());
                 }
             } else {
                 next_reconnect_at = None;
                 reconnect_backoff = Duration::from_secs(2);
+                attempt = 0;
             }
 
             let session_opt = {
@@ -2512,7 +2604,7 @@ async fn async_main(args: DaemonArgs, shutdown_flag: Arc<AtomicBool>, shutdown: 
                     } => {
                         next_reconnect_at = None;
                         // The user may have clicked Disconnect during the countdown or the attempt.
-                        if let Some(target_addr) = wanted_peer() {
+                        if let Some(target_addr) = wanted_peer(attempt) {
                             let udp_bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
                             let store_reconn = Arc::clone(&store);
                             let policy = PeerAuthPolicy::TofuPairing(Arc::new(move |_, remote_pub| {
@@ -2535,13 +2627,14 @@ async fn async_main(args: DaemonArgs, shutdown_flag: Arc<AtomicBool>, shutdown: 
                             {
                                 Ok(Ok(sess)) => {
                                     reconnect_backoff = Duration::from_secs(2);
-                                    wanted_peer().map(|_| sess)
+                                    let still_wanted = wanted_peer(attempt).is_some();
+                                    attempt = 0;
+                                    still_wanted.then_some(sess)
                                 }
                                 Ok(Err(_)) | Err(_) => {
                                     reconnect_backoff =
                                         (reconnect_backoff * 2).min(Duration::from_secs(15));
-                                    next_reconnect_at =
-                                        Some(tokio::time::Instant::now() + reconnect_backoff);
+                                    attempt += 1;
                                     None
                                 }
                             }
@@ -2666,6 +2759,7 @@ async fn async_main(args: DaemonArgs, shutdown_flag: Arc<AtomicBool>, shutdown: 
                     &ipc_state,
                     &store,
                     &p2p_mgr,
+                    &file_links,
                     &shutdown_flag,
                     &shutdown,
                 )
@@ -4499,6 +4593,7 @@ async fn run_active_session(
     ipc_state: &Arc<Mutex<IpcSnapshotState>>,
     store: &Arc<Mutex<Box<dyn SecretStore>>>,
     p2p_mgr: &Arc<DirectP2pManager>,
+    file_links: &FileLinks,
     shutdown_flag: &Arc<AtomicBool>,
     shutdown: &Arc<Notify>,
 ) -> SessionExitReason {
@@ -4542,6 +4637,7 @@ async fn run_active_session(
         initial_stream_enabled,
         initial_drag_to_stream,
         initial_stream_preset,
+        initial_options,
     ) = {
         let mut guard = ipc_state.lock().expect("ipc snapshot mutex");
         guard.cmd_tx = Some(cmd_tx);
@@ -4566,6 +4662,10 @@ async fn run_active_session(
             guard.config.p2p_enabled = true;
         } else {
             guard.saved_lan_addr = Some(endpoint);
+            guard.last_peer = Some(LastPeer {
+                peer_id: remote_peer_id,
+                addr: endpoint,
+            });
             guard.p2p_remote_cap = None;
             guard.config.p2p_active = false;
             guard.config.p2p_enabled = false;
@@ -4585,20 +4685,23 @@ async fn run_active_session(
             guard.config.window_streaming_enabled,
             guard.config.drag_to_stream_enabled,
             guard.config.stream_quality_preset.clone(),
+            guard.config.options,
         )
     };
+    persist_state_prefs(ipc_state);
 
     let session = Arc::new(session);
     // File copy messages come from worker threads and are sent from the session loop.
     let (file_out_tx, file_out_rx) = flume::unbounded::<ControlMessage>();
-    let file_fetcher = crate::clipboard_files::FileFetcher::new(file_out_tx.clone());
+    let file_link = file_links.connect(remote_peer_id, file_out_tx);
+    let mut sound = SoundLink::new(Arc::clone(&session) as Arc<dyn TransportSession>);
     let mut coordinator = SessionCoordinator::start_full(
         session,
         local_peer_id,
         create_platform_capture(),
         create_platform_emulation(),
         create_platform_window_mgr(local_peer_id, &args.display_name),
-        create_platform_clipboard(Arc::clone(&file_fetcher)),
+        create_platform_clipboard(Arc::clone(&file_link)),
         Some(overlay_tx.clone()),
         config.network_quality,
         args.forward,
@@ -4606,9 +4709,17 @@ async fn run_active_session(
     )
     .expect("start SessionCoordinator");
     coordinator.set_file_transfer(
-        crate::clipboard_files::FileServer::new(file_out_tx),
-        file_fetcher,
+        Arc::clone(file_link.server()),
+        Arc::clone(file_link.fetcher()),
     );
+    #[cfg(target_os = "windows")]
+    if let Some(drag) = file_link.drag() {
+        coordinator.set_file_drag(Arc::clone(drag) as Arc<dyn crate::file_drag::FileDragPort>);
+    }
+    coordinator.set_options(initial_options);
+    let (sound_ev_tx, sound_ev_rx) = flume::unbounded::<ControlMessage>();
+    coordinator.set_sound_event_sender(sound_ev_tx);
+    sound.set_wanted(initial_options.play_peer_sound);
     let (p2p_ev_tx, p2p_ev_rx) = flume::unbounded::<ControlMessage>();
     coordinator.set_p2p_event_sender(p2p_ev_tx);
     let (stream_ev_tx, stream_ev_rx) = flume::unbounded::<ControlMessage>();
@@ -5168,7 +5279,14 @@ async fn run_active_session(
                         let res = video_streams.start_outbound_display(monitor_id, &mut coordinator);
                         let _ = reply.send(res);
                     }
+                    DaemonCommand::SetOptions { options, reply } => {
+                        coordinator.set_options(options);
+                        sound.set_wanted(options.play_peer_sound);
+                        let cfg = ipc_state.lock().expect("ipc snapshot mutex").config.clone();
+                        let _ = reply.send(cfg);
+                    }
                     DaemonCommand::ResyncMonitors => {
+                        coordinator.note_display_change();
                         let _ = coordinator.sync_local_monitors();
                         video_streams.refresh_display_rects(&mut coordinator);
                     }
@@ -5201,6 +5319,15 @@ async fn run_active_session(
             Ok(file_msg) = file_out_rx.recv_async() => {
                 if let Err(err) = coordinator.send_control_message(file_msg) {
                     tracing::debug!(%err, "file copy message not sent");
+                }
+            }
+            event = file_link.next_drag_event() => {
+                coordinator.handle_file_drag(event);
+            }
+            Ok(sound_msg) = sound_ev_rx.recv_async() => {
+                if let Some(problem) = sound.handle(sound_msg) {
+                    tracing::warn!("{problem}");
+                    ipc_state.lock().expect("ipc snapshot mutex").last_error = Some(problem);
                 }
             }
             Ok(stream_msg) = stream_ev_rx.recv_async() => {
@@ -5326,6 +5453,7 @@ async fn run_active_session(
                 }
             }
             _ = ipc_sync_tick.tick() => {
+                coordinator.keep_cursor_parked();
                 video_streams.sync_parked_windows(&mut coordinator);
                 video_streams.follow_sent_app_picked_here(&mut coordinator);
                 coordinator.set_viewer_windows(&video_streams.viewer_windows());
@@ -5348,8 +5476,15 @@ async fn run_active_session(
             .lock()
             .expect("ipc snapshot mutex")
             .stay_disconnected();
+        persist_state_prefs(ipc_state);
         exit_reason = SessionExitReason::Disconnected;
     }
+    let may_return = !shutdown_flag.load(Ordering::Acquire)
+        && !ipc_state
+            .lock()
+            .expect("ipc snapshot mutex")
+            .user_disconnected;
+    file_links.disconnect(may_return);
 
     let _ = video_streams.stop_matching(None, &mut coordinator, true);
     let _ = video_streams.return_parked_windows(&mut coordinator);
@@ -5458,6 +5593,7 @@ fn handle_daemon_command(
             coordinator.panic_reclaim();
         }
         DaemonCommand::Disconnect
+        | DaemonCommand::SetOptions { .. }
         | DaemonCommand::ResyncP2pCapability
         | DaemonCommand::SetDirectP2p { .. }
         | DaemonCommand::SetWindowStreaming { .. }
@@ -5514,6 +5650,61 @@ mod tests {
         assert_eq!(taskbar_click(orca, None, false, false), None);
         assert!(is_own_window("yestkvm-0.1.0-beta.3", "Yest KVM"));
         assert!(!is_own_window("chrome", "Yest KVM on GitHub"));
+    }
+
+    #[test]
+    fn reconnecting_tries_the_saved_and_the_announced_address_until_a_disconnect() {
+        let (low, high) = (PeerId::from_bytes([1; 32]), PeerId::from_bytes([9; 32]));
+        let config: DaemonConfigSummary = serde_json::from_str(
+            r#"{"display_name":"A","listen_port":24800,"udp_port":24801,"clipboard_enabled":true,
+                "unified_alt_tab":false,"network_profile":"Private"}"#,
+        )
+        .unwrap();
+        let state = |local| {
+            IpcSnapshotState::new(
+                local,
+                Vec::new(),
+                config.clone(),
+                None,
+                true,
+                DirectLinkCapability::default(),
+                StreamCapabilities {
+                    supported: false,
+                    hw_encoder: false,
+                    encoder_name: String::new(),
+                    summary: String::new(),
+                },
+            )
+        };
+        let saved: SocketAddr = "192.168.1.5:24800".parse().unwrap();
+        let mut a = state(low);
+        assert_eq!(a.reconnect_target(0), None);
+        a.last_connected_addr = Some(saved);
+        a.last_peer = Some(LastPeer {
+            peer_id: high,
+            addr: saved,
+        });
+        assert_eq!(a.reconnect_target(1), Some(saved), "not announced yet");
+        a.discovered_peers.push(DiscoveredPeerItem {
+            peer_id: high,
+            display_name: "B".into(),
+            endpoint: "192.168.1.77:24800".into(),
+        });
+        assert_eq!(a.reconnect_target(0), Some(saved));
+        assert_eq!(a.reconnect_target(1), "192.168.1.77:24800".parse().ok());
+
+        let mut b = state(high);
+        b.last_peer = Some(LastPeer {
+            peer_id: low,
+            addr: saved,
+        });
+        let backoff = Duration::from_secs(2);
+        assert_eq!(a.reconnect_delay(backoff), backoff);
+        assert!(b.reconnect_delay(backoff) > backoff + Duration::from_secs(3));
+
+        a.stay_disconnected();
+        assert_eq!(a.reconnect_target(0), None);
+        assert_eq!(a.last_peer, None, "would connect again at the next start");
     }
 
     #[test]
@@ -5647,6 +5838,36 @@ mod tests {
             }
         }
         panic!("no stream message arrived");
+    }
+
+    /// Only messages: nothing is recorded or played on the PC that runs the tests.
+    #[tokio::test]
+    async fn sound_messages_cross_the_session_unchanged() {
+        let [(sender, _s), (mut listener, _l)] = two_pcs(Vec::new()).await;
+        let (tx, rx) = flume::unbounded();
+        listener.set_sound_event_sender(tx);
+        let packets = [
+            ControlMessage::SoundRequest { on: true },
+            ControlMessage::SoundData {
+                pcm: (0..1920).map(|i| i as u8).collect(),
+            },
+            ControlMessage::SoundError {
+                message: "no device".into(),
+            },
+        ];
+        for packet in &packets {
+            sender.send_control_message(packet.clone()).unwrap();
+        }
+        let mut got = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while got.len() < packets.len() {
+                listener.step().await.unwrap();
+                got.extend(rx.try_iter());
+            }
+        })
+        .await
+        .expect("sound messages");
+        assert_eq!(got, packets);
     }
 
     #[tokio::test]

@@ -915,15 +915,9 @@ impl HybridSession {
                             break;
                         }
                     }
-                    Err(e) => {
-                        disconnect(
-                            &read_events,
-                            &read_closed,
-                            &read_shutdown,
-                            format!("control decode error: {e}"),
-                        );
-                        break;
-                    }
+                    // Each message is decrypted and authenticated on its own, so one this version
+                    // does not know can be left out. The other PC may be newer.
+                    Err(e) => tracing::warn!(%e, "ignored an unknown message from the other PC"),
                 }
             }
         });

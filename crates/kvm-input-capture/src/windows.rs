@@ -6,11 +6,12 @@
 //! 3. Raw Input registered ONLY for mouse (`HID_USAGE_GENERIC_MOUSE`), never keyboard.
 
 use crate::logic::{
-    OverlayKeyAction, PanicChordDetector, VK_LMENU, VK_LSHIFT, VK_MENU, VK_RMENU, VK_RSHIFT,
-    VK_SHIFT, VK_TAB, YESTKVM_INJECT_TAG, classify_overlay_key, decode_raw_mouse_buttons,
+    HotkeyAction, HotkeyMatcher, OverlayKeyAction, PanicChordDetector, VK_LMENU, VK_LSHIFT,
+    VK_MENU, VK_RMENU, VK_RSHIFT, VK_SHIFT, VK_TAB, YESTKVM_INJECT_TAG, classify_overlay_key,
+    decode_raw_mouse_buttons,
 };
 use crate::{CaptureConfig, CaptureError, CapturedInputEvent, InputCapture};
-use kvm_core::LockFreeDeltaCoalescer;
+use kvm_core::{Hotkey, LockFreeDeltaCoalescer};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 use std::thread::JoinHandle;
@@ -46,6 +47,7 @@ struct HookState {
     shift_held: AtomicBool,
     alt_held: AtomicBool,
     panic_detector: PanicChordDetector,
+    hotkeys: Arc<HotkeyMatcher>,
 }
 
 /// Returns `false` when Windows detects no physical mouse attached (cursor may be hidden).
@@ -59,6 +61,7 @@ pub struct WindowsInputCapture {
     forwarding_active: Arc<AtomicBool>,
     overlay_active: Arc<AtomicBool>,
     swallow_alt_tab: Arc<AtomicBool>,
+    hotkeys: Arc<HotkeyMatcher>,
     thread_id: Arc<AtomicU32>,
     worker: Option<JoinHandle<()>>,
 }
@@ -69,6 +72,7 @@ impl WindowsInputCapture {
             forwarding_active: Arc::new(AtomicBool::new(false)),
             overlay_active: Arc::new(AtomicBool::new(false)),
             swallow_alt_tab: Arc::new(AtomicBool::new(true)),
+            hotkeys: Arc::new(HotkeyMatcher::default()),
             thread_id: Arc::new(AtomicU32::new(0)),
             worker: None,
         }
@@ -109,6 +113,7 @@ impl InputCapture for WindowsInputCapture {
         let forwarding_active = Arc::clone(&self.forwarding_active);
         let overlay_active = Arc::clone(&self.overlay_active);
         let swallow_alt_tab = Arc::clone(&self.swallow_alt_tab);
+        let hotkeys = Arc::clone(&self.hotkeys);
         let thread_id = Arc::clone(&self.thread_id);
 
         let handle = std::thread::Builder::new()
@@ -120,6 +125,7 @@ impl InputCapture for WindowsInputCapture {
                     forwarding_active,
                     overlay_active,
                     swallow_alt_tab,
+                    hotkeys,
                     thread_id,
                     init_tx,
                 );
@@ -159,6 +165,10 @@ impl InputCapture for WindowsInputCapture {
         }
     }
 
+    fn set_hotkeys(&mut self, switch_pc: Option<Hotkey>, toggle_lock: Option<Hotkey>) {
+        self.hotkeys.set(switch_pc, toggle_lock);
+    }
+
     fn stop(&mut self) -> Result<(), CaptureError> {
         let tid = self.thread_id.swap(0, Ordering::AcqRel);
         if tid != 0 {
@@ -174,12 +184,14 @@ impl InputCapture for WindowsInputCapture {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_capture_thread(
     coalescer: Arc<LockFreeDeltaCoalescer>,
     events_tx: flume::Sender<CapturedInputEvent>,
     forwarding_active: Arc<AtomicBool>,
     overlay_active: Arc<AtomicBool>,
     swallow_alt_tab: Arc<AtomicBool>,
+    hotkeys: Arc<HotkeyMatcher>,
     thread_id_out: Arc<AtomicU32>,
     init_tx: flume::Sender<Result<(), String>>,
 ) {
@@ -192,6 +204,7 @@ fn run_capture_thread(
         shift_held: AtomicBool::new(false),
         alt_held: AtomicBool::new(false),
         panic_detector: PanicChordDetector::new(),
+        hotkeys,
     });
     let state_ptr = Box::into_raw(state);
     if ACTIVE_HOOK_STATE
@@ -387,6 +400,10 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
         state.alt_held.store(pressed, Ordering::Relaxed);
     }
 
+    if pressed || released {
+        state.hotkeys.track(kb.vkCode, pressed);
+    }
+
     if (pressed || released)
         && state
             .panic_detector
@@ -414,6 +431,15 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
             // Always forward physical Alt key-up so Windows never gets stuck thinking Alt is held.
             // SAFETY: Passing key-up through restores clean local modifier state.
             return unsafe { CallNextHookEx(None, code, wparam, lparam) };
+        }
+        return WindowsInputCapture::swallow_result();
+    }
+
+    if (pressed || released)
+        && let Some(action) = state.hotkeys.on_key(kb.vkCode, pressed)
+    {
+        if let HotkeyAction::Emit(ev) = action {
+            let _ = state.events_tx.try_send(ev);
         }
         return WindowsInputCapture::swallow_result();
     }

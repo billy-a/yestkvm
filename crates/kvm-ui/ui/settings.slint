@@ -554,6 +554,116 @@ component QualityChoice inherits Rectangle {
     }
 }
 
+component OptionRow inherits HorizontalLayout {
+    in property <string> title;
+    in property <string> detail;
+
+    padding-left: 14px;
+    padding-right: 14px;
+    padding-top: 10px;
+    padding-bottom: 10px;
+    spacing: 8px;
+
+    VerticalLayout {
+        horizontal-stretch: 1;
+        alignment: center;
+        spacing: 1px;
+        Text {
+            text: root.title;
+            color: Theme.ink-primary;
+            font-size: 13px;
+            font-weight: 500;
+        }
+        Text {
+            text: root.detail;
+            color: Theme.ink-secondary;
+            font-size: 11px;
+            overflow: elide;
+        }
+    }
+
+    @children
+}
+
+component Chip inherits Rectangle {
+    in property <string> label;
+    in property <bool> checked;
+    in property <bool> enabled: true;
+    callback toggled();
+
+    width: 68px;
+    height: 28px;
+    border-radius: 5px;
+    border-width: 1px;
+    border-color: root.checked ? Theme.accent : Theme.border-subtle;
+    background: root.checked ? Theme.accent : (ta.has-hover && root.enabled ? Theme.bg-surface-hover : Theme.bg-surface-subtle);
+    opacity: root.enabled ? 1.0 : 0.55;
+
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { root.toggled(); }
+    }
+
+    Text {
+        text: root.label;
+        color: root.checked ? Theme.ink-on-accent : Theme.ink-primary;
+        font-size: 11px;
+        font-weight: 600;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+component HotkeyField inherits Rectangle {
+    in-out property <string> text;
+    callback saved(string);
+
+    width: 210px;
+    height: 28px;
+
+    HorizontalLayout {
+        spacing: 6px;
+
+        Rectangle {
+            horizontal-stretch: 1;
+            border-radius: 5px;
+            background: Theme.bg-surface-subtle;
+            border-width: 1px;
+            border-color: input.has-focus ? Theme.accent : Theme.border-strong;
+
+            if root.text == "" && !input.has-focus: Text {
+                x: 8px;
+                height: 100%;
+                text: "Off";
+                color: Theme.ink-muted;
+                font-size: 12px;
+                vertical-alignment: center;
+            }
+
+            input := TextInput {
+                x: 8px;
+                width: parent.width - 16px;
+                height: 100%;
+                text <=> root.text;
+                color: Theme.ink-primary;
+                font-family: "Consolas";
+                font-size: 12px;
+                vertical-alignment: center;
+                single-line: true;
+                accepted => { root.saved(self.text); }
+            }
+        }
+
+        WinButton {
+            height: 28px;
+            label: "Save";
+            variant: "secondary";
+            clicked => { root.saved(root.text); }
+        }
+    }
+}
+
 export component SettingsWindow inherits Window {
     title: "Yest KVM";
     default-font-family: "Segoe UI Variable Text";
@@ -574,6 +684,15 @@ export component SettingsWindow inherits Window {
     in property <string> network-profile: "Unknown";
     in property <string> ports-text: "TCP 24800 / UDP 24801";
     in-out property <bool> clipboard-enabled: true;
+    in-out property <string> clipboard-direction: "both";
+    in-out property <bool> clipboard-text: true;
+    in-out property <bool> clipboard-images: true;
+    in-out property <bool> clipboard-files: true;
+    in-out property <bool> drag-files: true;
+    in-out property <bool> peer-sound: false;
+    in-out property <bool> connect-on-start: true;
+    in-out property <string> switch-hotkey: "";
+    in-out property <string> lock-hotkey: "";
     in-out property <bool> unified-alt-tab: false;
     in-out property <bool> dpi-scaling-enabled: false;
     in-out property <bool> cursor-locked: false;
@@ -654,6 +773,8 @@ export component SettingsWindow inherits Window {
 
     callback toggle-clipboard(bool);
     callback toggle-unified-alt-tab(bool);
+    // An option name and value as `yestkvm set` takes them.
+    callback set-option(string, string);
     callback set-mouse-scale(bool, int);
     callback set-mouse-scale-text(bool, string);
     callback toggle-cursor-locked(bool);
@@ -2304,6 +2425,91 @@ export component SettingsWindow inherits Window {
                                 background: Theme.border-subtle;
                             }
 
+                            OptionRow {
+                                title: "Clipboard direction";
+                                detail: "Seen from this PC. The other PC has its own setting";
+                                QualityChoice {
+                                    width: 300px;
+                                    y: (parent.height - self.height) / 2;
+                                    enabled: root.clipboard-enabled;
+                                    value: root.clipboard-direction;
+                                    choices: [
+                                        { id: "both", label: "Both ways" },
+                                        { id: "send", label: "Send only" },
+                                        { id: "receive", label: "Receive only" },
+                                    ];
+                                    picked(way) => {
+                                        root.clipboard-direction = way;
+                                        root.set-option("clipboard-direction", way);
+                                    }
+                                }
+                            }
+
+                            Rectangle {
+                                height: 1px;
+                                background: Theme.border-subtle;
+                            }
+
+                            OptionRow {
+                                title: "What to share";
+                                detail: "Applies to what is sent and received";
+                                Chip {
+                                    y: (parent.height - self.height) / 2;
+                                    label: "Text";
+                                    enabled: root.clipboard-enabled;
+                                    checked: root.clipboard-text;
+                                    toggled => {
+                                        root.clipboard-text = !root.clipboard-text;
+                                        root.set-option("clipboard-text", root.clipboard-text ? "on" : "off");
+                                    }
+                                }
+                                Chip {
+                                    y: (parent.height - self.height) / 2;
+                                    label: "Images";
+                                    enabled: root.clipboard-enabled;
+                                    checked: root.clipboard-images;
+                                    toggled => {
+                                        root.clipboard-images = !root.clipboard-images;
+                                        root.set-option("clipboard-images", root.clipboard-images ? "on" : "off");
+                                    }
+                                }
+                                Chip {
+                                    y: (parent.height - self.height) / 2;
+                                    label: "Files";
+                                    enabled: root.clipboard-enabled;
+                                    checked: root.clipboard-files;
+                                    toggled => {
+                                        root.clipboard-files = !root.clipboard-files;
+                                        root.set-option("clipboard-files", root.clipboard-files ? "on" : "off");
+                                    }
+                                }
+                            }
+
+                            Rectangle {
+                                height: 1px;
+                                background: Theme.border-subtle;
+                            }
+
+                            OptionRow {
+                                title: "Drag files to the other PC";
+                                detail: root.is-elevated
+                                    ? "Not from this PC while it runs as administrator. Windows blocks it, use copy and paste"
+                                    : "Hold files at the linked screen edge, then drop them over there";
+                                WinToggle {
+                                    y: (parent.height - self.height) / 2;
+                                    checked: root.drag-files;
+                                    toggled => {
+                                        root.drag-files = !root.drag-files;
+                                        root.set-option("drag-files", root.drag-files ? "on" : "off");
+                                    }
+                                }
+                            }
+
+                            Rectangle {
+                                height: 1px;
+                                background: Theme.border-subtle;
+                            }
+
                             HorizontalLayout {
                                 padding-left: 14px;
                                 padding-right: 14px;
@@ -2340,6 +2546,78 @@ export component SettingsWindow inherits Window {
                                     toggled => {
                                         root.unified-alt-tab = !root.unified-alt-tab;
                                         root.toggle-unified-alt-tab(root.unified-alt-tab);
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    SectionHeading { text: "SOUND, SHORTCUTS & CONNECTION"; }
+
+                    Rectangle {
+                        border-radius: 6px;
+                        background: Theme.bg-surface;
+                        border-width: 1px;
+                        border-color: Theme.border-subtle;
+
+                        VerticalLayout {
+                            OptionRow {
+                                title: "Play the other PC's sound here";
+                                detail: "Its own speakers keep playing too. Mute them on that PC if you want";
+                                WinToggle {
+                                    y: (parent.height - self.height) / 2;
+                                    checked: root.peer-sound;
+                                    toggled => {
+                                        root.peer-sound = !root.peer-sound;
+                                        root.set-option("peer-sound", root.peer-sound ? "on" : "off");
+                                    }
+                                }
+                            }
+
+                            Rectangle {
+                                height: 1px;
+                                background: Theme.border-subtle;
+                            }
+
+                            OptionRow {
+                                title: "Shortcut to switch PC";
+                                detail: "Moves mouse and keyboard to the other PC and back, such as Ctrl+Alt+S";
+                                HotkeyField {
+                                    y: (parent.height - self.height) / 2;
+                                    text <=> root.switch-hotkey;
+                                    saved(keys) => { root.set-option("switch-hotkey", keys); }
+                                }
+                            }
+
+                            Rectangle {
+                                height: 1px;
+                                background: Theme.border-subtle;
+                            }
+
+                            OptionRow {
+                                title: "Shortcut to lock the cursor";
+                                detail: "Turns the cursor lock above on and off";
+                                HotkeyField {
+                                    y: (parent.height - self.height) / 2;
+                                    text <=> root.lock-hotkey;
+                                    saved(keys) => { root.set-option("lock-hotkey", keys); }
+                                }
+                            }
+
+                            Rectangle {
+                                height: 1px;
+                                background: Theme.border-subtle;
+                            }
+
+                            OptionRow {
+                                title: "Connect when Yest KVM starts";
+                                detail: "Connects to the last PC, unless you disconnected from it";
+                                WinToggle {
+                                    y: (parent.height - self.height) / 2;
+                                    checked: root.connect-on-start;
+                                    toggled => {
+                                        root.connect-on-start = !root.connect-on-start;
+                                        root.set-option("connect-on-start", root.connect-on-start ? "on" : "off");
                                     }
                                 }
                             }

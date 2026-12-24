@@ -1,8 +1,10 @@
 use kvm_core::{
-    DpiScale, MonitorLink, MonitorRect, NetworkQuality, PeerId, ScreenEdge, WindowId, WindowInfo,
+    DpiScale, MonitorLink, MonitorRect, NetworkQuality, Options, PeerId, ScreenEdge, WindowId,
+    WindowInfo,
 };
 use kvm_daemon::clipboard::encode_rgba_png;
-use kvm_daemon::clipboard_files::{FileFetcher, FileServer, RemoteFile};
+use kvm_daemon::clipboard_files::{FileFetcher, FileManifest, FileServer, Outbox, RemoteFile};
+use kvm_daemon::file_drag::{FileDragEvent, FileDragPort};
 use kvm_daemon::{
     CLIPBOARD_CHUNK_SIZE, ClipboardPayload, ClipboardProvider, MockClipboardProvider,
     SessionCoordinator,
@@ -317,8 +319,9 @@ async fn copied_files_are_pulled_over_the_encrypted_session_while_keys_stay_fast
         )
         .unwrap();
         let (tx, rx) = flume::unbounded();
-        let fetcher = FileFetcher::new(tx.clone());
-        coord.set_file_transfer(FileServer::new(tx), Arc::clone(&fetcher));
+        let outbox = Outbox::new(tx);
+        let fetcher = FileFetcher::new(outbox.clone());
+        coord.set_file_transfer(Arc::new(FileServer::new(outbox)), Arc::clone(&fetcher));
         (coord, rx, fetcher)
     };
     let (coord_a, files_a, _) = start(&sess_a, id_a, Arc::default(), &clip_a);
@@ -547,6 +550,7 @@ async fn local_ipc_serves_config_monitors_clipboard_and_manual_peer_roundtrip() 
                     window_streaming_enabled: false,
                     drag_to_stream_enabled: true,
                     stream_quality_preset: "balanced".into(),
+                    options: Options::default(),
                 }),
                 IpcRequest::SetClipboardEnabled { enabled } => {
                     clipboard_enabled = enabled;
@@ -565,6 +569,7 @@ async fn local_ipc_serves_config_monitors_clipboard_and_manual_peer_roundtrip() 
                         window_streaming_enabled: false,
                         drag_to_stream_enabled: true,
                         stream_quality_preset: "balanced".into(),
+                        options: Options::default(),
                     })
                 }
                 IpcRequest::ListMonitors => IpcResponse::Monitors {
@@ -799,6 +804,7 @@ async fn setup_center_ipc_roundtrips_state_connect_pairing_and_disconnect() {
                         window_streaming_enabled: false,
                         drag_to_stream_enabled: true,
                         stream_quality_preset: "balanced".into(),
+                        options: Options::default(),
                         stream_capability_text: String::new(),
                         stream_hw_encoder: false,
                         active_streams: vec![],
@@ -1506,4 +1512,187 @@ async fn a_lost_connection_is_not_a_disconnect_by_the_user() {
     coord_a.close_session();
     tokio::time::sleep(Duration::from_millis(250)).await;
     assert!(!coord_b.ended_by_peer());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_switch_hotkey_moves_control_over_and_back_without_moving_the_cursors() {
+    let (mut coord_a, wm_a, mut coord_b, wm_b) = linked_pair().await;
+    wm_a.set_cursor_pos(Some((300, 200)));
+    wm_b.set_cursor_pos(Some((700, 800)));
+
+    // The first time PC-2 has no earlier place, so its cursor starts in the middle.
+    coord_a.switch_pc();
+    step_for(&mut coord_b, &wm_b, 4).await;
+    assert!(coord_a.is_forwarding_active() && coord_b.is_remote_controlling_us());
+    assert_eq!(wm_a.cursor_pos(), Some((1919, 1079)), "parked");
+    assert_eq!(wm_b.cursor_pos(), Some((960, 540)));
+
+    coord_a.coalescer().push_delta(-40, 60);
+    step_for(&mut coord_b, &wm_b, 4).await;
+    coord_a.switch_pc();
+    step_for(&mut coord_b, &wm_b, 4).await;
+    assert!(!coord_a.is_forwarding_active() && !coord_b.is_remote_controlling_us());
+    assert_eq!(wm_a.cursor_pos(), Some((300, 200)));
+    assert_eq!(wm_b.cursor_pos(), Some((1919, 1079)), "parked");
+
+    coord_a.switch_pc();
+    step_for(&mut coord_b, &wm_b, 4).await;
+    assert_eq!(wm_b.cursor_pos(), Some((920, 600)), "where it was left");
+
+    // From PC-2's own keyboard the hotkey takes over PC-1 instead.
+    coord_b.switch_pc();
+    step_for(&mut coord_a, &wm_a, 4).await;
+    assert!(coord_b.is_forwarding_active() && coord_a.is_remote_controlling_us());
+    assert!(!coord_a.is_forwarding_active() && !coord_b.is_remote_controlling_us());
+
+    // The lock keeps the mouse here.
+    coord_b.set_cursor_locked(true);
+    coord_b.switch_pc();
+    assert!(!coord_b.is_forwarding_active());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_waiting_cursor_that_windows_moved_goes_back_to_its_corner() {
+    let (mut coord_a, wm_a, mut coord_b, wm_b) = linked_pair().await;
+    let corner = Some((1919, 1079));
+    let centre = Some((960, 540));
+
+    // PC-1 has given its mouse to PC-2 and its virtual monitor goes away.
+    coord_a.switch_pc();
+    wm_a.set_cursor_pos(centre);
+    coord_a.keep_cursor_parked();
+    assert_eq!(wm_a.cursor_pos(), corner);
+
+    // PC-2 waits while PC-1 uses its own mouse.
+    step_for(&mut coord_b, &wm_b, 4).await;
+    coord_a.switch_pc();
+    step_for(&mut coord_b, &wm_b, 4).await;
+    assert_eq!(wm_b.cursor_pos(), corner);
+    coord_b.note_display_change();
+    wm_b.set_cursor_pos(centre);
+    coord_b.keep_cursor_parked();
+    assert_eq!(wm_b.cursor_pos(), corner);
+
+    // Someone who uses the mouse of PC-2 keeps the cursor.
+    wm_b.set_cursor_pos(Some((400, 300)));
+    coord_b.keep_cursor_parked();
+    wm_b.set_cursor_pos(centre);
+    coord_b.keep_cursor_parked();
+    assert_eq!(wm_b.cursor_pos(), centre);
+}
+
+#[derive(Default)]
+struct MockFileDrag {
+    caught_at: Mutex<Vec<(i32, i32)>>,
+    started: Mutex<Vec<FileManifest>>,
+    cancelled: std::sync::atomic::AtomicBool,
+}
+
+impl FileDragPort for MockFileDrag {
+    fn catch(&self, x: i32, y: i32) {
+        self.caught_at.lock().unwrap().push((x, y));
+    }
+
+    fn start(&self, manifest: FileManifest) {
+        self.started.lock().unwrap().push(manifest);
+    }
+
+    fn cancel(&self) {
+        self.cancelled
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Sends the file messages of `rx` through `coord`, as the session loop does.
+fn forward(rx: &flume::Receiver<ControlMessage>, coord: &SessionCoordinator) {
+    while let Ok(msg) = rx.recv_timeout(Duration::from_millis(300)) {
+        coord.send_control_message(msg).unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn files_held_at_the_edge_are_dragged_on_by_the_other_pc() {
+    let (mut coord_a, wm_a, mut coord_b, wm_b) = linked_pair().await;
+    let dir = std::env::temp_dir().join(format!("yestkvm-drag-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("a.txt"), b"hello").unwrap();
+    let files_of = |coord: &mut SessionCoordinator| {
+        let (tx, rx) = flume::unbounded();
+        let outbox = Outbox::new(tx);
+        coord.set_file_transfer(
+            Arc::new(FileServer::new(outbox.clone())),
+            FileFetcher::new(outbox),
+        );
+        let port = Arc::new(MockFileDrag::default());
+        coord.set_file_drag(Arc::clone(&port) as Arc<dyn FileDragPort>);
+        (port, rx)
+    };
+    let (port_a, out_a) = files_of(&mut coord_a);
+    let (port_b, out_b) = files_of(&mut coord_b);
+
+    // A quick touch of the edge with the button down is not checked.
+    wm_a.set_mouse_button_held(true);
+    assert!(coord_a.process_local_cursor_pos(1919, 540).is_none());
+    assert!(coord_a.process_local_cursor_pos(1800, 540).is_none());
+    assert!(port_a.caught_at.lock().unwrap().is_empty());
+
+    let hold = |coord: &mut SessionCoordinator, x| {
+        for _ in 0..3 {
+            assert!(coord.process_local_cursor_pos(x, 540).is_none());
+            std::thread::sleep(Duration::from_millis(60));
+        }
+    };
+    hold(&mut coord_a, 1919);
+    assert_eq!(*port_a.caught_at.lock().unwrap(), [(1919, 540)]);
+    assert!(!coord_a.is_forwarding_active(), "it may be a scroll bar");
+
+    coord_a.handle_file_drag(FileDragEvent::Caught);
+    coord_a.handle_file_drag(FileDragEvent::Taken(vec![dir.join("a.txt")]));
+    assert!(coord_a.is_forwarding_active());
+    forward(&out_a, &coord_a);
+    step_for(&mut coord_b, &wm_b, 8).await;
+    assert!(coord_b.is_remote_controlling_us());
+    assert_eq!(port_b.started.lock().unwrap()[0].entries[0].path, "a.txt");
+
+    // The mouse can't go back while the files are held.
+    coord_b.handle_file_drag(FileDragEvent::Ready);
+    coord_a.coalescer().push_delta(-3000, 0);
+    step_for(&mut coord_b, &wm_b, 4).await;
+    assert!(coord_b.is_remote_controlling_us());
+
+    // Taking the mouse back lets go of them without dropping them somewhere.
+    assert!(!port_b.cancelled.load(std::sync::atomic::Ordering::Acquire));
+    coord_a.panic_reclaim();
+    step_for(&mut coord_b, &wm_b, 4).await;
+    assert!(port_b.cancelled.load(std::sync::atomic::Ordering::Acquire));
+
+    // The other way, with PC-1's mouse still in charge.
+    wm_a.set_mouse_button_held(false);
+    coord_a.switch_pc();
+    step_for(&mut coord_b, &wm_b, 4).await;
+    wm_b.set_mouse_button_held(true);
+    coord_a
+        .send_control_message(ControlMessage::MouseButton {
+            button: 1,
+            pressed: true,
+        })
+        .unwrap();
+    step_for(&mut coord_b, &wm_b, 4).await;
+    hold(&mut coord_b, 0);
+    assert_eq!(*port_b.caught_at.lock().unwrap(), [(0, 540)]);
+    coord_b.handle_file_drag(FileDragEvent::Caught);
+    coord_b.handle_file_drag(FileDragEvent::Taken(vec![dir.join("a.txt")]));
+    assert!(!coord_b.is_remote_controlling_us());
+    forward(&out_b, &coord_b);
+    step_for(&mut coord_a, &wm_a, 8).await;
+    assert!(!coord_a.is_forwarding_active());
+
+    // Switched off, nothing is checked.
+    coord_b.set_options(Options {
+        drag_files: false,
+        ..Options::default()
+    });
+    hold(&mut coord_b, 0);
+    assert_eq!(port_b.caught_at.lock().unwrap().len(), 1);
+    let _ = std::fs::remove_dir_all(&dir);
 }

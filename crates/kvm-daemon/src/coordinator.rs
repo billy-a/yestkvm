@@ -1,10 +1,11 @@
 use crate::clipboard::{ClipboardProvider, ClipboardSyncEngine, MockClipboardProvider};
-use crate::clipboard_files::{FileFetcher, FileServer};
+use crate::clipboard_files::{FileFetcher, FileServer, MIME_FILES};
+use crate::file_drag::{FileDragEvent, FileDragPort};
 use crate::window_sync::UnifiedSwitcherEngine;
 use kvm_core::{
     DpiDeltaScaler, DpiScale, EdgeDetector, EdgeTransition, LockFreeDeltaCoalescer, ModifierKey,
     ModifierState, MonitorLink, MonitorRect, MonitorTopology, MouseButtonState, NetworkQuality,
-    PeerId, ScreenEdge, StreamCursor, StreamInputEvent, StreamTarget, WindowId,
+    Options, PeerId, ScreenEdge, StreamCursor, StreamInputEvent, StreamTarget, WindowId,
 };
 use kvm_input_capture::logic::vk_to_modifier;
 use kvm_input_capture::{CaptureConfig, CapturedInputEvent, InputCapture};
@@ -38,9 +39,22 @@ pub struct SessionCoordinator {
     clipboard_engine: ClipboardSyncEngine,
     clipboard_provider: Box<dyn ClipboardProvider>,
     /// Serves files copied here to the other PC.
-    file_server: Option<FileServer>,
+    file_server: Option<Arc<FileServer>>,
     /// Pulls files copied on the other PC while they are pasted here.
     file_fetcher: Option<Arc<FileFetcher>>,
+    file_drag: Option<Arc<dyn FileDragPort>>,
+    /// Since when something is held at the linked edge, and whether it was checked for files.
+    file_edge: Option<(Instant, bool)>,
+    /// Edge where dragged files are leaving this PC.
+    file_exit: Option<(ScreenEdge, EdgeTransition)>,
+    /// Files from the peer are being dragged here.
+    dragging_peer_files: bool,
+    options: Options,
+    /// Corner where the cursor waits while the other PC has the mouse.
+    parked: Option<(i32, i32)>,
+    /// Where the cursor was before it was parked.
+    before_park: Option<(i32, i32)>,
+    displays_changed: Option<Instant>,
     topology: MonitorTopology,
     edge_detector: EdgeDetector,
     dpi_scaler: DpiDeltaScaler,
@@ -62,6 +76,7 @@ pub struct SessionCoordinator {
     unified_alt_tab: bool,
     p2p_ev_tx: Option<flume::Sender<ControlMessage>>,
     stream_ev_tx: Option<flume::Sender<ControlMessage>>,
+    sound_ev_tx: Option<flume::Sender<ControlMessage>>,
     drag_stream_tx: Option<flume::Sender<(WindowId, i32, i32)>>,
     drag_release_tx: Option<flume::Sender<()>>,
     exit_fullscreen_tx: Option<flume::Sender<()>>,
@@ -172,6 +187,14 @@ impl SessionCoordinator {
             clipboard_provider,
             file_server: None,
             file_fetcher: None,
+            file_drag: None,
+            file_edge: None,
+            file_exit: None,
+            dragging_peer_files: false,
+            options: Options::default(),
+            parked: None,
+            before_park: None,
+            displays_changed: None,
             topology: MonitorTopology::new(),
             edge_detector: EdgeDetector::default(),
             dpi_scaler: DpiDeltaScaler::default(),
@@ -191,6 +214,7 @@ impl SessionCoordinator {
             unified_alt_tab: true,
             p2p_ev_tx: None,
             stream_ev_tx: None,
+            sound_ev_tx: None,
             drag_stream_tx: None,
             drag_release_tx: None,
             exit_fullscreen_tx: None,
@@ -219,13 +243,33 @@ impl SessionCoordinator {
 
     /// Turns on copying files between the PCs. The clipboard provider must paste through
     /// the same `fetcher`.
-    pub fn set_file_transfer(&mut self, server: FileServer, fetcher: Arc<FileFetcher>) {
+    pub fn set_file_transfer(&mut self, server: Arc<FileServer>, fetcher: Arc<FileFetcher>) {
         self.file_server = Some(server);
         self.file_fetcher = Some(fetcher);
     }
 
+    /// Turns on dragging files between the PCs. Needs [`Self::set_file_transfer`] as well.
+    pub fn set_file_drag(&mut self, port: Arc<dyn FileDragPort>) {
+        self.file_drag = Some(port);
+    }
+
+    pub fn set_options(&mut self, options: Options) {
+        self.options = options;
+        self.clipboard_engine.set_options(options);
+        self.capture
+            .set_hotkeys(options.switch_hotkey, options.lock_hotkey);
+    }
+
+    pub const fn options(&self) -> Options {
+        self.options
+    }
+
     pub fn set_stream_event_sender(&mut self, tx: flume::Sender<ControlMessage>) {
         self.stream_ev_tx = Some(tx);
+    }
+
+    pub fn set_sound_event_sender(&mut self, tx: flume::Sender<ControlMessage>) {
+        self.sound_ev_tx = Some(tx);
     }
 
     pub fn set_drag_stream_sender(&mut self, tx: flume::Sender<(WindowId, i32, i32)>) {
@@ -353,6 +397,7 @@ impl SessionCoordinator {
     pub fn set_forwarding_active(&mut self, active: bool) {
         if self.forwarding_active && !active {
             self.release_remote_modifiers_and_leave();
+            self.parked = None;
         }
         if active {
             // Only one PC controls the other; a stale flag here would block the screen edge.
@@ -435,13 +480,106 @@ impl SessionCoordinator {
     }
 
     fn park_local_cursor(&mut self) {
-        if let Some((px, py)) = self
+        if self.parked.is_none() {
+            self.before_park = self
+                .switcher
+                .cursor_pos()
+                .filter(|(x, y)| !self.on_virtual_monitor(*x, *y));
+        }
+        self.parked = self
             .topology
-            .primary_park_corner(self.switcher.local_peer_id())
-        {
+            .primary_park_corner(self.switcher.local_peer_id());
+        if let Some((px, py)) = self.parked {
             let _ = self
                 .emulation
                 .emit(EmulatedInputEvent::MouseMoveAbs { x: px, y: py });
+        }
+    }
+
+    /// The monitors of this PC changed. Windows moves the cursor when that happens.
+    pub fn note_display_change(&mut self) {
+        self.displays_changed = Some(Instant::now());
+    }
+
+    /// Puts the cursor back in its corner when Windows moved it out while the other PC has the
+    /// mouse. Turning off the virtual monitor leaves it in the middle of the screen, where it
+    /// looks like a second cursor that is stuck.
+    pub fn keep_cursor_parked(&mut self) {
+        const SETTLE: Duration = Duration::from_secs(3);
+        const NEAR: i32 = 2;
+        let Some((px, py)) = self.parked else { return };
+        let Some((x, y)) = self.switcher.cursor_pos() else {
+            return;
+        };
+        let near = |(ax, ay): (i32, i32)| (x - ax).abs() <= NEAR && (y - ay).abs() <= NEAR;
+        // A viewer on the other PC moves this cursor to use a streamed app.
+        let viewer_uses_it = self
+            .pointed_stream
+            .is_some_and(|id| self.outbound_streams.contains_key(&id));
+        if near((px, py)) || viewer_uses_it {
+            return;
+        }
+        let recentred = self
+            .displays_changed
+            .is_some_and(|at| at.elapsed() < SETTLE)
+            && self
+                .topology
+                .primary_center(self.switcher.local_peer_id())
+                .is_some_and(near);
+        if self.forwarding_active || recentred {
+            tracing::info!(x, y, "the waiting cursor was moved, parking it again");
+            self.park_local_cursor();
+        } else {
+            // Someone is using the mouse of this PC.
+            self.parked = None;
+        }
+    }
+
+    /// Moves the mouse and keyboard to the other PC, or back when they are there.
+    pub fn switch_pc(&mut self) {
+        if self.forwarding_active {
+            self.edge_detector.mark_returned();
+            self.set_forwarding_active(false);
+            self.restore_cursor();
+            return;
+        }
+        if self.cursor_locked {
+            return;
+        }
+        // Their release goes to the other PC, so let go of the hotkey's own modifiers here. The
+        // unused key in between keeps Alt and Win from opening a menu.
+        for pressed in [true, false] {
+            let _ = self.emulation.emit(EmulatedInputEvent::Key {
+                scan_code: 0,
+                virtual_key: 0xE8,
+                pressed,
+            });
+        }
+        let _ = self.emulation.release_modifiers(&[
+            ModifierKey::LeftCtrl,
+            ModifierKey::RightCtrl,
+            ModifierKey::LeftAlt,
+            ModifierKey::RightAlt,
+            ModifierKey::LeftShift,
+            ModifierKey::RightShift,
+            ModifierKey::LeftMeta,
+            ModifierKey::RightMeta,
+        ]);
+        self.release_local_inbound_modifiers();
+        self.hand_off_to_peer(ControlMessage::SwitchEnter);
+    }
+
+    /// Puts the cursor where it was before the other PC got the mouse.
+    fn restore_cursor(&mut self) {
+        let local = self.switcher.local_peer_id();
+        if let Some((x, y)) = self
+            .before_park
+            .take()
+            .or_else(|| self.topology.primary_center(local))
+        {
+            let _ = self
+                .emulation
+                .emit(EmulatedInputEvent::MouseMoveAbs { x, y });
         }
     }
 
@@ -606,7 +744,7 @@ impl SessionCoordinator {
         {
             server.offer(offer_id, paths);
         }
-        if let Some(problem) = self.file_server.as_ref().and_then(FileServer::take_problem) {
+        if let Some(problem) = self.file_server.as_ref().and_then(|s| s.take_problem()) {
             self.clipboard_engine.note_event(problem);
         }
         Ok(count)
@@ -702,13 +840,26 @@ impl SessionCoordinator {
             .emulation
             .emit(EmulatedInputEvent::MouseMoveAbs { x: ix, y: iy });
         self.switcher.cancel_drag_and_clamp(window);
+        self.move_drag_to_peer(edge, &transition);
+        if self.switcher.viewer_sources().contains_key(&window) {
+            if let Some(tx) = &self.viewer_return_tx {
+                let _ = tx.try_send(window);
+            }
+        } else if let Some(tx) = &self.drag_stream_tx {
+            let _ = tx.try_send((window, transition.x, transition.y));
+        }
+        Some((edge, transition))
+    }
+
+    /// Hands the mouse to the peer while its left button is held for a drag.
+    fn move_drag_to_peer(&mut self, edge: ScreenEdge, transition: &EdgeTransition) {
         let by_peer = self.remote_controlling_us && self.inbound_mouse_buttons.any_pressed();
-        tracing::info!(?window, by_peer, "window dragged to the other PC");
+        tracing::info!(by_peer, "drag moves to the other PC");
         self.edge_detector.mark_returned();
         self.remote_controlling_us = false;
         self.entered_at = None;
         if by_peer {
-            self.return_cursor(edge, &transition);
+            self.return_cursor(edge, transition);
         } else {
             // The real release is swallowed once input goes to the peer, which would leave the
             // button down here.
@@ -724,14 +875,92 @@ impl SessionCoordinator {
             self.set_forwarding_active(true);
             self.park_local_cursor();
         }
-        if self.switcher.viewer_sources().contains_key(&window) {
-            if let Some(tx) = &self.viewer_return_tx {
-                let _ = tx.try_send(window);
+    }
+
+    /// Something held at the linked edge for 50 ms may be a file drag. Asks Windows once.
+    fn look_for_file_drag(&mut self, x: i32, y: i32) {
+        const HOLD: Duration = Duration::from_millis(50);
+        let Some(port) = &self.file_drag else { return };
+        let crossing = (self.options.drag_files
+            && !self.dragging_peer_files
+            && self.switcher.any_mouse_button_held())
+        .then(|| {
+            self.topology
+                .detect_edge_crossing_at(self.switcher.local_peer_id(), x, y, 3)
+        })
+        .flatten()
+        .filter(|(_, t)| t.target_peer == self.session.peer_id());
+        let Some(crossing) = crossing else {
+            self.file_edge = None;
+            return;
+        };
+        match &mut self.file_edge {
+            None => self.file_edge = Some((Instant::now(), false)),
+            Some((since, asked)) if !*asked && since.elapsed() >= HOLD => {
+                *asked = true;
+                self.file_exit = Some(crossing);
+                port.catch(x, y);
             }
-        } else if let Some(tx) = &self.drag_stream_tx {
-            let _ = tx.try_send((window, transition.x, transition.y));
+            Some(_) => {}
         }
-        Some((edge, transition))
+    }
+
+    pub fn handle_file_drag(&mut self, event: FileDragEvent) {
+        let left = |pressed| EmulatedInputEvent::MouseButton { button: 1, pressed };
+        match event {
+            FileDragEvent::Caught => {
+                // Dropped here; the drag goes on over there.
+                if self.file_exit.is_some() {
+                    let _ = self.emulation.emit(left(false));
+                }
+            }
+            FileDragEvent::Taken(paths) => {
+                let (Some((edge, transition)), Some(server)) =
+                    (self.file_exit.take(), self.file_server.clone())
+                else {
+                    return;
+                };
+                self.move_drag_to_peer(edge, &transition);
+                if self.forwarding_active {
+                    // The real button is still down, so the peer needs its release later.
+                    self.outbound_mouse_buttons.set_pressed(1, true);
+                }
+                server.offer_drag(paths);
+            }
+            FileDragEvent::Ready => {
+                if !self.drag_held || self.forwarding_active {
+                    self.stop_dragging_peer_files();
+                    return;
+                }
+                if self.remote_controlling_us {
+                    self.inbound_mouse_buttons.set_pressed(1, true);
+                }
+                let _ = self.emulation.emit(left(true));
+            }
+            FileDragEvent::Finished => self.dragging_peer_files = false,
+        }
+    }
+
+    /// The list of the files the peer's user is dragging here has arrived.
+    fn drag_peer_files(&mut self) {
+        let Some(manifest) = self.clipboard_engine.take_dragged_files() else {
+            return;
+        };
+        if let Some(port) = &self.file_drag
+            && self.drag_held
+            && !self.forwarding_active
+        {
+            self.dragging_peer_files = true;
+            port.start(manifest);
+        }
+    }
+
+    fn stop_dragging_peer_files(&mut self) {
+        if std::mem::take(&mut self.dragging_peer_files)
+            && let Some(port) = &self.file_drag
+        {
+            port.cancel();
+        }
     }
 
     /// Gives the cursor back to the peer that is controlling this PC.
@@ -755,6 +984,13 @@ impl SessionCoordinator {
 
     fn end_drag(&mut self) {
         self.drag_held = false;
+        if self.dragging_peer_files && !self.remote_controlling_us {
+            // The real release may have come just before the button was pressed for the drag.
+            let _ = self.emulation.emit(EmulatedInputEvent::MouseButton {
+                button: 1,
+                pressed: false,
+            });
+        }
         if let Some(tx) = &self.drag_release_tx {
             let _ = tx.try_send(());
         }
@@ -877,6 +1113,7 @@ impl SessionCoordinator {
         if let Some(window) = self.dragged_window() {
             return self.process_window_drag(window, cursor_x, cursor_y);
         }
+        self.look_for_file_drag(cursor_x, cursor_y);
         // The peer's own movement decides when it goes back; see `check_return_edge`.
         if self.remote_controlling_us {
             self.drag_edge_since = None;
@@ -959,15 +1196,21 @@ impl SessionCoordinator {
         self.last_stream_input.is_some_and(|t| t.elapsed() < within)
     }
 
-    /// The peer handed the mouse and keyboard over to bring up `window_id` here.
-    pub fn take_focus_from_peer(&mut self, window_id: WindowId, warp_cursor: bool) -> FocusOutcome {
-        self.last_input_activity = Instant::now();
+    /// The peer's mouse and keyboard work on this PC from now on.
+    fn controlled_by_peer(&mut self) {
+        self.parked = None;
         self.forwarding_active = false;
         self.capture.set_forwarding_active(false);
         self.remote_controlling_us = true;
         self.returned_cursor = false;
         self.entered_at = Some(Instant::now());
         self.edge_detector.mark_returned();
+    }
+
+    /// The peer handed the mouse and keyboard over to bring up `window_id` here.
+    pub fn take_focus_from_peer(&mut self, window_id: WindowId, warp_cursor: bool) -> FocusOutcome {
+        self.last_input_activity = Instant::now();
+        self.controlled_by_peer();
         self.maybe_exit_viewer_fullscreen_for_local_window(window_id);
         let (outcome, center) = self.switcher.focus_local(window_id, warp_cursor);
         if warp_cursor {
@@ -1181,6 +1424,14 @@ impl SessionCoordinator {
                 tracing::warn!("panic reclaim chord triggered; returning input focus to local PC");
                 self.panic_reclaim();
             }
+            CapturedInputEvent::SwitchPc => {
+                self.last_input_activity = Instant::now();
+                self.switch_pc();
+            }
+            CapturedInputEvent::ToggleCursorLock => {
+                self.last_input_activity = Instant::now();
+                self.set_cursor_locked(!self.cursor_locked);
+            }
             CapturedInputEvent::OverlayTrigger => {
                 self.last_input_activity = Instant::now();
                 if self.forwarding_active {
@@ -1316,13 +1567,13 @@ impl SessionCoordinator {
                 {
                     tracing::warn!(%err, "warp cursor on screen edge enter skipped (UIPI)");
                 }
-                self.forwarding_active = false;
-                self.capture.set_forwarding_active(false);
-                self.remote_controlling_us = true;
-                self.returned_cursor = false;
+                self.controlled_by_peer();
                 self.drag_held = true;
-                self.entered_at = Some(Instant::now());
-                self.edge_detector.mark_returned();
+            }
+            ControlMessage::SwitchEnter => {
+                self.last_input_activity = Instant::now();
+                self.controlled_by_peer();
+                self.restore_cursor();
             }
             ControlMessage::ScreenEdgeLeave => {
                 self.remote_controlling_us = false;
@@ -1371,7 +1622,9 @@ impl SessionCoordinator {
                 offset,
                 len,
             } => match &self.file_server {
-                Some(server) if self.clipboard_engine.is_enabled() => {
+                Some(server)
+                    if self.options.drag_files || self.clipboard_engine.sends(MIME_FILES) =>
+                {
                     server.read(req_id, transfer_id, index, offset, len);
                 }
                 _ => {
@@ -1394,6 +1647,7 @@ impl SessionCoordinator {
                 {
                     tracing::warn!(%err, "failed applying remote clipboard message");
                 }
+                self.drag_peer_files();
             }
             ControlMessage::WindowListSnapshot { peer_id, windows } => {
                 let effective_peer = if peer_id == kvm_core::PeerId::from_bytes([0u8; 32]) {
@@ -1491,6 +1745,13 @@ impl SessionCoordinator {
                         self.viewer_sizes.insert(stream_id, (size, false));
                     }
                     self.handle_window_stream_input(&target, event);
+                }
+            }
+            msg @ (ControlMessage::SoundRequest { .. }
+            | ControlMessage::SoundData { .. }
+            | ControlMessage::SoundError { .. }) => {
+                if let Some(tx) = &self.sound_ev_tx {
+                    let _ = tx.try_send(msg);
                 }
             }
             ControlMessage::WindowDelta { .. }
@@ -1627,6 +1888,8 @@ impl SessionCoordinator {
     }
 
     fn release_local_inbound_modifiers(&mut self) {
+        // Letting go of the button below would drop them.
+        self.stop_dragging_peer_files();
         let held = self.inbound_modifiers.drain_all_held();
         if !held.is_empty()
             && let Err(e) = self.emulation.release_modifiers(&held)

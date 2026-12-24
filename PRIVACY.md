@@ -19,7 +19,10 @@
    - **macOS (Phase 2)**: `CGEventTap`, `CGEventPost`, and `AXUIElement` (Accessibility-first design without requiring Screen Recording permissions for core switching).
    - No captured input or window metadata ever leaves your paired local peers.
 
-5. **Secure Credential Storage (No Plaintext Secrets)**
+5. **Sound and Files Only When You Ask**
+   Sound is recorded only while the user of a paired PC has turned on "Play the other PC's sound here", and it is never stored. The microphone is not used. Copied or dragged files are read only while they are pasted or dropped on the paired PC. The address of the last connected PC is kept in the local settings file so Yest KVM can connect to it again.
+
+6. **Secure Credential Storage (No Plaintext Secrets)**
    Device identity private keys and pinned peer public keys are stored in the operating system's encrypted credential vault (Windows Credential Manager; macOS Keychain in Phase 2), never in plaintext JSON configuration files.
 
 ## Clean Uninstallation

@@ -26,7 +26,7 @@
 
 If you have two PCs on your desk, you do not need two keyboards. Yest KVM lets one mouse and keyboard control both. It is free and open source, there is no account and no cloud server, and traffic between the PCs is encrypted.
 
-Copy text or an image on one PC and you can paste it on the other. Files and folders work too, in Explorer and in apps that accept files from the clipboard. That part is new and still experimental.
+Copy text or an image on one PC and you can paste it on the other. Files and folders work too, in Explorer and in apps that accept files from the clipboard, or you can drag them past the edge of the screen. You can also hear the other PC on this one. Files and sound are new and still experimental.
 
 Two more things are in there, both still experimental and off by default. You can drag a window to the screen edge and use it on the other PC while it keeps running on the first, or pick an app of the other PC from a list and open it here. You can also have Alt+Tab list the windows of both PCs.
 
@@ -61,6 +61,7 @@ yestkvm peers
 yestkvm connect 192.168.1.50
 yestkvm disconnect
 yestkvm clipboard on
+yestkvm set             # list the options you can change, such as shortcuts and sound
 yestkvm windows code    # search open windows for "code"
 yestkvm unpair <peer-hex-prefix>
 

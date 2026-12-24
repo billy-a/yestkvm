@@ -2,6 +2,32 @@
 
 Release notes are taken from the section that matches the tag, so add one before tagging.
 
+## [0.1.0-beta.17]
+
+Use beta.17 on both PCs. An older version on the other PC drops the connection when you use a shortcut to switch PC or
+turn on its sound.
+
+### Added
+- **Drag files to the other PC.** Hold files from Explorer at the linked screen edge, keep the button down and drop them
+  on the other PC. Windows blocks this from a PC where Yest KVM runs as administrator; use copy and paste there.
+- **Copies go on after a dropped connection.** A paste or drop that is running waits up to a minute for the other PC and
+  continues where it was. If the file was changed in the meantime, it stops instead of mixing two versions.
+- **Hear the other PC.** Settings > Play the other PC's sound here. It is off by default, needs Windows 10 version 2004
+  or later on the PC that plays the sound, and does not mute that PC.
+- **Shortcuts** to move the mouse and keyboard to the other PC and back, and to lock the cursor. Both are off until you
+  type one in Settings, for example `Ctrl+Alt+S`.
+- **Clipboard direction and types.** Choose both ways, send only or receive only, and whether text, images and files are
+  shared. Each PC has its own setting.
+- **Connect when Yest KVM starts.** Connects to the last PC. Disconnecting by hand turns that off until you connect
+  again. If the other PC got a new address, Yest KVM finds it by itself.
+- `yestkvm set` lists these options and changes them, for example `yestkvm set clipboard-direction send`.
+
+### Fixed
+- The cursor of the PC you are not using goes back to its corner when Windows moves it to the middle of the screen,
+  which happens when the virtual monitor turns off.
+- When both PCs tried to reconnect at the same moment, they could keep missing each other.
+- A message from a newer version is skipped instead of ending the connection.
+
 ## [0.1.0-beta.16]
 
 ### Fixed

@@ -9,13 +9,14 @@ members = [
     "crates/kvm-window-mgr",
     "crates/kvm-ipc",
     "crates/kvm-stream",
+    "crates/kvm-audio",
     "crates/kvm-daemon",
     "crates/kvm-ui",
     "crates/kvm-cli",
 ]
 
 [workspace.package]
-version = "0.1.0-beta.16"
+version = "0.1.0-beta.17"
 edition = "2024"
 license = "GPL-3.0-or-later"
 authors = ["yestkvm contributors"]
@@ -32,6 +33,7 @@ kvm-input-emulation = { path = "crates/kvm-input-emulation" }
 kvm-window-mgr = { path = "crates/kvm-window-mgr" }
 kvm-ipc = { path = "crates/kvm-ipc" }
 kvm-stream = { path = "crates/kvm-stream" }
+kvm-audio = { path = "crates/kvm-audio" }
 kvm-daemon = { path = "crates/kvm-daemon" }
 kvm-cli = { path = "crates/kvm-cli" }
 
@@ -76,6 +78,7 @@ windows = { version = "0.101.0", features = [
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
     "Win32_Media",
+    "Win32_Media_Audio",
     "Win32_Media_MediaFoundation",
     "Win32_NetworkManagement_QoS",
     "Win32_NetworkManagement_WiFi",

@@ -277,7 +277,7 @@ A UI toggle or control never counts as an implemented feature on its own.
 2. Supports mixed Windows DPI scaling (`DpiDeltaScaler` with sub-pixel remainder accumulation).
 3. Corner deadzones (8 px) and re-arm hysteresis (16 px) prevent bounce loops.
 4. Partial-edge transitions map proportionally across matching monitor edges.
-5. Edge switching is suppressed whenever any mouse button (`Left`, `Right`, `Middle`, `X1`, `X2`) is held unless explicit opt-in drag-to-stream is triggered.
+5. Edge switching is suppressed whenever any mouse button (`Left`, `Right`, `Middle`, `X1`, `X2`) is held, except for drag-to-stream (opt-in) and for files that Windows confirms are being dragged.
 6. Inbound return-edge switching is suppressed while remote mouse buttons are held down.
 7. Explicit drag-to-edge stream requires sustained dwell (50 ms) on a linked edge with Left button held.
 8. Supports Cursor Lock to freeze control on the local PC.
@@ -317,7 +317,7 @@ A UI toggle or control never counts as an implemented feature on its own.
 
 ### G. Peripheral & Audio Management
 
-Optional extensions (audio, microphone, USB, gamepad, file transfer, printer redirection) remain cleanly decoupled and `Planned` so core KVM reliability has zero peripheral dependencies.
+Optional extensions (sound, file transfer) stay separate from the core KVM, which keeps working without them. Sound is off by default. Microphone, USB, gamepad and printer redirection need third-party drivers and are not built.
 
 ### H. Session & Workspace Persistence
 

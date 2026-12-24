@@ -1,4 +1,4 @@
-use kvm_core::WindowId;
+use kvm_core::{Options, WindowId};
 use kvm_ipc::{DEFAULT_IPC_ENDPOINT, IpcClient, IpcRequest, IpcResponse, PeerId};
 use kvm_stream::StreamQualityPreset;
 
@@ -14,6 +14,7 @@ pub fn is_cli_subcommand(arg: &str) -> bool {
             | "peers"
             | "monitors"
             | "clipboard"
+            | "set"
             | "add-peer"
             | "connect"
             | "disconnect"
@@ -44,6 +45,7 @@ pub fn print_help() {
     );
     println!("    monitors            List local/remote monitors and edge links");
     println!("    clipboard <on|off>  Toggle bidirectional clipboard synchronization");
+    println!("    set [<name> <value>] Change an option, or list them all");
     println!("    windows [FILTER]    List unified cross-PC windows");
     println!("    peers               List paired local peers");
     println!("    add-peer <ip:port>  Register manual LAN endpoint fallback (bypass mDNS)");
@@ -274,6 +276,47 @@ where
                 Err(msg) => {
                     println!("daemon: offline ({msg})");
                     0
+                }
+            }
+        }
+        Some("set") => {
+            let change = match (args.next(), args.next()) {
+                (None, _) => None,
+                (Some(name), Some(value)) => Some((name, value)),
+                (Some(_), None) => {
+                    eprintln!("Usage: yestkvm set <name> <value>");
+                    return 2;
+                }
+            };
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("build CLI runtime");
+            let result = rt.block_on(async {
+                let mut options = match query_daemon(IpcRequest::GetConfig).await? {
+                    IpcResponse::Config(cfg) => cfg.options,
+                    other => return Err(format!("unexpected response: {other:?}")),
+                };
+                let Some((name, value)) = change else {
+                    return Ok(options);
+                };
+                options.set(&name, &value)?;
+                match query_daemon(IpcRequest::SetOptions(options)).await? {
+                    IpcResponse::Config(cfg) => Ok(cfg.options),
+                    IpcResponse::Error(err) => Err(err),
+                    other => Err(format!("unexpected response: {other:?}")),
+                }
+            });
+            match result {
+                Ok(options) => {
+                    for name in Options::NAMES {
+                        println!("{name}: {}", options.get(name).unwrap_or_default());
+                    }
+                    0
+                }
+                Err(msg) => {
+                    eprintln!("Error: {msg}");
+                    1
                 }
             }
         }

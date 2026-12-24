@@ -7,7 +7,7 @@ mod tray;
 #[cfg(target_os = "windows")]
 mod win32_overlay;
 
-use kvm_core::{PeerId, ScreenEdge, WindowId, WindowInfo};
+use kvm_core::{Hotkey, PeerId, ScreenEdge, WindowId, WindowInfo};
 use kvm_ipc::{
     DEFAULT_IPC_ENDPOINT, DiscoveredPeerItem, IpcClient, IpcRequest, IpcResponse, OverlayIpcEvent,
     OverlayWindowItem, PeerMonitorItem, PeerSummary, SetupStateSnapshot,
@@ -33,6 +33,8 @@ enum UiCommand {
     PanicReclaim,
     SetClipboardEnabled(bool),
     SetUnifiedAltTab(bool),
+    /// Name and value for `Options::set`.
+    SetOption(String, String),
     SetMouseScale {
         dpi_scaling_enabled: bool,
         sensitivity_pct: u16,
@@ -85,6 +87,7 @@ struct UiCache {
     last_error_seen: Option<String>,
     banner_expires_at: Option<std::time::Instant>,
     last_synced_sensitivity_pct: Option<u16>,
+    last_synced_hotkeys: Option<(Option<Hotkey>, Option<Hotkey>)>,
     device_filter: String,
     event_log: Vec<String>,
     last_logged_status: Option<String>,
@@ -113,6 +116,7 @@ impl Default for UiCache {
             last_error_seen: None,
             banner_expires_at: None,
             last_synced_sensitivity_pct: None,
+            last_synced_hotkeys: None,
             device_filter: String::new(),
             event_log: Vec::new(),
             last_logged_status: None,
@@ -722,6 +726,22 @@ fn apply_setup_snapshot(
         cache.last_synced_sensitivity_pct = Some(snap.mouse_sensitivity_pct);
         s.set_sensitivity_input_text(snap.mouse_sensitivity_pct.to_string().into());
     }
+    let options = &snap.options;
+    s.set_clipboard_direction(options.clipboard_direction.as_str().into());
+    s.set_clipboard_text(options.clipboard_text);
+    s.set_clipboard_images(options.clipboard_images);
+    s.set_clipboard_files(options.clipboard_files);
+    s.set_drag_files(options.drag_files);
+    s.set_peer_sound(options.play_peer_sound);
+    s.set_connect_on_start(options.connect_on_start);
+    // Only after a change, so a refresh does not overwrite what is being typed.
+    let hotkeys = (options.switch_hotkey, options.lock_hotkey);
+    if cache.last_synced_hotkeys != Some(hotkeys) {
+        cache.last_synced_hotkeys = Some(hotkeys);
+        let text = |key: Option<Hotkey>| key.map(String::from).unwrap_or_default();
+        s.set_switch_hotkey(text(hotkeys.0).into());
+        s.set_lock_hotkey(text(hotkeys.1).into());
+    }
     s.set_p2p_local_supported(snap.p2p_local_supported);
     s.set_p2p_remote_supported(snap.p2p_remote_supported);
     s.set_p2p_enabled(snap.p2p_enabled);
@@ -1206,6 +1226,27 @@ async fn send_ipc_command(
                         );
                     }
                 });
+            }
+        }
+        UiCommand::SetOption(name, value) => {
+            let Ok(mut client) = IpcClient::connect(DEFAULT_IPC_ENDPOINT).await else {
+                return;
+            };
+            let Ok(IpcResponse::Config(cfg)) = client.request(&IpcRequest::GetConfig).await else {
+                return;
+            };
+            let mut options = cfg.options;
+            let result = match options.set(&name, &value) {
+                Ok(()) => match client.request(&IpcRequest::SetOptions(options)).await {
+                    Ok(IpcResponse::Error(err)) => Err(err),
+                    Ok(_) => Ok(()),
+                    Err(err) => Err(err.to_string()),
+                },
+                Err(err) => Err(err),
+            };
+            match result {
+                Ok(()) => set_settings_banner(weak_settings, cache, "Saved.".into(), false),
+                Err(err) => set_settings_banner(weak_settings, cache, err, true),
             }
         }
         UiCommand::SetMouseScale {
@@ -2301,6 +2342,14 @@ fn main() {
         }
     });
 
+    settings.on_set_option({
+        let tx = cmd_tx.clone();
+        move |name, value| {
+            let _ = tx.send(UiCommand::SetOption(name.into(), value.into()));
+            let _ = tx.send(UiCommand::RefreshSetupState);
+        }
+    });
+
     settings.on_toggle_cursor_locked({
         let tx = cmd_tx.clone();
         move |locked| {
@@ -3058,6 +3107,20 @@ mod tests {
         ui.set_local_stream_windows(rows(&[("Orca", "Orca"), ("ms-teams", "Chat | Teams")]));
         ui.show().unwrap();
         write_window_png(&window, 980, 1100, "streaming-list");
+    }
+
+    /// Renders the settings page to `target/settings-*.png` for a look.
+    #[test]
+    #[ignore = "writes images; run alone: cargo test -p kvm-ui -- --ignored render_settings"]
+    fn render_settings_preview() {
+        let window = offscreen_window();
+        let ui = SettingsWindow::new().unwrap();
+        ui.set_active_tab(2);
+        ui.set_switch_hotkey("Ctrl+Alt+S".into());
+        ui.set_clipboard_images(false);
+        ui.show().unwrap();
+        write_window_png(&window, 980, 1700, "settings-wide");
+        write_window_png(&window, 740, 1700, "settings-narrow");
     }
 
     fn offscreen_window() -> Rc<slint::platform::software_renderer::MinimalSoftwareWindow> {
