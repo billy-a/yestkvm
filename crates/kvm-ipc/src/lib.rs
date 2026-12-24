@@ -218,6 +218,8 @@ pub struct SetupStateSnapshot {
     pub cursor_locked: bool,
     pub connection_status: String,
     pub connected_peer: Option<PeerSummary>,
+    #[serde(default)]
+    pub connected_peers: Vec<ConnectedPeer>,
     pub pending_pairing: Option<PendingPairingInfo>,
     pub discovered_peers: Vec<DiscoveredPeerItem>,
     pub paired_peers: Vec<PeerSummary>,
@@ -335,7 +337,10 @@ pub enum IpcRequest {
     ConnectPeer {
         endpoint: String,
     },
-    DisconnectPeer,
+    /// From one PC, or from all of them.
+    DisconnectPeer {
+        peer_id: Option<PeerId>,
+    },
     RespondPairing {
         peer_id: PeerId,
         approve: bool,
@@ -358,6 +363,19 @@ pub struct PeerSummary {
     pub peer_id: PeerId,
     pub display_name: String,
     pub connected: bool,
+}
+
+/// A PC with a running session.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ConnectedPeer {
+    pub peer_id: PeerId,
+    pub display_name: String,
+    /// Edge of this PC's screen that leads to it.
+    pub edge: Option<ScreenEdge>,
+    /// It has what only one PC can have at a time: streaming, Alt+Tab over both, Wi-Fi Direct.
+    pub main: bool,
+    /// The mouse and keyboard are there.
+    pub controlled: bool,
 }
 
 /// Responses returned by `yestkvm-daemon` over local IPC.
@@ -490,7 +508,7 @@ mod tests {
             IpcRequest::ConnectPeer {
                 endpoint: "192.168.1.50:24800".into(),
             },
-            IpcRequest::DisconnectPeer,
+            IpcRequest::DisconnectPeer { peer_id: None },
             IpcRequest::SetOptions(Options {
                 switch_hotkey: Some("Ctrl+Alt+S".parse().unwrap()),
                 ..Options::default()
@@ -519,6 +537,7 @@ mod tests {
             cursor_locked: false,
             connection_status: "Ready".into(),
             connected_peer: None,
+            connected_peers: Vec::new(),
             pending_pairing: Some(PendingPairingInfo {
                 peer_id: PeerId::from_bytes([2u8; 32]),
                 display_name: "LAPTOP-B".into(),

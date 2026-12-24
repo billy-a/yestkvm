@@ -784,6 +784,7 @@ async fn setup_center_ipc_roundtrips_state_connect_pairing_and_disconnect() {
                         cursor_locked: false,
                         connection_status: status.clone(),
                         connected_peer: None,
+                        connected_peers: Vec::new(),
                         pending_pairing: pending.clone(),
                         discovered_peers: vec![DiscoveredPeerItem {
                             peer_id: remote_peer,
@@ -832,7 +833,7 @@ async fn setup_center_ipc_roundtrips_state_connect_pairing_and_disconnect() {
                         message: "Pairing approved".into(),
                     }
                 }
-                IpcRequest::DisconnectPeer => {
+                IpcRequest::DisconnectPeer { .. } => {
                     status = "Ready. Pick a PC".into();
                     IpcResponse::Ok {
                         message: "Disconnecting active session...".into(),
@@ -882,7 +883,10 @@ async fn setup_center_ipc_roundtrips_state_connect_pairing_and_disconnect() {
     );
 
     assert_eq!(
-        client.request(&IpcRequest::DisconnectPeer).await.unwrap(),
+        client
+            .request(&IpcRequest::DisconnectPeer { peer_id: None })
+            .await
+            .unwrap(),
         IpcResponse::Ok {
             message: "Disconnecting active session...".into()
         }

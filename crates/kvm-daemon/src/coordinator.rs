@@ -724,15 +724,7 @@ impl SessionCoordinator {
     /// Adds a monitor edge link locally together with its reciprocal return edge and syncs
     /// the reciprocal link to the remote peer so cursor movement behaves like 1 PC / 2 monitors.
     pub fn set_monitor_link_and_sync(&mut self, link: MonitorLink) {
-        self.topology.add_link(link.clone());
-        let reciprocal = MonitorLink {
-            source_peer: link.target_peer,
-            source_monitor_id: link.target_monitor_id.clone(),
-            source_edge: link.source_edge.opposite(),
-            target_peer: link.source_peer,
-            target_monitor_id: link.source_monitor_id,
-        };
-        self.topology.add_link(reciprocal.clone());
+        let reciprocal = self.topology.move_link(link);
         let _ = self
             .session
             .send_control(ControlMessage::MonitorLinkSync { link: reciprocal });
@@ -1703,15 +1695,7 @@ impl SessionCoordinator {
                 self.refresh_dpi_scaler();
             }
             ControlMessage::MonitorLinkSync { link } => {
-                let reciprocal = MonitorLink {
-                    source_peer: link.target_peer,
-                    source_monitor_id: link.target_monitor_id.clone(),
-                    source_edge: link.source_edge.opposite(),
-                    target_peer: link.source_peer,
-                    target_monitor_id: link.source_monitor_id.clone(),
-                };
-                self.topology.add_link(link);
-                self.topology.add_link(reciprocal);
+                self.topology.move_link(link);
             }
             ControlMessage::FileRead {
                 req_id,

@@ -7,6 +7,7 @@ use crate::file_drag::FileDragEvent;
 use crate::{clipboard_virtual::VirtualClipboard, file_drag::FileDrag};
 use kvm_core::PeerId;
 use kvm_proto::ControlMessage;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -105,36 +106,34 @@ impl Drop for FileLink {
     }
 }
 
-type PeerLink = (PeerId, Arc<FileLink>);
-
-/// The [`FileLink`] of the PC that is or was connected last.
+/// The [`FileLink`] of every PC that is connected or was a moment ago.
 #[derive(Clone, Default)]
-pub struct FileLinks(Arc<Mutex<Option<PeerLink>>>);
+pub struct FileLinks(Arc<Mutex<HashMap<PeerId, Arc<FileLink>>>>);
 
 impl FileLinks {
     /// Starts sending through `out`. Continues with the earlier link when `peer` is back in time.
     pub fn connect(&self, peer: PeerId, out: flume::Sender<ControlMessage>) -> Arc<FileLink> {
-        let mut current = self.0.lock().expect("file links poisoned");
-        let link = match current.take() {
-            Some((id, link)) if id == peer && !link.fetcher.is_closed() => link,
-            _ => Arc::new(FileLink::new()),
-        };
+        let mut links = self.0.lock().expect("file links poisoned");
+        let link = links
+            .remove(&peer)
+            .filter(|link| !link.fetcher.is_closed())
+            .unwrap_or_else(|| Arc::new(FileLink::new()));
         link.session.fetch_add(1, Ordering::AcqRel);
         link.outbox.set(Some(out));
         link.fetcher.resume();
-        *current = Some((peer, Arc::clone(&link)));
+        links.insert(peer, Arc::clone(&link));
         link
     }
 
-    /// The session ended. With `may_return` pastes wait a while for the PC to come back.
-    pub fn disconnect(&self, may_return: bool) {
+    /// The session with `peer` ended. With `may_return` pastes wait a while for the PC to come back.
+    pub fn disconnect(&self, peer: PeerId, may_return: bool) {
         let mut current = self.0.lock().expect("file links poisoned");
-        let Some((_, link)) = current.as_ref() else {
+        let Some(link) = current.get(&peer) else {
             return;
         };
         if !may_return {
             link.close();
-            *current = None;
+            current.remove(&peer);
             return;
         }
         link.outbox.set(None);
@@ -144,10 +143,11 @@ impl FileLinks {
         tokio::spawn(async move {
             tokio::time::sleep(RECONNECT_WAIT).await;
             let mut current = links.0.lock().expect("file links poisoned");
-            let stale =
-                current.take_if(|(_, link)| link.session.load(Ordering::Acquire) == session);
-            if let Some((_, link)) = stale {
+            if let Some(link) = current.get(&peer)
+                && link.session.load(Ordering::Acquire) == session
+            {
                 link.close();
+                current.remove(&peer);
             }
         });
     }
@@ -158,29 +158,31 @@ mod tests {
     use super::*;
 
     #[tokio::test(start_paused = true)]
-    async fn a_link_survives_a_short_drop_but_not_a_disconnect_or_another_pc() {
+    async fn a_link_survives_a_short_drop_but_not_a_disconnect() {
         let links = FileLinks::default();
         let (out, _rx) = flume::unbounded();
         let (a, b) = (PeerId::from_bytes([1; 32]), PeerId::from_bytes([2; 32]));
 
         let first = links.connect(a, out.clone());
-        links.disconnect(true);
+        links.disconnect(a, true);
         assert!(Arc::ptr_eq(&first, &links.connect(a, out.clone())));
         // The timer of that drop must not end the session that came after it.
         tokio::time::sleep(RECONNECT_WAIT * 2).await;
         assert!(!first.fetcher.is_closed());
 
-        links.disconnect(true);
+        links.disconnect(a, true);
         tokio::time::sleep(RECONNECT_WAIT * 2).await;
         assert!(first.fetcher.is_closed());
 
         let second = links.connect(a, out.clone());
         assert!(!Arc::ptr_eq(&first, &second));
-        links.disconnect(false);
+        links.disconnect(a, false);
         assert!(second.fetcher.is_closed());
 
         let third = links.connect(a, out.clone());
-        links.disconnect(true);
-        assert!(!Arc::ptr_eq(&third, &links.connect(b, out)));
+        let other = links.connect(b, out.clone());
+        assert!(!Arc::ptr_eq(&third, &other));
+        links.disconnect(b, false);
+        assert!(Arc::ptr_eq(&third, &links.connect(a, out)), "b left, not a");
     }
 }

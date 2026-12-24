@@ -92,7 +92,7 @@ async fn multiplexed_video_socket_broker_authenticates_and_exchanges_frames_on_l
     let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
     let pump_task = tokio::spawn(async move {
         tokio::select! {
-            () = listener.pump_video_accepts() => {}
+            _ = listener.accept(PeerAuthPolicy::PinnedOnly(Arc::new(|_| false))) => {}
             _ = &mut stop_rx => {}
         }
     });

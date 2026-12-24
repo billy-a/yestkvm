@@ -4,6 +4,7 @@ use crate::p2p::{
     DirectLinkCapability, DirectP2pEndpoints, DirectP2pManager, format_p2p_status_summary,
     generate_p2p_pin, is_p2p_ip, probe_local_p2p_capability,
 };
+use crate::peers::{LastPeer, MAX_PEERS, PeerBook, free_edge, replaces};
 use crate::{
     ClipboardPayload, ClipboardSyncEngine, MockClipboardProvider, SessionCoordinator,
     UnifiedSwitcherEngine, encode_icon_blob, encode_thumbnail_blob,
@@ -18,18 +19,19 @@ use kvm_discovery::{
     PeerDiscovery, PinnedPeer, PinnedPeerStore, SecretStore, TofuVerificationCode,
     current_network_profile,
 };
+use kvm_input_capture::hub::InputHub;
 use kvm_input_capture::mock::MockInputCapture;
 use kvm_input_capture::{CaptureConfig, CapturedInputEvent, InputCapture};
 use kvm_input_emulation::mock::MockInputEmulation;
 use kvm_input_emulation::{EmulatedInputEvent, InputEmulation};
 use kvm_ipc::{
-    ActiveStreamIpcItem, DEFAULT_IPC_ENDPOINT, DaemonConfigSummary, DiagnosticsSnapshot,
-    DiscoveredPeerItem, IpcClient, IpcRequest, IpcResponse, IpcServer, OverlayIpcEvent,
-    PeerMonitorItem, PeerSummary, PendingPairingInfo, SetupStateSnapshot,
+    ActiveStreamIpcItem, ConnectedPeer, DEFAULT_IPC_ENDPOINT, DaemonConfigSummary,
+    DiagnosticsSnapshot, DiscoveredPeerItem, IpcClient, IpcRequest, IpcResponse, IpcServer,
+    OverlayIpcEvent, PeerMonitorItem, PeerSummary, PendingPairingInfo, SetupStateSnapshot,
 };
 use kvm_proto::{
     ControlMessage, FocusOutcome, HybridConfig, HybridListener, HybridSession, IconCache,
-    PeerAuthPolicy, TransportSession, VideoStreamBroker,
+    PeerAuthPolicy, StaticKeypair, TransportError, TransportSession, VideoStreamBroker,
 };
 use kvm_stream::{
     StreamCapabilities, StreamQualityPreset, WindowStreamReceiverHandle, WindowStreamSenderHandle,
@@ -65,13 +67,6 @@ fn default_stream_preset() -> String {
     "balanced".into()
 }
 
-/// The PC to connect to again, also after a restart of Yest KVM.
-#[derive(Copy, Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-struct LastPeer {
-    peer_id: PeerId,
-    addr: SocketAddr,
-}
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct PersistedPrefs {
     #[serde(default)]
@@ -92,8 +87,11 @@ struct PersistedPrefs {
     stream_quality_preset: String,
     #[serde(default)]
     options: Options,
-    #[serde(default)]
+    /// Up to 0.1.0-beta.17 there was only one PC, at `preferred_edge`.
+    #[serde(default, skip_serializing)]
     last_peer: Option<LastPeer>,
+    #[serde(default)]
+    peers: PeerBook,
 }
 
 impl Default for PersistedPrefs {
@@ -109,6 +107,7 @@ impl Default for PersistedPrefs {
             stream_quality_preset: default_stream_preset(),
             options: Options::default(),
             last_peer: None,
+            peers: PeerBook::default(),
         }
     }
 }
@@ -139,7 +138,18 @@ fn load_persisted_prefs(ephemeral: bool) -> PersistedPrefs {
     let Ok(raw) = std::fs::read_to_string(path) else {
         return PersistedPrefs::default();
     };
-    serde_json::from_str(&raw).unwrap_or_default()
+    parse_prefs(&raw)
+}
+
+fn parse_prefs(raw: &str) -> PersistedPrefs {
+    let mut prefs: PersistedPrefs = serde_json::from_str(raw).unwrap_or_default();
+    if let Some(last) = prefs.last_peer.take() {
+        prefs.peers.remember(last.peer_id, last.addr);
+        if let Some(edge) = prefs.preferred_edge {
+            prefs.peers.set_edge(last.peer_id, edge);
+        }
+    }
+    prefs
 }
 
 fn save_persisted_prefs(ephemeral: bool, prefs: &PersistedPrefs) {
@@ -154,6 +164,32 @@ fn save_persisted_prefs(ephemeral: bool, prefs: &PersistedPrefs) {
     }
     if let Ok(json) = serde_json::to_string_pretty(prefs) {
         let _ = std::fs::write(path, json);
+    }
+}
+
+/// Settings of Windows for low delay. They count for the whole process, so all sessions hold the
+/// same ones.
+struct SessionBoost {
+    #[cfg(target_os = "windows")]
+    _guards: (HighResTimerGuard, PowerThrottlingGuard, HighPriorityGuard),
+}
+
+impl SessionBoost {
+    fn shared() -> Arc<Self> {
+        static CURRENT: Mutex<std::sync::Weak<SessionBoost>> = Mutex::new(std::sync::Weak::new());
+        let mut current = CURRENT.lock().expect("session boost poisoned");
+        current.upgrade().unwrap_or_else(|| {
+            let boost = Arc::new(Self {
+                #[cfg(target_os = "windows")]
+                _guards: (
+                    HighResTimerGuard::new(1),
+                    PowerThrottlingGuard::new(),
+                    HighPriorityGuard::new(),
+                ),
+            });
+            *current = Arc::downgrade(&boost);
+            boost
+        })
     }
 }
 
@@ -791,36 +827,36 @@ fn open_secret_store(ephemeral: bool) -> Box<dyn SecretStore> {
 }
 
 fn create_platform_capture() -> Box<dyn InputCapture> {
-    #[cfg(target_os = "windows")]
+    #[cfg(all(target_os = "windows", not(test)))]
     {
         Box::new(kvm_input_capture::windows::WindowsInputCapture::new())
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(any(not(target_os = "windows"), test))]
     {
         Box::new(MockInputCapture::new())
     }
 }
 
 fn create_platform_emulation() -> Box<dyn InputEmulation> {
-    #[cfg(target_os = "windows")]
+    #[cfg(all(target_os = "windows", not(test)))]
     {
         Box::new(kvm_input_emulation::windows::WindowsInputEmulation::new())
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(any(not(target_os = "windows"), test))]
     {
         Box::new(MockInputEmulation::new())
     }
 }
 
 fn create_platform_window_mgr(local_peer_id: PeerId, name: &str) -> Box<dyn WindowManager> {
-    #[cfg(target_os = "windows")]
+    #[cfg(all(target_os = "windows", not(test)))]
     {
         Box::new(kvm_window_mgr::windows::WindowsWindowManager::new(
             local_peer_id,
             name,
         ))
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(any(not(target_os = "windows"), test))]
     {
         let _ = (local_peer_id, name);
         Box::new(MockWindowManager::default())
@@ -828,11 +864,11 @@ fn create_platform_window_mgr(local_peer_id: PeerId, name: &str) -> Box<dyn Wind
 }
 
 fn create_platform_clipboard(link: Arc<FileLink>) -> Box<dyn crate::ClipboardProvider> {
-    #[cfg(target_os = "windows")]
+    #[cfg(all(target_os = "windows", not(test)))]
     {
         Box::new(crate::WindowsClipboardProvider::with_file_paste(link))
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(any(not(target_os = "windows"), test))]
     {
         let _ = link;
         Box::new(MockClipboardProvider::default())
@@ -927,15 +963,27 @@ enum SessionExitReason {
     },
 }
 
+#[derive(Clone)]
 struct PendingPairingState {
     info: PendingPairingInfo,
     decision_tx: Option<flume::Sender<bool>>,
 }
 
 type CachedRgba = (u32, u32, Vec<u8>);
+type SharedState = Arc<Mutex<IpcSnapshotState>>;
 type ImageCacheMap = Arc<Mutex<HashMap<[u8; 32], CachedRgba>>>;
 
+/// What the settings window and the command line see. The main session writes to the one the app
+/// starts with. Every other session has its own, listed in `others`.
+#[derive(Clone)]
 struct IpcSnapshotState {
+    /// Locked after the main one, never the other way round.
+    others: Vec<SharedState>,
+    /// Keeps the main place for a PC that is expected back.
+    main_kept_for: Option<(PeerId, Instant)>,
+    peers: PeerBook,
+    /// When this PC was put at its edge.
+    placed_at: Option<Instant>,
     local_peer_id: PeerId,
     local_addresses: Vec<String>,
     connection_status: String,
@@ -955,10 +1003,7 @@ struct IpcSnapshotState {
     preferred_edge: Option<ScreenEdge>,
     ephemeral: bool,
     standby_image_cache: ImageCacheMap,
-    last_connected_addr: Option<SocketAddr>,
     saved_lan_addr: Option<SocketAddr>,
-    last_peer: Option<LastPeer>,
-    user_disconnected: bool,
     p2p_local_cap: DirectLinkCapability,
     p2p_remote_cap: Option<DirectLinkCapability>,
     p2p_connecting: bool,
@@ -989,6 +1034,10 @@ impl IpcSnapshotState {
         let p2p_status_text =
             format_p2p_status_summary(false, &p2p_local_cap, None, config.p2p_active, false, None);
         Self {
+            others: Vec::new(),
+            main_kept_for: None,
+            peers: PeerBook::default(),
+            placed_at: None,
             local_peer_id,
             local_addresses,
             connection_status: "Starting up...".into(),
@@ -1008,10 +1057,7 @@ impl IpcSnapshotState {
             preferred_edge,
             ephemeral,
             standby_image_cache: Arc::new(Mutex::new(HashMap::new())),
-            last_connected_addr: None,
             saved_lan_addr: None,
-            last_peer: None,
-            user_disconnected: false,
             p2p_local_cap,
             p2p_remote_cap: None,
             p2p_connecting: false,
@@ -1027,42 +1073,128 @@ impl IpcSnapshotState {
         }
     }
 
-    /// Where to reconnect after a lost connection. Every second attempt uses the address the PC
-    /// announces now, because its address may have changed.
-    fn reconnect_target(&self, attempt: u32) -> Option<SocketAddr> {
-        if self.user_disconnected {
-            return None;
-        }
-        let saved = self.last_connected_addr?;
-        let announced = self
-            .last_peer
-            .and_then(|last| {
-                self.discovered_peers
-                    .iter()
-                    .find(|p| p.peer_id == last.peer_id)
-            })
-            .and_then(|p| p.endpoint.parse().ok());
-        Some(announced.filter(|_| attempt % 2 == 1).unwrap_or(saved))
+    /// The state for one more session next to the main one.
+    fn for_another_peer(&self) -> Self {
+        let mut own = self.clone();
+        own.others.clear();
+        own.connected_peer = None;
+        own.connected_peer_name = None;
+        own.active_peer = None;
+        own.windows.clear();
+        own.streamed_windows.clear();
+        own.active_streams.clear();
+        own.monitors.clear();
+        own.links.clear();
+        own.placed_at = None;
+        own.last_error = None;
+        own.pending_pairing = None;
+        own.saved_lan_addr = None;
+        own.resume_extend_peer = None;
+        own.p2p_remote_cap = None;
+        own.p2p_connecting = false;
+        own.p2p_local_cap = DirectLinkCapability {
+            supported: false,
+            reason: "it already has a Wi-Fi Direct link or stream with another PC".into(),
+            ..self.p2p_local_cap.clone()
+        };
+        own.config.p2p_active = false;
+        own.config.p2p_enabled = false;
+        own.cmd_tx = None;
+        own
     }
 
-    /// Two PCs that dial each other at the same moment both miss the call, so the one with the
-    /// higher id waits longer than one attempt of the other takes.
-    fn reconnect_delay(&self, backoff: Duration) -> Duration {
-        const ONE_ATTEMPT: Duration = Duration::from_secs(4);
-        match self.last_peer {
-            Some(last) if self.local_peer_id.as_bytes() > last.peer_id.as_bytes() => {
-                backoff + ONE_ATTEMPT
-            }
-            _ => backoff,
+    /// Takes the main place for `peer` when it is free.
+    fn claim_main(&mut self, peer: PeerId) -> bool {
+        let kept_for_another = self
+            .main_kept_for
+            .is_some_and(|(kept, until)| kept != peer && Instant::now() < until);
+        if self.connected_peer.is_some() || kept_for_another {
+            return false;
         }
+        self.connected_peer = Some(peer);
+        self.main_kept_for = None;
+        true
     }
 
-    /// After a disconnect by the user, on either PC: no reconnecting until someone asks for it.
-    fn stay_disconnected(&mut self) {
-        self.user_disconnected = true;
-        self.last_connected_addr = None;
-        self.last_peer = None;
-        self.resume_extend_peer = None;
+    fn is_connected_to(&self, peer: PeerId) -> bool {
+        self.connected_peers().iter().any(|p| p.peer_id == peer)
+    }
+
+    /// The main one first.
+    fn connected_peers(&self) -> Vec<ConnectedPeer> {
+        let mut peers: Vec<ConnectedPeer> = self.own_peer().into_iter().collect();
+        for other in &self.others {
+            let other = other.lock().expect("ipc snapshot mutex");
+            peers.extend(other.own_peer().map(|peer| ConnectedPeer {
+                main: false,
+                ..peer
+            }));
+        }
+        peers
+    }
+
+    fn own_peer(&self) -> Option<ConnectedPeer> {
+        let peer_id = self.connected_peer?;
+        Some(ConnectedPeer {
+            peer_id,
+            display_name: self
+                .connected_peer_name
+                .clone()
+                .unwrap_or_else(|| format!("peer-{}", peer_id.short_hex())),
+            edge: self.edge_of(peer_id).map(|(_, edge)| edge),
+            main: true,
+            controlled: self.active_peer.is_some(),
+        })
+    }
+
+    /// Monitor and edge of this PC where `peer` is.
+    fn edge_of(&self, peer: PeerId) -> Option<(String, ScreenEdge)> {
+        self.links
+            .iter()
+            .find(|l| l.source_peer == self.local_peer_id && l.target_peer == peer)
+            .map(|l| (l.source_monitor_id.clone(), l.source_edge))
+    }
+
+    /// The edge `peer` was at before. A PC that is new gets the edge picked last, unless another
+    /// PC is there.
+    fn edge_for_new_session(&self, peer: PeerId) -> Option<ScreenEdge> {
+        let free = |edge: &ScreenEdge| {
+            let others = self.connected_peers();
+            !others
+                .iter()
+                .any(|p| p.peer_id != peer && p.edge == Some(*edge))
+        };
+        self.peers
+            .edge(peer)
+            .or_else(|| self.preferred_edge.filter(free))
+    }
+
+    /// Commands to every session, the main one first.
+    fn all_sessions(&self) -> Vec<mpsc::Sender<DaemonCommand>> {
+        let others = self.others.iter().filter_map(|other| {
+            let other = other.lock().expect("ipc snapshot mutex");
+            other.cmd_tx.clone()
+        });
+        self.cmd_tx.clone().into_iter().chain(others).collect()
+    }
+
+    fn session_with(&self, peer: PeerId) -> Option<mpsc::Sender<DaemonCommand>> {
+        if self.connected_peer == Some(peer) {
+            return self.cmd_tx.clone();
+        }
+        self.others.iter().find_map(|other| {
+            let other = other.lock().expect("ipc snapshot mutex");
+            (other.connected_peer == Some(peer))
+                .then(|| other.cmd_tx.clone())
+                .flatten()
+        })
+    }
+
+    fn end_p2p(&mut self) {
+        self.config.p2p_active = false;
+        self.config.p2p_enabled = false;
+        self.p2p_connecting = false;
+        self.refresh_p2p_status();
     }
 
     fn refresh_p2p_status(&mut self) {
@@ -1081,7 +1213,7 @@ impl IpcSnapshotState {
     }
 }
 
-fn persist_state_prefs(state_ref: &Arc<Mutex<IpcSnapshotState>>) {
+fn persist_state_prefs(state_ref: &SharedState) {
     let (ephemeral, prefs) = {
         let guard = state_ref.lock().expect("ipc snapshot mutex");
         (
@@ -1096,7 +1228,8 @@ fn persist_state_prefs(state_ref: &Arc<Mutex<IpcSnapshotState>>) {
                 drag_to_stream_enabled: guard.config.drag_to_stream_enabled,
                 stream_quality_preset: guard.config.stream_quality_preset.clone(),
                 options: guard.config.options,
-                last_peer: guard.last_peer,
+                last_peer: None,
+                peers: guard.peers.clone(),
             },
         )
     };
@@ -1104,54 +1237,74 @@ fn persist_state_prefs(state_ref: &Arc<Mutex<IpcSnapshotState>>) {
 }
 
 fn collect_peer_summaries(state: &IpcSnapshotState, store: &dyn SecretStore) -> Vec<PeerSummary> {
-    let active = state.connected_peer;
+    let connected = state.connected_peers();
     let pinned = PinnedPeerStore::load_all(store).unwrap_or_default();
-    let mut peers: Vec<PeerSummary> = pinned
-        .into_iter()
-        .map(|p| {
-            let display_name = if active == Some(p.peer_id) {
-                state.connected_peer_name.clone().unwrap_or(p.display_name)
-            } else {
-                p.display_name
-            };
-            PeerSummary {
-                connected: active == Some(p.peer_id),
-                peer_id: p.peer_id,
-                display_name,
-            }
+    let mut peers: Vec<PeerSummary> = connected
+        .iter()
+        .map(|p| PeerSummary {
+            peer_id: p.peer_id,
+            display_name: p.display_name.clone(),
+            connected: true,
         })
         .collect();
-    if let Some(active_id) = active
-        && !peers.iter().any(|p| p.peer_id == active_id)
-    {
-        peers.push(PeerSummary {
-            peer_id: active_id,
-            display_name: state
-                .connected_peer_name
-                .clone()
-                .unwrap_or_else(|| format!("peer-{}", active_id.short_hex())),
-            connected: true,
-        });
-    }
+    peers.extend(
+        pinned
+            .into_iter()
+            .filter(|p| !connected.iter().any(|c| c.peer_id == p.peer_id))
+            .map(|p| PeerSummary {
+                peer_id: p.peer_id,
+                display_name: p.display_name,
+                connected: false,
+            }),
+    );
     peers
+}
+
+/// Sends a change of the settings to every session, and returns the settings after it.
+async fn tell_sessions(
+    state: &SharedState,
+    command: impl Fn(oneshot::Sender<DaemonConfigSummary>) -> DaemonCommand,
+) -> DaemonConfigSummary {
+    let sessions = state.lock().expect("ipc snapshot mutex").all_sessions();
+    for session in sessions {
+        let (reply, done) = oneshot::channel();
+        if session.send(command(reply)).await.is_ok() {
+            let _ = done.await;
+        }
+    }
+    state.lock().expect("ipc snapshot mutex").config.clone()
 }
 
 fn build_setup_state(state: &IpcSnapshotState, store: &dyn SecretStore) -> SetupStateSnapshot {
     let paired_peers = collect_peer_summaries(state, store);
-    let connected_peer = state.connected_peer.map(|id| PeerSummary {
-        peer_id: id,
-        display_name: state
-            .connected_peer_name
-            .clone()
-            .or_else(|| {
-                paired_peers
-                    .iter()
-                    .find(|p| p.peer_id == id)
-                    .map(|p| p.display_name.clone())
-            })
-            .unwrap_or_else(|| format!("peer-{}", id.short_hex())),
+    let connected_peers = state.connected_peers();
+    let connected_peer = connected_peers.first().map(|p| PeerSummary {
+        peer_id: p.peer_id,
+        display_name: p.display_name.clone(),
         connected: true,
     });
+    let connection_status = match connected_peers.as_slice() {
+        [] => state.connection_status.clone(),
+        [only] if only.main => state.connection_status.clone(),
+        several => {
+            let names: Vec<&str> = several.iter().map(|p| p.display_name.as_str()).collect();
+            format!("Connected to {}", names.join(", "))
+        }
+    };
+    let mut diagnostics = state.diagnostics.clone();
+    if let Some(peer) = connected_peers.iter().find(|p| p.controlled) {
+        diagnostics.input_state = format!("Controlling {}", peer.display_name);
+    }
+    let mut monitors = state.monitors.clone();
+    let mut links = state.links.clone();
+    let mut last_error = state.last_error.clone();
+    for other in &state.others {
+        let other = other.lock().expect("ipc snapshot mutex");
+        let theirs = |m: &&PeerMonitorItem| m.peer_id != state.local_peer_id;
+        monitors.extend(other.monitors.iter().filter(theirs).cloned());
+        links.extend(other.links.iter().cloned());
+        last_error = last_error.or_else(|| other.last_error.clone());
+    }
 
     SetupStateSnapshot {
         local_peer_id: state.local_peer_id,
@@ -1165,15 +1318,16 @@ fn build_setup_state(state: &IpcSnapshotState, store: &dyn SecretStore) -> Setup
         dpi_scaling_enabled: state.config.dpi_scaling_enabled,
         mouse_sensitivity_pct: state.config.mouse_sensitivity_pct,
         cursor_locked: state.config.cursor_locked,
-        connection_status: state.connection_status.clone(),
+        connection_status,
         connected_peer,
+        connected_peers,
         pending_pairing: state.pending_pairing.as_ref().map(|p| p.info.clone()),
         discovered_peers: state.discovered_peers.clone(),
         paired_peers,
-        monitors: state.monitors.clone(),
-        links: state.links.clone(),
-        last_error: state.last_error.clone(),
-        diagnostics: state.diagnostics.clone(),
+        monitors,
+        links,
+        last_error,
+        diagnostics,
         p2p_local_supported: state.p2p_local_cap.supported,
         p2p_remote_supported: state.p2p_remote_cap.as_ref().is_some_and(|c| c.supported),
         p2p_enabled: state.config.p2p_enabled,
@@ -1236,9 +1390,13 @@ fn spawn_local_ipc_server(
                                 Ok(IpcRequest::GetStatus) => {
                                     let resp = {
                                         let guard = state_ref.lock().expect("ipc snapshot mutex");
+                                        let peers = guard.connected_peers();
                                         IpcResponse::Status {
-                                            active_peer: guard.active_peer,
-                                            peer_count: usize::from(guard.connected_peer.is_some()),
+                                            active_peer: peers
+                                                .iter()
+                                                .find(|p| p.controlled)
+                                                .map(|p| p.peer_id),
+                                            peer_count: peers.len(),
                                             window_count: guard.windows.len(),
                                         }
                                     };
@@ -1262,26 +1420,30 @@ fn spawn_local_ipc_server(
                                         .await;
                                 }
                                 Ok(IpcRequest::ProbeLatency) => {
-                                    let cmd_tx = {
-                                        state_ref.lock().expect("ipc snapshot mutex").cmd_tx.clone()
-                                    };
-                                    let resp = if let Some(tx) = cmd_tx {
-                                        let _ = tx.send(DaemonCommand::ProbeLatency).await;
-                                        IpcResponse::Ok {
-                                            message: "Sent ping to peer.".into(),
-                                        }
-                                    } else {
+                                    let sessions = state_ref
+                                        .lock()
+                                        .expect("ipc snapshot mutex")
+                                        .all_sessions();
+                                    let resp = if sessions.is_empty() {
                                         IpcResponse::Error(
                                             "Connect to a PC first to test latency.".into(),
                                         )
+                                    } else {
+                                        IpcResponse::Ok {
+                                            message: "Sent ping to peer.".into(),
+                                        }
                                     };
+                                    for tx in sessions {
+                                        let _ = tx.send(DaemonCommand::ProbeLatency).await;
+                                    }
                                     let _ = conn.send(&resp).await;
                                 }
                                 Ok(IpcRequest::PanicReclaim) => {
-                                    let cmd_tx = {
-                                        state_ref.lock().expect("ipc snapshot mutex").cmd_tx.clone()
-                                    };
-                                    if let Some(tx) = cmd_tx {
+                                    let sessions = state_ref
+                                        .lock()
+                                        .expect("ipc snapshot mutex")
+                                        .all_sessions();
+                                    for tx in sessions {
                                         let _ = tx.send(DaemonCommand::PanicReclaim).await;
                                     }
                                     let _ = conn
@@ -1305,85 +1467,69 @@ fn spawn_local_ipc_server(
                                         .await;
                                 }
                                 Ok(IpcRequest::ConnectPeer { endpoint }) => {
-                                    let (default_port, active, standby_tx) = {
+                                    let (default_port, standby_tx) = {
                                         let mut guard =
                                             state_ref.lock().expect("ipc snapshot mutex");
                                         guard.last_error = None;
-                                        (
-                                            guard.config.listen_port,
-                                            guard.cmd_tx.is_some(),
-                                            guard.standby_tx.clone(),
-                                        )
+                                        (guard.config.listen_port, guard.standby_tx.clone())
                                     };
-                                    let resp = if active {
-                                        IpcResponse::Error(
-                                            "Already connected. Disconnect first.".into(),
-                                        )
-                                    } else {
-                                        match parse_peer_endpoint(&endpoint, default_port) {
-                                            Ok(addr) => {
-                                                if let Some(tx) = standby_tx {
-                                                    if tx
-                                                        .send(StandbyCommand::Connect(addr))
-                                                        .await
-                                                        .is_ok()
-                                                    {
-                                                        {
-                                                            let mut guard = state_ref
-                                                                .lock()
-                                                                .expect("ipc snapshot mutex");
-                                                            guard.connection_status =
-                                                                format!("Connecting to {addr}...");
-                                                        }
-                                                        IpcResponse::Ok {
-                                                            message: format!(
-                                                                "Connecting to {addr}..."
-                                                            ),
-                                                        }
-                                                    } else {
-                                                        IpcResponse::Error(
-                                                            "Daemon standby loop unavailable"
-                                                                .into(),
-                                                        )
-                                                    }
-                                                } else {
-                                                    IpcResponse::Error(
-                                                        "Connection initiation only available in standby mode"
-                                                            .into(),
-                                                    )
-                                                }
+                                    let resp = match parse_peer_endpoint(&endpoint, default_port) {
+                                        Ok(addr) => {
+                                            let refused = connect_refusal(
+                                                &state_ref.lock().expect("ipc snapshot mutex"),
+                                                addr,
+                                            );
+                                            if let Some(refused) = refused {
+                                                IpcResponse::Error(refused)
+                                            } else if let Some(tx) = standby_tx
+                                                && tx
+                                                    .send(StandbyCommand::Connect(addr))
+                                                    .await
+                                                    .is_ok()
+                                            {
+                                                let message = format!("Connecting to {addr}...");
+                                                state_ref
+                                                    .lock()
+                                                    .expect("ipc snapshot mutex")
+                                                    .connection_status = message.clone();
+                                                IpcResponse::Ok { message }
+                                            } else {
+                                                IpcResponse::Error(
+                                                    "This copy was started for one connection only."
+                                                        .into(),
+                                                )
                                             }
-                                            Err(msg) => IpcResponse::Error(msg),
                                         }
+                                        Err(msg) => IpcResponse::Error(msg),
                                     };
                                     let _ = conn.send(&resp).await;
                                 }
-                                Ok(IpcRequest::DisconnectPeer) => {
-                                    let cmd_tx = {
+                                Ok(IpcRequest::DisconnectPeer { peer_id }) => {
+                                    let sessions = {
                                         let mut guard =
                                             state_ref.lock().expect("ipc snapshot mutex");
-                                        guard.stay_disconnected();
-                                        if guard.cmd_tx.is_none() {
-                                            guard.connection_status =
-                                                "Ready. Pick a PC or accept a connection.".into();
+                                        if let Some(peer) = peer_id {
+                                            guard.peers.forget(peer);
+                                            guard.session_with(peer).into_iter().collect()
+                                        } else {
+                                            guard.peers.known.clear();
+                                            guard.all_sessions()
                                         }
-                                        guard.cmd_tx.clone()
                                     };
                                     persist_state_prefs(&state_ref);
-                                    if let Some(tx) = cmd_tx {
-                                        let _ = tx.send(DaemonCommand::Disconnect).await;
-                                        let _ = conn
-                                            .send(&IpcResponse::Ok {
-                                                message: "Disconnecting active session...".into(),
-                                            })
-                                            .await;
+                                    let message = if sessions.is_empty() {
+                                        "No active peer connection."
                                     } else {
-                                        let _ = conn
-                                            .send(&IpcResponse::Ok {
-                                                message: "No active peer connection.".into(),
-                                            })
-                                            .await;
+                                        "Disconnecting..."
+                                    };
+                                    for tx in sessions {
+                                        let _ = tx.send(DaemonCommand::Disconnect).await;
                                     }
+                                    let _ = conn
+                                        .send(&IpcResponse::Ok {
+                                            message: message.into(),
+                                        })
+                                        .await;
                                 }
                                 Ok(IpcRequest::RespondPairing { peer_id, approve }) => {
                                     let (decision_tx, matched) = {
@@ -1432,28 +1578,16 @@ fn spawn_local_ipc_server(
                                     }
                                 }
                                 Ok(IpcRequest::SetClipboardEnabled { enabled }) => {
-                                    let (cmd_tx, cfg) = {
+                                    {
                                         let mut guard =
                                             state_ref.lock().expect("ipc snapshot mutex");
                                         guard.config.clipboard_enabled = enabled;
-                                        (guard.cmd_tx.clone(), guard.config.clone())
-                                    };
-                                    persist_state_prefs(&state_ref);
-                                    if let Some(tx) = cmd_tx {
-                                        let (reply_tx, reply_rx) = oneshot::channel();
-                                        if tx
-                                            .send(DaemonCommand::SetClipboardEnabled {
-                                                enabled,
-                                                reply: reply_tx,
-                                            })
-                                            .await
-                                            .is_ok()
-                                            && let Ok(updated) = reply_rx.await
-                                        {
-                                            let _ = conn.send(&IpcResponse::Config(updated)).await;
-                                            continue;
-                                        }
                                     }
+                                    persist_state_prefs(&state_ref);
+                                    let cfg = tell_sessions(&state_ref, |reply| {
+                                        DaemonCommand::SetClipboardEnabled { enabled, reply }
+                                    })
+                                    .await;
                                     let _ = conn.send(&IpcResponse::Config(cfg)).await;
                                 }
                                 Ok(IpcRequest::SetOptions(options)) => {
@@ -1467,23 +1601,16 @@ fn spawn_local_ipc_server(
                                             .await;
                                         continue;
                                     }
-                                    let (cmd_tx, cfg) = {
+                                    {
                                         let mut guard =
                                             state_ref.lock().expect("ipc snapshot mutex");
                                         guard.config.options = options;
-                                        (guard.cmd_tx.clone(), guard.config.clone())
-                                    };
-                                    persist_state_prefs(&state_ref);
-                                    if let Some(tx) = cmd_tx {
-                                        let (reply, done) = oneshot::channel();
-                                        let cmd = DaemonCommand::SetOptions { options, reply };
-                                        if tx.send(cmd).await.is_ok()
-                                            && let Ok(updated) = done.await
-                                        {
-                                            let _ = conn.send(&IpcResponse::Config(updated)).await;
-                                            continue;
-                                        }
                                     }
+                                    persist_state_prefs(&state_ref);
+                                    let cfg = tell_sessions(&state_ref, |reply| {
+                                        DaemonCommand::SetOptions { options, reply }
+                                    })
+                                    .await;
                                     let _ = conn.send(&IpcResponse::Config(cfg)).await;
                                 }
                                 Ok(IpcRequest::SetUnifiedAltTab { enabled }) => {
@@ -1515,55 +1642,34 @@ fn spawn_local_ipc_server(
                                     dpi_scaling_enabled,
                                     sensitivity_pct,
                                 }) => {
-                                    let clamped = sensitivity_pct.clamp(25, 400);
-                                    let (cmd_tx, cfg) = {
+                                    let sensitivity_pct = sensitivity_pct.clamp(25, 400);
+                                    {
                                         let mut guard =
                                             state_ref.lock().expect("ipc snapshot mutex");
                                         guard.config.dpi_scaling_enabled = dpi_scaling_enabled;
-                                        guard.config.mouse_sensitivity_pct = clamped;
-                                        (guard.cmd_tx.clone(), guard.config.clone())
-                                    };
-                                    persist_state_prefs(&state_ref);
-                                    if let Some(tx) = cmd_tx {
-                                        let (reply_tx, reply_rx) = oneshot::channel();
-                                        if tx
-                                            .send(DaemonCommand::SetMouseScale {
-                                                dpi_scaling_enabled,
-                                                sensitivity_pct: clamped,
-                                                reply: reply_tx,
-                                            })
-                                            .await
-                                            .is_ok()
-                                            && let Ok(updated) = reply_rx.await
-                                        {
-                                            let _ = conn.send(&IpcResponse::Config(updated)).await;
-                                            continue;
-                                        }
+                                        guard.config.mouse_sensitivity_pct = sensitivity_pct;
                                     }
+                                    persist_state_prefs(&state_ref);
+                                    let cfg = tell_sessions(&state_ref, |reply| {
+                                        DaemonCommand::SetMouseScale {
+                                            dpi_scaling_enabled,
+                                            sensitivity_pct,
+                                            reply,
+                                        }
+                                    })
+                                    .await;
                                     let _ = conn.send(&IpcResponse::Config(cfg)).await;
                                 }
                                 Ok(IpcRequest::SetCursorLocked { locked }) => {
-                                    let (cmd_tx, cfg) = {
+                                    {
                                         let mut guard =
                                             state_ref.lock().expect("ipc snapshot mutex");
                                         guard.config.cursor_locked = locked;
-                                        (guard.cmd_tx.clone(), guard.config.clone())
-                                    };
-                                    if let Some(tx) = cmd_tx {
-                                        let (reply_tx, reply_rx) = oneshot::channel();
-                                        if tx
-                                            .send(DaemonCommand::SetCursorLocked {
-                                                locked,
-                                                reply: reply_tx,
-                                            })
-                                            .await
-                                            .is_ok()
-                                            && let Ok(updated) = reply_rx.await
-                                        {
-                                            let _ = conn.send(&IpcResponse::Config(updated)).await;
-                                            continue;
-                                        }
                                     }
+                                    let cfg = tell_sessions(&state_ref, |reply| {
+                                        DaemonCommand::SetCursorLocked { locked, reply }
+                                    })
+                                    .await;
                                     let _ = conn.send(&IpcResponse::Config(cfg)).await;
                                 }
                                 Ok(IpcRequest::SetDirectP2p { enabled }) => {
@@ -2063,12 +2169,18 @@ fn spawn_local_ipc_server(
                                     let _ = conn.send(&IpcResponse::Peers(peers)).await;
                                 }
                                 Ok(IpcRequest::ListMonitors) => {
-                                    let (monitors, links) = {
+                                    let snapshot = {
                                         let guard = state_ref.lock().expect("ipc snapshot mutex");
-                                        (guard.monitors.clone(), guard.links.clone())
+                                        let store_guard =
+                                            store_ref.lock().expect("secret store mutex");
+                                        build_setup_state(&guard, store_guard.as_ref())
                                     };
-                                    let _ =
-                                        conn.send(&IpcResponse::Monitors { monitors, links }).await;
+                                    let _ = conn
+                                        .send(&IpcResponse::Monitors {
+                                            monitors: snapshot.monitors,
+                                            links: snapshot.links,
+                                        })
+                                        .await;
                                 }
                                 Ok(IpcRequest::SetMonitorLink {
                                     source_peer,
@@ -2084,29 +2196,25 @@ fn spawn_local_ipc_server(
                                         target_peer,
                                         target_monitor_id,
                                     };
-                                    let cmd_tx = {
+                                    let session = {
                                         let mut guard =
                                             state_ref.lock().expect("ipc snapshot mutex");
-                                        guard.preferred_edge = Some(link.source_edge);
-                                        guard.links.retain(|existing| {
-                                            !(existing.source_peer == link.source_peer
-                                                && existing.source_monitor_id
-                                                    == link.source_monitor_id
-                                                && existing.source_edge == link.source_edge)
-                                        });
-                                        guard.links.push(link.clone());
-                                        guard.cmd_tx.clone()
+                                        let (peer, edge) = if source_peer == guard.local_peer_id {
+                                            (target_peer, source_edge)
+                                        } else {
+                                            (source_peer, source_edge.opposite())
+                                        };
+                                        guard.preferred_edge = Some(edge);
+                                        guard.peers.set_edge(peer, edge);
+                                        guard.session_with(peer)
                                     };
                                     persist_state_prefs(&state_ref);
-                                    if let Some(tx) = cmd_tx {
-                                        let (reply_tx, reply_rx) = oneshot::channel();
+                                    if let Some(tx) = session {
+                                        let (reply, done) = oneshot::channel();
                                         let _ = tx
-                                            .send(DaemonCommand::SetMonitorLink {
-                                                link,
-                                                reply: reply_tx,
-                                            })
+                                            .send(DaemonCommand::SetMonitorLink { link, reply })
                                             .await;
-                                        let _ = reply_rx.await;
+                                        let _ = done.await;
                                     }
                                     let _ = conn
                                         .send(&IpcResponse::Ok {
@@ -2150,9 +2258,7 @@ fn spawn_local_ipc_server(
                                         .then(|| {
                                             let guard =
                                                 state_ref.lock().expect("ipc snapshot mutex");
-                                            (guard.connected_peer == Some(peer_id))
-                                                .then(|| guard.cmd_tx.clone())
-                                                .flatten()
+                                            guard.session_with(peer_id)
                                         })
                                         .flatten();
                                     if let Some(tx) = active_tx {
@@ -2162,7 +2268,7 @@ fn spawn_local_ipc_server(
                                         Ok(true) => {
                                             let mut guard =
                                                 state_ref.lock().expect("ipc snapshot mutex");
-                                            guard.stay_disconnected();
+                                            guard.peers.forget(peer_id);
                                             IpcResponse::Ok {
                                                 message: format!(
                                                     "unpaired peer {}",
@@ -2313,15 +2419,15 @@ async fn async_main(args: DaemonArgs, shutdown_flag: Arc<AtomicBool>, shutdown: 
         local_p2p_cap,
         local_stream_cap,
     );
-    if let Some(last) = prefs.last_peer {
-        let paired = {
-            let guard = store.lock().expect("secret store mutex");
-            PinnedPeerStore::is_pinned(guard.as_ref(), &last.peer_id).unwrap_or(false)
-        };
-        if paired {
-            initial_state.last_peer = Some(last);
-            initial_state.last_connected_addr = prefs.options.connect_on_start.then_some(last.addr);
-        }
+    initial_state.peers = prefs.peers;
+    if prefs.options.connect_on_start {
+        let guard = store.lock().expect("secret store mutex");
+        initial_state
+            .peers
+            .known
+            .retain(|p| PinnedPeerStore::is_pinned(guard.as_ref(), &p.peer_id).unwrap_or(false));
+    } else {
+        initial_state.peers.known.clear();
     }
     if let Ok(local_mons) =
         create_platform_window_mgr(local_peer_id, &args.display_name).list_monitors()
@@ -2414,17 +2520,160 @@ async fn async_main(args: DaemonArgs, shutdown_flag: Arc<AtomicBool>, shutdown: 
         ..HybridConfig::default()
     };
 
-    let p2p_mgr = Arc::new(DirectP2pManager::new());
-    let file_links = FileLinks::default();
+    let app = Arc::new(App {
+        local_peer_id,
+        keypair: identity.keypair,
+        args,
+        config,
+        state: ipc_state,
+        store,
+        overlay_tx,
+        p2p_mgr: DirectP2pManager::new().into(),
+        file_links: FileLinks::default(),
+        input: InputHub::new(create_platform_capture),
+        window_changes: WindowChanges::default(),
+        shutdown_flag,
+        shutdown,
+    });
 
-    if let Some(target_addr) = args.connect {
-        let udp_bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
-        let store_clone = Arc::clone(&store);
+    if let Some(target_addr) = app.args.connect {
+        app.connect_once(target_addr).await;
+    } else {
+        app.serve_peers().await;
+    }
+
+    app.p2p_mgr.stop().await;
+    let _ = discovery.stop();
+}
+
+/// What all sessions share.
+struct App {
+    local_peer_id: PeerId,
+    keypair: StaticKeypair,
+    args: DaemonArgs,
+    config: HybridConfig,
+    /// Of the main session. See [`IpcSnapshotState::others`].
+    state: SharedState,
+    store: Arc<Mutex<Box<dyn SecretStore>>>,
+    overlay_tx: flume::Sender<OverlayIpcEvent>,
+    p2p_mgr: Arc<DirectP2pManager>,
+    file_links: FileLinks,
+    input: InputHub,
+    window_changes: WindowChanges,
+    shutdown_flag: Arc<AtomicBool>,
+    shutdown: Arc<Notify>,
+}
+
+/// Tells every session when windows on this PC change. A process can only have one watcher, so it
+/// starts with the first session and stays.
+#[derive(Default)]
+struct WindowChanges {
+    sessions: Arc<Mutex<Vec<flume::Sender<()>>>>,
+    #[cfg(target_os = "windows")]
+    watcher: Mutex<Option<kvm_window_mgr::windows::WindowsWindowWatcher>>,
+}
+
+impl WindowChanges {
+    fn subscribe(&self) -> flume::Receiver<()> {
+        // One waiting note is enough, it means "look again".
+        let (tx, rx) = flume::bounded(1);
+        self.sessions
+            .lock()
+            .expect("window changes poisoned")
+            .push(tx);
+        #[cfg(target_os = "windows")]
+        {
+            let mut watcher = self.watcher.lock().expect("window changes poisoned");
+            if watcher.is_none()
+                && let Ok((started, events)) =
+                    kvm_window_mgr::windows::WindowsWindowWatcher::start()
+            {
+                *watcher = Some(started);
+                let sessions = Arc::clone(&self.sessions);
+                std::thread::spawn(move || {
+                    while events.recv().is_ok() {
+                        sessions
+                            .lock()
+                            .expect("window changes poisoned")
+                            .retain(|tx| {
+                                !matches!(
+                                    tx.try_send(()),
+                                    Err(flume::TrySendError::Disconnected(()))
+                                )
+                            });
+                    }
+                });
+            }
+        }
+        rx
+    }
+}
+
+/// A session that is ready, and the address if this PC dialed it.
+type NewSession = (HybridSession, Option<SocketAddr>);
+
+enum PeerEvent {
+    Connected(NewSession),
+    /// A reconnect attempt is over.
+    Dialed(PeerId, Option<NewSession>),
+    Ended(PeerId),
+}
+
+/// A PC with a running session.
+struct LivePeer {
+    /// Takes the session that replaces the running one.
+    next: flume::Sender<NewSession>,
+    /// The other end, for what comes in while the session ends.
+    left: flume::Receiver<NewSession>,
+    dialed_by: PeerId,
+    since: Instant,
+}
+
+/// Attempts to connect to a PC again.
+struct Reconnect {
+    attempt: u32,
+    backoff: Duration,
+    /// `None` while an attempt is running.
+    next_at: Option<Instant>,
+}
+
+const ANY_UDP_PORT: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
+const READY: &str = "Ready. Pick a PC or accept a connection.";
+
+/// Why connecting to `addr` as well makes no sense.
+fn connect_refusal(state: &IpcSnapshotState, addr: SocketAddr) -> Option<String> {
+    if state.connected_peers().len() >= MAX_PEERS {
+        return Some(format!(
+            "Already connected to {MAX_PEERS} PCs. Disconnect one first."
+        ));
+    }
+    let known = |p: &&LastPeer| p.addr.ip() == addr.ip() && state.is_connected_to(p.peer_id);
+    (state.peers.known.iter().any(|p| known(&p))).then(|| "Already connected to that PC.".into())
+}
+
+impl App {
+    fn lock(&self) -> std::sync::MutexGuard<'_, IpcSnapshotState> {
+        self.state.lock().expect("ipc snapshot mutex")
+    }
+
+    fn stopping(&self) -> bool {
+        self.shutdown_flag.load(Ordering::Acquire)
+    }
+
+    fn is_paired(&self, peer: PeerId) -> bool {
+        let store = self.store.lock().expect("secret store mutex");
+        PinnedPeerStore::is_pinned(store.as_ref(), &peer).unwrap_or(false)
+    }
+
+    /// `--connect`: one session with one PC, then the end.
+    async fn connect_once(self: &Arc<Self>, target_addr: SocketAddr) {
+        let store = Arc::clone(&self.store);
+        let pair = self.args.pair;
         let policy = PeerAuthPolicy::TofuPairing(Arc::new(move |local_pub, remote_pub| {
             let code = TofuVerificationCode::derive(local_pub, remote_pub);
             tracing::info!(tofu_code = %code, "TOFU verification code for peer");
-            if args.pair {
-                let mut guard = store_clone.lock().expect("secret store mutex");
+            if pair {
+                let mut guard = store.lock().expect("secret store mutex");
                 let _ = PinnedPeerStore::pin_peer(
                     guard.as_mut(),
                     PinnedPeer {
@@ -2432,547 +2681,538 @@ async fn async_main(args: DaemonArgs, shutdown_flag: Arc<AtomicBool>, shutdown: 
                         display_name: target_addr.to_string(),
                     },
                 );
-                true
-            } else {
-                false
             }
+            pair
         }));
-        match HybridSession::connect_pairing(
-            target_addr,
-            udp_bind,
-            &identity.keypair,
-            &args.display_name,
-            policy,
-            config,
-        )
-        .await
-        {
+        match self.dial(target_addr, policy).await {
             Ok(session) => {
-                let _ = run_active_session(
-                    session,
-                    local_peer_id,
-                    &args,
-                    config,
-                    None,
-                    &overlay_tx,
-                    &ipc_state,
-                    &store,
-                    &p2p_mgr,
-                    &file_links,
-                    &shutdown_flag,
-                    &shutdown,
-                )
-                .await;
-                p2p_mgr.stop().await;
+                let (_next, replaced) = flume::unbounded();
+                run_active_session((session, Some(target_addr)), self, None, &replaced).await;
             }
             Err(err) => {
                 tracing::error!(%err, %target_addr, "failed connecting to peer");
-                if let Ok(mut guard) = ipc_state.lock() {
-                    guard.last_error = Some(format!("Connect to {target_addr} failed: {err}"));
-                }
+                self.lock().last_error = Some(format!("Connect to {target_addr} failed: {err}"));
             }
         }
-    } else {
-        let tcp_bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), args.listen_port);
-        let udp_bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), args.udp_port);
+    }
+
+    async fn dial(
+        &self,
+        addr: SocketAddr,
+        policy: PeerAuthPolicy,
+    ) -> Result<HybridSession, TransportError> {
+        HybridSession::connect_pairing(
+            addr,
+            ANY_UDP_PORT,
+            &self.keypair,
+            &self.args.display_name,
+            policy,
+            self.config,
+        )
+        .await
+    }
+
+    /// Accepts and makes connections until the app ends, with one session per PC.
+    async fn serve_peers(self: &Arc<Self>) {
+        // From outside, a test would make Windows ask about its firewall.
+        let ip = if cfg!(test) {
+            Ipv4Addr::LOCALHOST
+        } else {
+            Ipv4Addr::UNSPECIFIED
+        };
+        let any = |port| SocketAddr::new(IpAddr::V4(ip), port);
         let listener = match HybridListener::bind(
-            tcp_bind,
-            udp_bind,
-            identity.keypair.clone(),
-            &args.display_name,
-            config,
+            any(self.args.listen_port),
+            any(self.args.udp_port),
+            self.keypair.clone(),
+            &self.args.display_name,
+            self.config,
         )
         .await
         {
-            Ok(l) => l,
+            Ok(l) => Arc::new(l),
             Err(err) => {
-                tracing::error!(%err, port = args.listen_port, "failed to bind HybridListener");
-                if let Ok(mut guard) = ipc_state.lock() {
+                tracing::error!(%err, port = self.args.listen_port, "failed to bind HybridListener");
+                {
+                    let mut guard = self.lock();
                     guard.last_error = Some(format!(
                         "Failed to bind TCP {} / UDP {}: {err}",
-                        args.listen_port, args.udp_port
+                        self.args.listen_port, self.args.udp_port
                     ));
                     guard.connection_status =
                         "Port is busy. Another copy of Yest KVM may already be running.".into();
                 }
-                if !shutdown_flag.load(Ordering::Acquire) {
-                    shutdown.notified().await;
+                if !self.stopping() {
+                    self.shutdown.notified().await;
                 }
-                let _ = discovery.stop();
                 return;
             }
         };
 
         let (standby_tx, mut standby_rx) = mpsc::channel::<StandbyCommand>(16);
         {
-            let mut guard = ipc_state.lock().expect("ipc snapshot mutex");
+            let mut guard = self.lock();
             guard.standby_tx = Some(standby_tx);
-            guard.connection_status = "Ready. Pick a PC or accept a connection.".into();
+            guard.connection_status = READY.into();
         }
+        let (events, mut happened) = mpsc::channel::<PeerEvent>(16);
+        let accepting =
+            tokio::spawn(Arc::clone(self).accept_peers(listener.clone(), events.clone()));
+        let video = listener
+            .local_tcp_addr()
+            .ok()
+            .map(|a| (listener.video_broker(), a.port()));
 
-        let mut reconnect_backoff = Duration::from_secs(2);
-        let mut next_reconnect_at: Option<tokio::time::Instant> = None;
-        let mut attempt = 0;
-
-        loop {
-            if shutdown_flag.load(Ordering::Acquire) {
-                break;
+        let mut live: HashMap<PeerId, LivePeer> = HashMap::new();
+        let mut reconnects: HashMap<PeerId, Reconnect> = HashMap::new();
+        let mut reconnect_tick = tokio::time::interval(Duration::from_millis(250));
+        while !self.stopping() {
+            tokio::select! {
+                () = self.shutdown.notified() => {}
+                Some(event) = happened.recv() => match event {
+                    PeerEvent::Connected(new) => {
+                        self.take_session(new, &mut live, &video, &events);
+                    }
+                    PeerEvent::Dialed(peer, new) => {
+                        // The user may have clicked Disconnect during the attempt.
+                        if let Some(new) = new.filter(|_| self.lock().peers.wants(peer)) {
+                            reconnects.remove(&peer);
+                            self.take_session(new, &mut live, &video, &events);
+                        } else if let Some(reconnect) = reconnects.get_mut(&peer) {
+                            reconnect.attempt += 1;
+                            reconnect.backoff =
+                                (reconnect.backoff * 2).min(Duration::from_secs(15));
+                            reconnect.next_at = Some(Instant::now() + reconnect.backoff);
+                        }
+                    }
+                    PeerEvent::Ended(peer) => {
+                        reconnects.remove(&peer);
+                        if let Some(ended) = live.remove(&peer)
+                            && let Ok(new) = ended.left.try_recv()
+                        {
+                            self.take_session(new, &mut live, &video, &events);
+                        }
+                    }
+                },
+                Some(StandbyCommand::Connect(addr)) = standby_rx.recv() => {
+                    let (app, events) = (Arc::clone(self), events.clone());
+                    tokio::spawn(async move {
+                        if let Some(session) = app.connect_for_user(addr).await {
+                            let _ = events.send(PeerEvent::Connected((session, Some(addr)))).await;
+                        }
+                    });
+                }
+                _ = reconnect_tick.tick() => {
+                    self.reconnect_lost_peers(&live, &mut reconnects, &events);
+                }
             }
-            let wanted_peer = |attempt| {
-                ipc_state
-                    .lock()
-                    .expect("ipc snapshot mutex")
-                    .reconnect_target(attempt)
-            };
-            let reconnect_target = wanted_peer(attempt);
-            if let Some(addr) = reconnect_target {
-                if next_reconnect_at.is_none() {
-                    let mut guard = ipc_state.lock().expect("ipc snapshot mutex");
-                    let delay = guard.reconnect_delay(reconnect_backoff);
-                    next_reconnect_at = Some(tokio::time::Instant::now() + delay);
-                    guard.connection_status =
-                        format!("Reconnecting to {addr} in {}s...", delay.as_secs());
-                }
-            } else {
-                next_reconnect_at = None;
-                reconnect_backoff = Duration::from_secs(2);
-                attempt = 0;
-            }
-
-            let session_opt = {
-                let store_acc = Arc::clone(&store);
-                let ipc_acc = Arc::clone(&ipc_state);
-                let auto_pair = args.pair;
-                let responder_policy = PeerAuthPolicy::TofuPairing(Arc::new(
-                    move |local_pub, remote_pub| {
-                        let remote_id = PeerId::from_bytes(*remote_pub);
-                        {
-                            let guard = store_acc.lock().expect("secret store mutex");
-                            if PinnedPeerStore::is_pinned(guard.as_ref(), &remote_id)
-                                .unwrap_or(false)
-                            {
-                                return true;
-                            }
-                        }
-                        let code = TofuVerificationCode::derive(local_pub, remote_pub).to_string();
-                        tracing::info!(tofu_code = %code, peer = %remote_id.short_hex(), "incoming TOFU pairing request");
-                        if auto_pair {
-                            return true;
-                        }
-
-                        let (decision_tx, decision_rx) = flume::bounded::<bool>(1);
-                        {
-                            let mut guard = ipc_acc.lock().expect("ipc snapshot mutex");
-                            guard.last_error = None;
-                            guard.connection_status =
-                                format!("Incoming pairing approval needed ({code})");
-                            guard.pending_pairing = Some(PendingPairingState {
-                                info: PendingPairingInfo {
-                                    peer_id: remote_id,
-                                    display_name: format!("PC {}", remote_id.short_hex()),
-                                    tofu_code: code.clone(),
-                                    incoming: true,
-                                },
-                                decision_tx: Some(decision_tx),
-                            });
-                        }
-
-                        let approved = tokio::task::block_in_place(|| {
-                            decision_rx
-                                .recv_timeout(Duration::from_secs(60))
-                                .unwrap_or(false)
-                        });
-                        {
-                            let mut guard = ipc_acc.lock().expect("ipc snapshot mutex");
-                            guard.pending_pairing = None;
-                            if !approved {
-                                guard.last_error =
-                                    Some("Incoming pairing rejected or timed out.".into());
-                            }
-                        }
-                        approved
-                    },
-                ));
-
-                tokio::select! {
-                    () = shutdown.notified() => None,
-                    () = async {
-                        match next_reconnect_at {
-                            Some(deadline) => tokio::time::sleep_until(deadline).await,
-                            None => std::future::pending::<()>().await,
-                        }
-                    } => {
-                        next_reconnect_at = None;
-                        // The user may have clicked Disconnect during the countdown or the attempt.
-                        if let Some(target_addr) = wanted_peer(attempt) {
-                            let udp_bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
-                            let store_reconn = Arc::clone(&store);
-                            let policy = PeerAuthPolicy::TofuPairing(Arc::new(move |_, remote_pub| {
-                                let remote_id = PeerId::from_bytes(*remote_pub);
-                                let guard = store_reconn.lock().expect("secret store mutex");
-                                PinnedPeerStore::is_pinned(guard.as_ref(), &remote_id).unwrap_or(false)
-                            }));
-                            match tokio::time::timeout(
-                                Duration::from_secs(3),
-                                HybridSession::connect_pairing(
-                                    target_addr,
-                                    udp_bind,
-                                    &identity.keypair,
-                                    &args.display_name,
-                                    policy,
-                                    config,
-                                ),
-                            )
-                            .await
-                            {
-                                Ok(Ok(sess)) => {
-                                    reconnect_backoff = Duration::from_secs(2);
-                                    let still_wanted = wanted_peer(attempt).is_some();
-                                    attempt = 0;
-                                    still_wanted.then_some(sess)
-                                }
-                                Ok(Err(_)) | Err(_) => {
-                                    reconnect_backoff =
-                                        (reconnect_backoff * 2).min(Duration::from_secs(15));
-                                    attempt += 1;
-                                    None
-                                }
-                            }
-                        } else {
-                            None
-                        }
-                    }
-                    accept_res = listener.accept(responder_policy) => {
-                        match accept_res {
-                            Ok(sess) => {
-                                reconnect_backoff = Duration::from_secs(2);
-                                next_reconnect_at = None;
-                                Some(sess)
-                            }
-                            Err(err) => {
-                                tracing::warn!(%err, "incoming connection failed");
-                                let mut guard = ipc_state.lock().expect("ipc snapshot mutex");
-                                guard.pending_pairing = None;
-                                guard.last_error = Some(format!("Incoming connection failed: {err}"));
-                                guard.connection_status =
-                                    "Ready. Waiting for a PC to connect.".into();
-                                None
-                            }
-                        }
-                    }
-                    Some(cmd) = standby_rx.recv() => {
-                        next_reconnect_at = None;
-                        reconnect_backoff = Duration::from_secs(2);
-                        match cmd {
-                            StandbyCommand::Connect(target_addr) => {
-                                let udp_bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
-                                let ipc_init = Arc::clone(&ipc_state);
-                                let store_init = Arc::clone(&store);
-                                {
-                                    let mut guard = ipc_init.lock().expect("ipc snapshot mutex");
-                                    guard.user_disconnected = false;
-                                }
-                                let policy = PeerAuthPolicy::TofuPairing(Arc::new(move |local_pub, remote_pub| {
-                                    let remote_id = PeerId::from_bytes(*remote_pub);
-                                    let already_pinned = {
-                                        let guard = store_init.lock().expect("secret store mutex");
-                                        PinnedPeerStore::is_pinned(guard.as_ref(), &remote_id).unwrap_or(false)
-                                    };
-                                    let code = TofuVerificationCode::derive(local_pub, remote_pub).to_string();
-                                    let mut guard = ipc_init.lock().expect("ipc snapshot mutex");
-                                    if already_pinned {
-                                        guard.connection_status =
-                                            format!("Reconnecting to pinned peer {}...", remote_id.short_hex());
-                                    } else {
-                                        guard.connection_status =
-                                            format!("Verify code {code} on {target_addr}...");
-                                        guard.pending_pairing = Some(PendingPairingState {
-                                            info: PendingPairingInfo {
-                                                peer_id: remote_id,
-                                                display_name: target_addr.to_string(),
-                                                tofu_code: code,
-                                                incoming: false,
-                                            },
-                                            decision_tx: None,
-                                        });
-                                    }
-                                    true
-                                }));
-
-                                let connect_res = tokio::time::timeout(
-                                    Duration::from_secs(65),
-                                    HybridSession::connect_pairing(
-                                        target_addr,
-                                        udp_bind,
-                                        &identity.keypair,
-                                        &args.display_name,
-                                        policy,
-                                        config,
-                                    ),
-                                )
-                                .await;
-
-                                match connect_res {
-                                    Ok(Ok(sess)) => {
-                                        let mut guard = ipc_state.lock().expect("ipc snapshot mutex");
-                                        guard.last_connected_addr = Some(target_addr);
-                                        guard.user_disconnected = false;
-                                        Some(sess)
-                                    }
-                                    Ok(Err(err)) => {
-                                        let mut guard = ipc_state.lock().expect("ipc snapshot mutex");
-                                        guard.pending_pairing = None;
-                                        guard.last_error = Some(format!("Connect to {target_addr} failed: {err}"));
-                                        guard.connection_status =
-                                            "Ready. Connection or pairing was rejected.".into();
-                                        None
-                                    }
-                                    Err(_) => {
-                                        let mut guard = ipc_state.lock().expect("ipc snapshot mutex");
-                                        guard.pending_pairing = None;
-                                        guard.last_error = Some(format!("Timed out waiting for {target_addr}"));
-                                        guard.connection_status =
-                                            "Ready. Connection timed out.".into();
-                                        None
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            };
-
-            if shutdown_flag.load(Ordering::Acquire) {
-                break;
-            }
-
-            let mut current_session = session_opt;
-            while let Some(session) = current_session.take() {
-                let remote_static_pub = *session.peer_id().as_bytes();
-                let exit = run_active_session(
-                    session,
-                    local_peer_id,
-                    &args,
-                    config,
-                    Some(&listener),
-                    &overlay_tx,
-                    &ipc_state,
-                    &store,
-                    &p2p_mgr,
-                    &file_links,
-                    &shutdown_flag,
-                    &shutdown,
-                )
-                .await;
-
-                if shutdown_flag.load(Ordering::Acquire) {
-                    p2p_mgr.stop().await;
-                    break;
-                }
-
-                match exit {
-                    SessionExitReason::SwitchToDirectP2p {
-                        local_ip,
-                        remote_addr,
-                        is_client,
-                    } => {
-                        {
-                            let mut guard = ipc_state.lock().expect("ipc snapshot mutex");
-                            guard.connection_status =
-                                format!("Switching transport to Wi-Fi Direct ({remote_addr})...");
-                            guard.p2p_connecting = true;
-                            guard.refresh_p2p_status();
-                        }
-                        let next_res: Result<HybridSession, String> = if is_client {
-                            let udp_bind = SocketAddr::new(IpAddr::V4(local_ip), 0);
-                            let deadline = Instant::now() + Duration::from_secs(12);
-                            loop {
-                                let last_err = match tokio::time::timeout(
-                                    Duration::from_secs(3),
-                                    HybridSession::connect_pinned_bound(
-                                        Some(IpAddr::V4(local_ip)),
-                                        remote_addr,
-                                        udp_bind,
-                                        &identity.keypair,
-                                        &remote_static_pub,
-                                        &args.display_name,
-                                        config,
-                                    ),
-                                )
-                                .await
-                                {
-                                    Ok(Ok(sess)) => break Ok(sess),
-                                    Ok(Err(err)) => {
-                                        tracing::debug!(
-                                            %err,
-                                            %remote_addr,
-                                            "Direct P2P socket connect retry pending"
-                                        );
-                                        err.to_string()
-                                    }
-                                    Err(_) => {
-                                        tracing::debug!(
-                                            %remote_addr,
-                                            "Direct P2P socket attempt timed out; retrying"
-                                        );
-                                        "Direct P2P socket attempt timed out".to_string()
-                                    }
-                                };
-                                if Instant::now() >= deadline
-                                    || shutdown_flag.load(Ordering::Acquire)
-                                {
-                                    break Err(last_err);
-                                }
-                                tokio::time::sleep(Duration::from_millis(300)).await;
-                            }
-                        } else {
-                            let store_chk = Arc::clone(&store);
-                            let pinned_policy = PeerAuthPolicy::PinnedOnly(Arc::new(move |id| {
-                                PinnedPeerStore::is_pinned(
-                                    store_chk.lock().expect("secret store mutex").as_ref(),
-                                    id,
-                                )
-                                .unwrap_or(false)
-                            }));
-                            match tokio::time::timeout(
-                                Duration::from_secs(14),
-                                listener.accept(pinned_policy),
-                            )
-                            .await
-                            {
-                                Ok(Ok(sess)) => Ok(sess),
-                                Ok(Err(err)) => Err(err.to_string()),
-                                Err(_) => {
-                                    Err("Timed out waiting for peer on Wi-Fi Direct listener"
-                                        .into())
-                                }
-                            }
-                        };
-                        match next_res {
-                            Ok(next_sess) => {
-                                tracing::info!(
-                                    %remote_addr,
-                                    is_client,
-                                    "Direct P2P socket handoff succeeded"
-                                );
-                                current_session = Some(next_sess);
-                                continue;
-                            }
-                            Err(err) => {
-                                tracing::warn!(%err, "Direct P2P socket handoff failed; restoring LAN");
-                            }
-                        }
-
-                        p2p_mgr.stop().await;
-                        let lan_fallback = {
-                            let mut guard = ipc_state.lock().expect("ipc snapshot mutex");
-                            guard.config.p2p_active = false;
-                            guard.config.p2p_enabled = false;
-                            guard.p2p_connecting = false;
-                            guard.last_error = Some(
-                                "Wi-Fi Direct failed or was blocked. Switched back to LAN.".into(),
-                            );
-                            if let Some(lan) = guard.saved_lan_addr {
-                                guard.last_connected_addr = Some(lan);
-                            }
-                            guard.refresh_p2p_status();
-                            guard.saved_lan_addr
-                        };
-                        if is_client
-                            && let Some(lan) = lan_fallback
-                            && let Ok(Ok(lan_sess)) = tokio::time::timeout(
-                                Duration::from_secs(5),
-                                HybridSession::connect_pinned(
-                                    lan,
-                                    SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
-                                    &identity.keypair,
-                                    &remote_static_pub,
-                                    &args.display_name,
-                                    config,
-                                ),
-                            )
-                            .await
-                        {
-                            current_session = Some(lan_sess);
-                            continue;
-                        }
-                    }
-                    SessionExitReason::SwitchToLan {
-                        lan_addr,
-                        is_client,
-                    } => {
-                        p2p_mgr.stop().await;
-                        {
-                            let mut guard = ipc_state.lock().expect("ipc snapshot mutex");
-                            guard.config.p2p_active = false;
-                            guard.config.p2p_enabled = false;
-                            guard.p2p_connecting = false;
-                            guard.last_connected_addr = Some(lan_addr);
-                            guard.connection_status =
-                                format!("Restoring LAN session ({lan_addr})...");
-                            guard.refresh_p2p_status();
-                        }
-                        let next_res = if is_client {
-                            let udp_bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
-                            tokio::time::timeout(
-                                Duration::from_secs(6),
-                                HybridSession::connect_pinned(
-                                    lan_addr,
-                                    udp_bind,
-                                    &identity.keypair,
-                                    &remote_static_pub,
-                                    &args.display_name,
-                                    config,
-                                ),
-                            )
-                            .await
-                        } else {
-                            let store_chk = Arc::clone(&store);
-                            let pinned_policy = PeerAuthPolicy::PinnedOnly(Arc::new(move |id| {
-                                PinnedPeerStore::is_pinned(
-                                    store_chk.lock().expect("secret store mutex").as_ref(),
-                                    id,
-                                )
-                                .unwrap_or(false)
-                            }));
-                            tokio::time::timeout(
-                                Duration::from_secs(6),
-                                listener.accept(pinned_policy),
-                            )
-                            .await
-                        };
-                        if let Ok(Ok(next_sess)) = next_res {
-                            current_session = Some(next_sess);
-                            continue;
-                        }
-                    }
-                    SessionExitReason::Disconnected => {
-                        p2p_mgr.stop().await;
-                        let mut guard = ipc_state.lock().expect("ipc snapshot mutex");
-                        if guard.config.p2p_active
-                            && let Some(lan) = guard.saved_lan_addr
-                        {
-                            guard.last_connected_addr = Some(lan);
-                        }
-                        guard.config.p2p_active = false;
-                        guard.config.p2p_enabled = false;
-                        guard.p2p_connecting = false;
-                        guard.p2p_remote_cap = None;
-                        guard.pending_pairing = None;
-                        guard.connection_status = "Ready. Pick a PC or accept a connection.".into();
-                        guard.refresh_p2p_status();
-                    }
-                }
+        }
+        accepting.abort();
+        // Every session puts back the windows and monitors it changed.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+        while !live.is_empty() {
+            match tokio::time::timeout_at(deadline, happened.recv()).await {
+                Ok(Some(PeerEvent::Ended(peer))) => drop(live.remove(&peer)),
+                Ok(Some(_)) => {}
+                Ok(None) | Err(_) => break,
             }
         }
     }
 
-    p2p_mgr.stop().await;
-    let _ = discovery.stop();
+    /// Starts a session, or gives it to the one that is running with the same PC.
+    fn take_session(
+        self: &Arc<Self>,
+        new: NewSession,
+        live: &mut HashMap<PeerId, LivePeer>,
+        video: &Option<(VideoStreamBroker, u16)>,
+        events: &mpsc::Sender<PeerEvent>,
+    ) {
+        let peer = new.0.peer_id();
+        let dialed_by = if new.0.is_initiator() {
+            self.local_peer_id
+        } else {
+            peer
+        };
+        if peer == self.local_peer_id {
+            self.lock().last_error = Some("That is this PC.".into());
+            return;
+        }
+        if let Some(running) = live.get(&peer) {
+            if replaces(dialed_by, running.dialed_by, running.since.elapsed()) {
+                let _ = running.next.send(new);
+            }
+            return;
+        }
+        if live.len() >= MAX_PEERS {
+            tracing::warn!(peer = %peer.short_hex(), "refused, connected to the most PCs already");
+            // Tells the other PC not to try again.
+            let _ = new.0.send_control(ControlMessage::SessionEnd);
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                new.0.close();
+            });
+            return;
+        }
+
+        let (next, left) = flume::unbounded();
+        live.insert(
+            peer,
+            LivePeer {
+                next,
+                left: left.clone(),
+                dialed_by,
+                since: Instant::now(),
+            },
+        );
+        /// Reports the end of the session, also when its thread panics.
+        struct Ended(PeerId, mpsc::Sender<PeerEvent>);
+        impl Drop for Ended {
+            fn drop(&mut self) {
+                let _ = self.1.blocking_send(PeerEvent::Ended(self.0));
+            }
+        }
+        let ended = Ended(peer, events.clone());
+        let (app, video) = (Arc::clone(self), video.clone());
+        let runtime = tokio::runtime::Handle::current();
+        // A thread of its own, so that slow work for one PC doesn't hold up the mouse of another.
+        let started = std::thread::Builder::new()
+            .name("yestkvm-session".into())
+            .spawn(move || {
+                let ended = ended;
+                runtime.block_on(app.serve_peer(new, video, &left));
+                drop(ended);
+            });
+        if let Err(err) = started {
+            tracing::error!(%err, "could not start a thread for the session");
+        }
+    }
+
+    async fn accept_peers(
+        self: Arc<Self>,
+        listener: Arc<HybridListener>,
+        events: mpsc::Sender<PeerEvent>,
+    ) {
+        loop {
+            let (stream, addr) = match listener.accept_socket().await {
+                Ok(accepted) => accepted,
+                Err(err) => {
+                    tracing::warn!(%err, "could not accept a connection");
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                }
+            };
+            let (app, listener, events) = (Arc::clone(&self), listener.clone(), events.clone());
+            tokio::spawn(async move {
+                let policy = app.incoming_policy();
+                // Longer than the user has to answer a pairing request.
+                let limit = Duration::from_secs(70);
+                let answer = listener.answer(stream, addr, policy);
+                match tokio::time::timeout(limit, answer).await {
+                    Ok(Ok(Some(session))) => {
+                        let _ = events.send(PeerEvent::Connected((session, None))).await;
+                    }
+                    Ok(Ok(None)) => {}
+                    Ok(Err(err)) => {
+                        tracing::warn!(%err, "incoming connection failed");
+                        let mut guard = app.lock();
+                        guard.last_error = Some(format!("Incoming connection failed: {err}"));
+                        if guard.connected_peers().is_empty() {
+                            guard.connection_status = "Ready. Waiting for a PC to connect.".into();
+                        }
+                    }
+                    Err(_) => tracing::warn!(%addr, "incoming connection timed out"),
+                }
+            });
+        }
+    }
+
+    /// Lets paired PCs in and asks the user about others.
+    fn incoming_policy(self: &Arc<Self>) -> PeerAuthPolicy {
+        let app = Arc::clone(self);
+        PeerAuthPolicy::TofuPairing(Arc::new(move |local_pub, remote_pub| {
+            let remote_id = PeerId::from_bytes(*remote_pub);
+            if app.is_paired(remote_id) {
+                return true;
+            }
+            let code = TofuVerificationCode::derive(local_pub, remote_pub).to_string();
+            tracing::info!(tofu_code = %code, peer = %remote_id.short_hex(), "incoming TOFU pairing request");
+            if app.args.pair {
+                return true;
+            }
+            let (decision_tx, decision_rx) = flume::bounded::<bool>(1);
+            {
+                let mut guard = app.lock();
+                if guard.pending_pairing.is_some() {
+                    tracing::warn!("refused, another pairing request is waiting for an answer");
+                    return false;
+                }
+                guard.last_error = None;
+                guard.connection_status = format!("Incoming pairing approval needed ({code})");
+                guard.pending_pairing = Some(PendingPairingState {
+                    info: PendingPairingInfo {
+                        peer_id: remote_id,
+                        display_name: format!("PC {}", remote_id.short_hex()),
+                        tofu_code: code.clone(),
+                        incoming: true,
+                    },
+                    decision_tx: Some(decision_tx),
+                });
+            }
+            let approved = tokio::task::block_in_place(|| {
+                decision_rx
+                    .recv_timeout(Duration::from_secs(60))
+                    .unwrap_or(false)
+            });
+            let mut guard = app.lock();
+            guard.pending_pairing = None;
+            if !approved {
+                guard.last_error = Some("Incoming pairing rejected or timed out.".into());
+            }
+            approved
+        }))
+    }
+
+    /// The user picked a PC to connect to.
+    async fn connect_for_user(self: &Arc<Self>, target_addr: SocketAddr) -> Option<HybridSession> {
+        let app = Arc::clone(self);
+        let policy = PeerAuthPolicy::TofuPairing(Arc::new(move |local_pub, remote_pub| {
+            let remote_id = PeerId::from_bytes(*remote_pub);
+            let paired = app.is_paired(remote_id);
+            let code = TofuVerificationCode::derive(local_pub, remote_pub).to_string();
+            let mut guard = app.lock();
+            if paired {
+                guard.connection_status =
+                    format!("Reconnecting to pinned peer {}...", remote_id.short_hex());
+            } else {
+                guard.connection_status = format!("Verify code {code} on {target_addr}...");
+                guard.pending_pairing = Some(PendingPairingState {
+                    info: PendingPairingInfo {
+                        peer_id: remote_id,
+                        display_name: target_addr.to_string(),
+                        tofu_code: code,
+                        incoming: false,
+                    },
+                    decision_tx: None,
+                });
+            }
+            true
+        }));
+        let dialed =
+            tokio::time::timeout(Duration::from_secs(65), self.dial(target_addr, policy)).await;
+        let mut guard = self.lock();
+        guard.pending_pairing = None;
+        let (error, status) = match dialed {
+            Ok(Ok(session)) => return Some(session),
+            Ok(Err(err)) => (
+                format!("Connect to {target_addr} failed: {err}"),
+                "Ready. Connection or pairing was rejected.",
+            ),
+            Err(_) => (
+                format!("Timed out waiting for {target_addr}"),
+                "Ready. Connection timed out.",
+            ),
+        };
+        guard.last_error = Some(error);
+        guard.connection_status = status.into();
+        None
+    }
+
+    /// Dials the PCs that should be connected and are not.
+    fn reconnect_lost_peers(
+        self: &Arc<Self>,
+        live: &HashMap<PeerId, LivePeer>,
+        reconnects: &mut HashMap<PeerId, Reconnect>,
+        events: &mpsc::Sender<PeerEvent>,
+    ) {
+        const FIRST: Duration = Duration::from_secs(2);
+        let mut guard = self.lock();
+        reconnects.retain(|peer, _| guard.peers.wants(*peer) && !live.contains_key(peer));
+        let lost: Vec<PeerId> = guard
+            .peers
+            .known
+            .iter()
+            .map(|p| p.peer_id)
+            .filter(|p| !live.contains_key(p))
+            .collect();
+        for peer in lost {
+            let reconnect = reconnects.entry(peer).or_insert_with(|| Reconnect {
+                attempt: 0,
+                backoff: FIRST,
+                next_at: Some(Instant::now() + FIRST),
+            });
+            let announced = guard
+                .discovered_peers
+                .iter()
+                .find(|p| p.peer_id == peer)
+                .and_then(|p| p.endpoint.parse().ok());
+            let Some(addr) = guard.peers.target(peer, reconnect.attempt, announced) else {
+                continue;
+            };
+            let Some(next_at) = reconnect.next_at else {
+                continue;
+            };
+            let wait = next_at.saturating_duration_since(Instant::now());
+            if live.is_empty() && guard.pending_pairing.is_none() {
+                guard.connection_status =
+                    format!("Reconnecting to {addr} in {}s...", wait.as_secs());
+            }
+            if !wait.is_zero() {
+                continue;
+            }
+            reconnect.next_at = None;
+            let (app, events) = (Arc::clone(self), events.clone());
+            tokio::spawn(async move {
+                let paired = Arc::clone(&app);
+                let policy = PeerAuthPolicy::TofuPairing(Arc::new(move |_, remote_pub| {
+                    paired.is_paired(PeerId::from_bytes(*remote_pub))
+                }));
+                let session = tokio::time::timeout(Duration::from_secs(3), app.dial(addr, policy))
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .map(|session| (session, Some(addr)));
+                let _ = events.send(PeerEvent::Dialed(peer, session)).await;
+            });
+        }
+        if live.is_empty()
+            && reconnects.is_empty()
+            && guard.connection_status.starts_with("Reconnecting to ")
+            && guard.pending_pairing.is_none()
+        {
+            guard.connection_status = READY.into();
+        }
+    }
+
+    /// Runs the sessions with one PC until it is gone. There can be several in a row, because
+    /// switching to Wi-Fi Direct and back needs a new one.
+    async fn serve_peer(
+        &self,
+        first: NewSession,
+        video: Option<(VideoStreamBroker, u16)>,
+        replaced: &flume::Receiver<NewSession>,
+    ) {
+        let remote_static_pub = *first.0.peer_id().as_bytes();
+        let accepted_within = async |limit| {
+            tokio::time::timeout(limit, replaced.recv_async())
+                .await
+                .ok()
+                .and_then(Result::ok)
+        };
+        let dial_pinned = async |from: Option<Ipv4Addr>, to: SocketAddr| {
+            let local = from.map(IpAddr::V4);
+            HybridSession::connect_pinned_bound(
+                local,
+                to,
+                SocketAddr::new(local.unwrap_or(ANY_UDP_PORT.ip()), 0),
+                &self.keypair,
+                &remote_static_pub,
+                &self.args.display_name,
+                self.config,
+            )
+            .await
+            .map(|session| (session, Some(to)))
+        };
+        let mut current = Some(first);
+        while let Some(session) = current.take() {
+            let (exit, was_main) = run_active_session(session, self, video.clone(), replaced).await;
+            if was_main && !matches!(exit, SessionExitReason::SwitchToDirectP2p { .. }) {
+                self.p2p_mgr.stop().await;
+            }
+            if self.stopping() {
+                self.p2p_mgr.stop().await;
+                return;
+            }
+            match exit {
+                SessionExitReason::SwitchToDirectP2p {
+                    local_ip,
+                    remote_addr,
+                    is_client,
+                } => {
+                    {
+                        let mut guard = self.lock();
+                        guard.connection_status =
+                            format!("Switching transport to Wi-Fi Direct ({remote_addr})...");
+                        guard.p2p_connecting = true;
+                        guard.refresh_p2p_status();
+                    }
+                    if is_client {
+                        let deadline = Instant::now() + Duration::from_secs(12);
+                        while current.is_none() && Instant::now() < deadline && !self.stopping() {
+                            let dial = dial_pinned(Some(local_ip), remote_addr);
+                            match tokio::time::timeout(Duration::from_secs(3), dial).await {
+                                Ok(Ok(session)) => current = Some(session),
+                                Ok(Err(err)) => {
+                                    tracing::debug!(%err, %remote_addr, "Direct P2P connect failed; retrying");
+                                }
+                                Err(_) => {
+                                    tracing::debug!(%remote_addr, "Direct P2P connect timed out; retrying");
+                                }
+                            }
+                            if current.is_none() {
+                                tokio::time::sleep(Duration::from_millis(300)).await;
+                            }
+                        }
+                    } else {
+                        current = accepted_within(Duration::from_secs(14)).await;
+                    }
+                    if current.is_some() {
+                        tracing::info!(%remote_addr, is_client, "Direct P2P socket handoff succeeded");
+                        continue;
+                    }
+                    tracing::warn!("Direct P2P socket handoff failed; restoring LAN");
+                    self.p2p_mgr.stop().await;
+                    let lan = {
+                        let mut guard = self.lock();
+                        guard.end_p2p();
+                        guard.last_error = Some(
+                            "Wi-Fi Direct failed or was blocked. Switched back to LAN.".into(),
+                        );
+                        guard.saved_lan_addr
+                    };
+                    if is_client && let Some(lan) = lan {
+                        let dial = dial_pinned(None, lan);
+                        current = tokio::time::timeout(Duration::from_secs(5), dial)
+                            .await
+                            .ok()
+                            .and_then(Result::ok);
+                    }
+                }
+                SessionExitReason::SwitchToLan {
+                    lan_addr,
+                    is_client,
+                } => {
+                    {
+                        let mut guard = self.lock();
+                        guard.end_p2p();
+                        guard.connection_status = format!("Restoring LAN session ({lan_addr})...");
+                    }
+                    let limit = Duration::from_secs(6);
+                    current = if is_client {
+                        tokio::time::timeout(limit, dial_pinned(None, lan_addr))
+                            .await
+                            .ok()
+                            .and_then(Result::ok)
+                    } else {
+                        accepted_within(limit).await
+                    };
+                }
+                SessionExitReason::Disconnected => {
+                    if was_main {
+                        let mut guard = self.lock();
+                        guard.end_p2p();
+                        guard.p2p_remote_cap = None;
+                        guard.connection_status = READY.into();
+                        guard.refresh_p2p_status();
+                    }
+                    current = replaced.try_recv().ok();
+                }
+            }
+        }
+    }
 }
 
 fn sync_ipc_snapshot(
-    ipc_state: &Arc<Mutex<IpcSnapshotState>>,
+    ipc_state: &SharedState,
     coordinator: &SessionCoordinator,
     local_peer_id: PeerId,
     remote_peer_id: PeerId,
@@ -3006,7 +3246,11 @@ fn sync_ipc_snapshot(
                 monitor: monitor.clone(),
             })
             .collect();
+        let place = guard.edge_of(remote_peer_id);
         guard.links = coordinator.topology().links().to_vec();
+        if guard.edge_of(remote_peer_id) != place {
+            guard.placed_at = Some(Instant::now());
+        }
         guard.diagnostics = coordinator.diagnostics_snapshot(remote_name);
         guard.refresh_p2p_status();
     }
@@ -3114,7 +3358,10 @@ enum StreamAsyncEvent {
 /// Present while Yest KVM is the one that extended onto the virtual monitor, so a crash or a
 /// forced kill can be cleaned up on the next start.
 fn vdd_marker_path() -> Option<PathBuf> {
-    prefs_file_path().map(|p| p.with_file_name("vdd-extended.marker"))
+    // Tests must not turn off the virtual monitor of the user.
+    prefs_file_path()
+        .filter(|_| !cfg!(test))
+        .map(|p| p.with_file_name("vdd-extended.marker"))
 }
 
 fn vdd_marker_set() -> bool {
@@ -3162,7 +3409,7 @@ async fn release_virtual_display() {
 
 /// Adds the virtual monitor, where apps sent to the peer live. Nothing is shown on the peer until
 /// an app is moved there.
-async fn turn_on_virtual_display(state: &Arc<Mutex<IpcSnapshotState>>) -> Result<String, String> {
+async fn turn_on_virtual_display(state: &SharedState) -> Result<String, String> {
     let want = {
         let guard = state.lock().expect("ipc snapshot mutex");
         if guard.cmd_tx.is_none() {
@@ -3202,10 +3449,7 @@ fn quality_message(stream_id: u64, quality: StreamQualityPreset) -> ControlMessa
 
 /// Called when an app is sent to the peer. Without a virtual monitor the app would stay on this
 /// screen too, and come to the front on every click in its stream.
-fn turn_on_virtual_display_for_sent_app(
-    state: &Arc<Mutex<IpcSnapshotState>>,
-    coordinator: &SessionCoordinator,
-) {
+fn turn_on_virtual_display_for_sent_app(state: &SharedState, coordinator: &SessionCoordinator) {
     if !coordinator.virtual_rects().is_empty()
         || std::mem::replace(
             &mut state
@@ -3244,7 +3488,7 @@ fn turn_on_virtual_display_for_sent_app(
 }
 
 /// Explicit Detach: bring the apps back first, then remove the monitor.
-async fn stop_and_detach(state: &Arc<Mutex<IpcSnapshotState>>) -> Result<String, String> {
+async fn stop_and_detach(state: &SharedState) -> Result<String, String> {
     let cmd_tx = {
         let mut guard = state.lock().expect("ipc snapshot mutex");
         guard.resume_extend_peer = None;
@@ -3273,12 +3517,12 @@ async fn stop_and_detach(state: &Arc<Mutex<IpcSnapshotState>>) -> Result<String,
 }
 
 /// Re-reads displays and the virtual monitor state, then updates the KVM monitor layout.
-async fn refresh_display_state(state: &Arc<Mutex<IpcSnapshotState>>) -> (usize, VddState) {
+async fn refresh_display_state(state: &SharedState) -> (usize, VddState) {
     let (outputs, vdd) = tokio::task::spawn_blocking(|| (probe_display_outputs(), vdd_state()))
         .await
         .unwrap_or_default();
     let count = outputs.len();
-    let cmd_tx = {
+    let sessions = {
         let mut guard = state.lock().expect("ipc snapshot mutex");
         guard.vdd_state = vdd;
         guard.display_outputs = outputs;
@@ -3303,9 +3547,9 @@ async fn refresh_display_state(state: &Arc<Mutex<IpcSnapshotState>>) -> (usize, 
                     .collect();
             }
         }
-        guard.cmd_tx.clone()
+        guard.all_sessions()
     };
-    if let Some(tx) = cmd_tx {
+    for tx in sessions {
         let _ = tx.send(DaemonCommand::ResyncMonitors).await;
     }
     (count, vdd)
@@ -3349,6 +3593,8 @@ struct ActiveVideoStreams {
     is_initiator: bool,
     remote_tcp_ip: IpAddr,
     enabled: bool,
+    /// Another session is the main one, which is the only one that streams.
+    with_another_pc: bool,
     preset: StreamQualityPreset,
     broker: Option<VideoStreamBroker>,
     listener_port: Option<u16>,
@@ -3392,21 +3638,23 @@ impl ActiveVideoStreams {
         remote_tcp_ip: IpAddr,
         enabled: bool,
         preset: StreamQualityPreset,
-        video_listener: Option<&HybridListener>,
+        video: Option<(VideoStreamBroker, u16)>,
     ) -> Self {
         let (async_tx, async_rx) = mpsc::channel(16);
         let (input_tx, input_rx) = flume::unbounded();
         let (kf_tx, kf_rx) = flume::unbounded();
         let (ended_tx, ended_rx) = flume::unbounded();
+        let (broker, listener_port) = video.unzip();
         let seed_hi = u64::from(std::process::id()) << 32;
         Self {
             next_id: seed_hi | 1,
             is_initiator,
             remote_tcp_ip,
             enabled,
+            with_another_pc: false,
             preset,
-            broker: video_listener.map(HybridListener::video_broker),
-            listener_port: video_listener.and_then(|l| l.local_tcp_addr().ok().map(|a| a.port())),
+            broker,
+            listener_port,
             pending_outbound: HashMap::new(),
             senders: HashMap::new(),
             outbound_extended_ids: HashSet::new(),
@@ -3887,7 +4135,12 @@ impl ActiveVideoStreams {
         coordinator: &mut SessionCoordinator,
     ) -> Result<(), String> {
         if !self.enabled {
-            return Err("Streaming is off on the other PC. Turn it on in Settings there.".into());
+            return Err(if self.with_another_pc {
+                "The other PC streams with another PC right now, and can do that with one only."
+                    .into()
+            } else {
+                "Streaming is off on the other PC. Turn it on in Settings there.".into()
+            });
         }
         let _ = coordinator.switcher_mut().refresh_local_windows();
         if coordinator
@@ -4131,7 +4384,7 @@ impl ActiveVideoStreams {
         &mut self,
         msg: ControlMessage,
         coordinator: &mut SessionCoordinator,
-        ipc_state: &Arc<Mutex<IpcSnapshotState>>,
+        ipc_state: &SharedState,
     ) {
         match msg {
             ControlMessage::WindowStreamOffer {
@@ -4369,7 +4622,7 @@ impl ActiveVideoStreams {
         &mut self,
         ev: StreamAsyncEvent,
         coordinator: &mut SessionCoordinator,
-        ipc_state: &Arc<Mutex<IpcSnapshotState>>,
+        ipc_state: &SharedState,
     ) {
         match ev {
             StreamAsyncEvent::OutboundSocketReady { stream_id, result } => {
@@ -4582,27 +4835,27 @@ impl ActiveVideoStreams {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Runs one session until it ends, and says whether it was the main one. `replaced` gets the
+/// session that takes over, if any.
 async fn run_active_session(
-    session: HybridSession,
-    local_peer_id: PeerId,
-    args: &DaemonArgs,
-    config: HybridConfig,
-    video_listener: Option<&HybridListener>,
-    overlay_tx: &flume::Sender<OverlayIpcEvent>,
-    ipc_state: &Arc<Mutex<IpcSnapshotState>>,
-    store: &Arc<Mutex<Box<dyn SecretStore>>>,
-    p2p_mgr: &Arc<DirectP2pManager>,
-    file_links: &FileLinks,
-    shutdown_flag: &Arc<AtomicBool>,
-    shutdown: &Arc<Notify>,
-) -> SessionExitReason {
-    #[cfg(target_os = "windows")]
-    let _timer_guard = HighResTimerGuard::new(1);
-    #[cfg(target_os = "windows")]
-    let _power_guard = PowerThrottlingGuard::new();
-    #[cfg(target_os = "windows")]
-    let _prio_guard = HighPriorityGuard::new();
+    (session, dialed): NewSession,
+    app: &App,
+    video: Option<(VideoStreamBroker, u16)>,
+    replaced: &flume::Receiver<NewSession>,
+) -> (SessionExitReason, bool) {
+    let App {
+        local_peer_id,
+        args,
+        config,
+        store,
+        p2p_mgr,
+        file_links,
+        shutdown_flag,
+        shutdown,
+        ..
+    } = app;
+    let local_peer_id = *local_peer_id;
+    let _boost = SessionBoost::shared();
     #[cfg(target_os = "windows")]
     let _wifi_guard = WifiLowLatencyGuard::new();
 
@@ -4625,70 +4878,59 @@ async fn run_active_session(
     let session_remote_tcp_ip = session.remote_tcp_ip();
 
     let (cmd_tx, mut cmd_rx) = mpsc::channel::<DaemonCommand>(64);
-    let (
-        initial_clipboard,
-        current_unified,
-        initial_dpi_scaling,
-        initial_sensitivity,
-        initial_cursor_locked,
-        preferred_edge,
-        saved_links,
-        local_p2p_cap,
-        initial_stream_enabled,
-        initial_drag_to_stream,
-        initial_stream_preset,
-        initial_options,
-    ) = {
+    let port = match dialed {
+        Some(addr) if addr.ip() == remote_ip => addr.port(),
+        _ => args.listen_port,
+    };
+    let endpoint = SocketAddr::new(remote_ip, port);
+    let (own_state, mut is_main, initial_config, preferred_edge, saved_links) = {
+        let mut guard = app.lock();
+        let is_main = guard.claim_main(remote_peer_id);
+        let own_state = Arc::new(Mutex::new(guard.for_another_peer()));
+        if !is_main {
+            guard.others.push(Arc::clone(&own_state));
+        }
+        guard.last_error = None;
+        if !is_p2p {
+            guard.peers.remember(remote_peer_id, endpoint);
+        }
+        let saved_links: Vec<MonitorLink> = guard
+            .links
+            .iter()
+            .filter(|l| l.source_peer == remote_peer_id || l.target_peer == remote_peer_id)
+            .cloned()
+            .collect();
+        (
+            own_state,
+            is_main,
+            guard.config.clone(),
+            guard.edge_for_new_session(remote_peer_id),
+            saved_links,
+        )
+    };
+    let mut ipc_state: &SharedState = if is_main { &app.state } else { &own_state };
+    let local_p2p_cap = {
         let mut guard = ipc_state.lock().expect("ipc snapshot mutex");
         guard.cmd_tx = Some(cmd_tx);
         guard.connected_peer = Some(remote_peer_id);
         guard.connected_peer_name = Some(remote_name.clone());
-        guard.pending_pairing = None;
-        guard.last_error = None;
         guard.connection_status = if is_p2p {
             format!("Connected to {remote_name} (Direct P2P)")
         } else {
             format!("Connected to {remote_name}")
         };
-        let port = guard
-            .last_connected_addr
-            .filter(|a| a.ip() == remote_ip)
-            .map(|a| a.port())
-            .unwrap_or(args.listen_port);
-        let endpoint = SocketAddr::new(remote_ip, port);
-        guard.last_connected_addr = Some(endpoint);
+        guard.end_p2p();
         if is_p2p {
             guard.config.p2p_active = true;
             guard.config.p2p_enabled = true;
         } else {
             guard.saved_lan_addr = Some(endpoint);
-            guard.last_peer = Some(LastPeer {
-                peer_id: remote_peer_id,
-                addr: endpoint,
-            });
             guard.p2p_remote_cap = None;
-            guard.config.p2p_active = false;
-            guard.config.p2p_enabled = false;
         }
-        guard.p2p_connecting = false;
-        guard.user_disconnected = false;
         guard.refresh_p2p_status();
-        (
-            guard.config.clipboard_enabled,
-            guard.config.unified_alt_tab,
-            guard.config.dpi_scaling_enabled,
-            guard.config.mouse_sensitivity_pct,
-            guard.config.cursor_locked,
-            guard.preferred_edge,
-            guard.links.clone(),
-            guard.p2p_local_cap.clone(),
-            guard.config.window_streaming_enabled,
-            guard.config.drag_to_stream_enabled,
-            guard.config.stream_quality_preset.clone(),
-            guard.config.options,
-        )
+        guard.p2p_local_cap.clone()
     };
-    persist_state_prefs(ipc_state);
+    persist_state_prefs(&app.state);
 
     let session = Arc::new(session);
     // File copy messages come from worker threads and are sent from the session loop.
@@ -4699,17 +4941,21 @@ async fn run_active_session(
         Arc::clone(&session) as Arc<dyn TransportSession>,
         problem_tx,
     );
+    let seat = app.input.seat();
+    if is_main {
+        seat.make_main();
+    }
     let mut coordinator = SessionCoordinator::start_full(
         session,
         local_peer_id,
-        create_platform_capture(),
+        Box::new(seat.clone()),
         create_platform_emulation(),
         create_platform_window_mgr(local_peer_id, &args.display_name),
         create_platform_clipboard(Arc::clone(&file_link)),
-        Some(overlay_tx.clone()),
+        Some(app.overlay_tx.clone()),
         config.network_quality,
         args.forward,
-        initial_clipboard,
+        initial_config.clipboard_enabled,
     )
     .expect("start SessionCoordinator");
     coordinator.set_file_transfer(
@@ -4720,10 +4966,10 @@ async fn run_active_session(
     if let Some(drag) = file_link.drag() {
         coordinator.set_file_drag(Arc::clone(drag) as Arc<dyn crate::file_drag::FileDragPort>);
     }
-    coordinator.set_options(initial_options);
+    coordinator.set_options(initial_config.options);
     let (device_ev_tx, device_ev_rx) = flume::unbounded::<ControlMessage>();
     coordinator.set_device_event_sender(device_ev_tx);
-    devices.set_options(&initial_options);
+    devices.set_options(&initial_config.options);
     let (p2p_ev_tx, p2p_ev_rx) = flume::unbounded::<ControlMessage>();
     coordinator.set_p2p_event_sender(p2p_ev_tx);
     let (stream_ev_tx, stream_ev_rx) = flume::unbounded::<ControlMessage>();
@@ -4736,25 +4982,28 @@ async fn run_active_session(
     coordinator.set_viewer_return_sender(viewer_return_tx);
     let (exit_fs_tx, exit_fs_rx) = flume::unbounded::<()>();
     coordinator.set_exit_fullscreen_tx(exit_fs_tx);
-    coordinator.set_unified_alt_tab(current_unified);
-    coordinator.set_mouse_scale(initial_dpi_scaling, initial_sensitivity);
-    coordinator.set_cursor_locked(initial_cursor_locked);
-    coordinator.set_window_streaming_flags(initial_stream_enabled, initial_drag_to_stream);
+    coordinator.set_mouse_scale(
+        initial_config.dpi_scaling_enabled,
+        initial_config.mouse_sensitivity_pct,
+    );
+    coordinator.set_cursor_locked(initial_config.cursor_locked);
 
     let mut video_streams = ActiveVideoStreams::new(
         session_is_initiator,
         session_remote_tcp_ip,
-        initial_stream_enabled,
-        StreamQualityPreset::from_str_lossy(&initial_stream_preset),
-        video_listener,
+        false,
+        StreamQualityPreset::from_str_lossy(&initial_config.stream_quality_preset),
+        video,
     );
+    // Only the main session has these, see `take_main_role`.
+    coordinator.set_unified_alt_tab(false);
+    coordinator.set_window_streaming_flags(false, false);
+    video_streams.with_another_pc = !is_main;
+    if is_main {
+        take_main_role(&initial_config, &mut coordinator, &mut video_streams);
+    }
 
-    let _ = coordinator.send_control_message(ControlMessage::DirectLinkCapabilitySync {
-        supported: local_p2p_cap.supported,
-        adapter_name: local_p2p_cap.adapter_name,
-        device_name: local_p2p_cap.device_name,
-        reason: local_p2p_cap.reason,
-    });
+    let _ = coordinator.send_control_message(direct_link_sync(&local_p2p_cap));
 
     for link in saved_links {
         coordinator.add_monitor_link(link);
@@ -4775,19 +5024,11 @@ async fn run_active_session(
         video_streams.ipc_items(),
     );
 
-    #[cfg(target_os = "windows")]
-    let watcher_res = kvm_window_mgr::windows::WindowsWindowWatcher::start();
-    #[cfg(not(target_os = "windows"))]
-    let watcher_res: Result<((), flume::Receiver<kvm_window_mgr::WindowChangeEvent>), ()> = Err(());
-
-    let (_watcher_guard, watcher_rx) = match watcher_res {
-        Ok((watcher, rx)) => (Some(watcher), Some(rx)),
-        Err(_) => (None, None),
-    };
+    let window_changes = app.window_changes.subscribe();
 
     let (thumb_tx, mut thumb_rx) = mpsc::channel::<Vec<(WindowId, Vec<u8>)>>(4);
     let mut thumb_in_flight = false;
-    if current_unified {
+    if coordinator.is_unified_alt_tab() {
         let initial_ids: Vec<WindowId> = coordinator
             .switcher()
             .local_window_ids()
@@ -4814,7 +5055,7 @@ async fn run_active_session(
     let mut windows_dirty = false;
     let mut last_window_sync = Instant::now();
 
-    let resume_extended = {
+    let resume_extended = is_main && {
         let mut guard = ipc_state.lock().expect("ipc snapshot mutex");
         let resume = guard.resume_extend_peer == Some(remote_peer_id);
         if resume {
@@ -4865,13 +5106,6 @@ async fn run_active_session(
                 coordinator.close_session();
                 break;
             }
-            () = async {
-                if let Some(l) = video_listener {
-                    l.pump_video_accepts().await;
-                } else {
-                    std::future::pending::<()>().await;
-                }
-            } => {}
             step_res = coordinator.step() => {
                 match step_res {
                     Ok(Some(reason)) => {
@@ -5055,7 +5289,7 @@ async fn run_active_session(
                         break;
                     }
                     ControlMessage::DirectLinkTeardown => {
-                        let lan_addr = { ipc_state.lock().expect("ipc snapshot mutex").saved_lan_addr };
+                        let lan_addr = ipc_state.lock().expect("ipc snapshot mutex").saved_lan_addr;
                         coordinator.close_session();
                         if let Some(lan) = lan_addr {
                             exit_reason = SessionExitReason::SwitchToLan {
@@ -5153,14 +5387,7 @@ async fn run_active_session(
                                 .p2p_local_cap
                                 .clone()
                         };
-                        let _ = coordinator.send_control_message(
-                            ControlMessage::DirectLinkCapabilitySync {
-                                supported: cap.supported,
-                                adapter_name: cap.adapter_name,
-                                device_name: cap.device_name,
-                                reason: cap.reason,
-                            },
-                        );
+                        let _ = coordinator.send_control_message(direct_link_sync(&cap));
                     }
                     DaemonCommand::SetDirectP2p { enabled: true } => {
                         p2p_host_ep = None;
@@ -5416,28 +5643,15 @@ async fn run_active_session(
                 }
             }
             _ = edge_tick.tick(), if !coordinator.topology().links().is_empty() && !coordinator.is_forwarding_active() => {
-                #[cfg(target_os = "windows")]
-                if let Some((cx, cy)) = kvm_window_mgr::windows::cursor_pos() {
-                    let _ = coordinator.process_local_cursor_pos(cx, cy);
+                if let Some((x, y)) = coordinator.switcher().cursor_pos() {
+                    let _ = coordinator.process_local_cursor_pos(x, y);
                 }
             }
             _ = cursor_tick.tick(), if coordinator.has_pointed_stream() => {
                 coordinator.sync_stream_cursor();
                 coordinator.keep_viewer_sizes();
             }
-            win_ev = async {
-                match &watcher_rx {
-                    Some(rx) => rx.recv_async().await,
-                    None => std::future::pending().await,
-                }
-            } => {
-                if win_ev.is_ok() {
-                    if let Some(rx) = &watcher_rx {
-                        while rx.try_recv().is_ok() {}
-                    }
-                    windows_dirty = true;
-                }
-            }
+            Ok(()) = window_changes.recv_async() => windows_dirty = true,
             _ = debounce_tick.tick(), if windows_dirty && !coordinator.is_overlay_active() && last_window_sync.elapsed() >= Duration::from_millis(600) => {
                 windows_dirty = false;
                 last_window_sync = Instant::now();
@@ -5458,6 +5672,30 @@ async fn run_active_session(
                 }
             }
             _ = ipc_sync_tick.tick() => {
+                if !replaced.is_empty() {
+                    tracing::info!(peer = %remote_name, "a new connection takes over");
+                    coordinator.close_session();
+                    break;
+                }
+                if !is_main && app.lock().claim_main(remote_peer_id) {
+                    is_main = true;
+                    ipc_state = &app.state;
+                    let config = app.move_to_main(&own_state);
+                    seat.make_main();
+                    take_main_role(&config, &mut coordinator, &mut video_streams);
+                    let _ = coordinator.send_control_message(direct_link_sync(&app.lock().p2p_local_cap));
+                }
+                if let Some(edge) = app.edge_to_move_to(remote_peer_id, ipc_state) {
+                    let links = coordinator.topology().links();
+                    if let Some(link) = links.iter().find(|l| l.source_peer == local_peer_id).cloned() {
+                        coordinator.set_monitor_link_and_sync(MonitorLink {
+                            source_edge: edge,
+                            ..link
+                        });
+                        app.lock().peers.set_edge(remote_peer_id, edge);
+                        persist_state_prefs(&app.state);
+                    }
+                }
                 coordinator.keep_cursor_parked();
                 devices.set_gamepad_active(
                     coordinator.is_forwarding_active()
@@ -5484,19 +5722,13 @@ async fn run_active_session(
 
     if coordinator.ended_by_peer() {
         tracing::info!("disconnected by the user on the other PC");
-        ipc_state
-            .lock()
-            .expect("ipc snapshot mutex")
-            .stay_disconnected();
-        persist_state_prefs(ipc_state);
+        app.lock().peers.forget(remote_peer_id);
+        persist_state_prefs(&app.state);
         exit_reason = SessionExitReason::Disconnected;
     }
-    let may_return = !shutdown_flag.load(Ordering::Acquire)
-        && !ipc_state
-            .lock()
-            .expect("ipc snapshot mutex")
-            .user_disconnected;
-    file_links.disconnect(may_return);
+    let may_return =
+        !shutdown_flag.load(Ordering::Acquire) && app.lock().peers.wants(remote_peer_id);
+    file_links.disconnect(remote_peer_id, may_return);
 
     let _ = video_streams.stop_matching(None, &mut coordinator, true);
     let _ = video_streams.return_parked_windows(&mut coordinator);
@@ -5504,38 +5736,120 @@ async fn run_active_session(
     video_streams
         .wait_until_closed(Duration::from_secs(2))
         .await;
+    if !is_main {
+        let mut guard = app.lock();
+        guard.others.retain(|state| !Arc::ptr_eq(state, &own_state));
+        return (exit_reason, false);
+    }
     let resume_later = !shutdown_flag.load(Ordering::Acquire) && vdd_marker_set();
     release_virtual_display().await;
-    if let Ok(mut guard) = ipc_state.lock() {
-        guard.resume_extend_peer =
-            (resume_later && !guard.user_disconnected).then_some(remote_peer_id);
+
+    let mut guard = app.lock();
+    guard.resume_extend_peer = (resume_later && may_return).then_some(remote_peer_id);
+    guard.main_kept_for = may_return.then(|| (remote_peer_id, Instant::now() + KEEP_MAIN));
+    guard.cmd_tx = None;
+    guard.connected_peer = None;
+    guard.connected_peer_name = None;
+    guard.active_peer = None;
+    guard.active_streams.clear();
+    guard.windows.clear();
+    guard.streamed_windows.clear();
+    guard.monitors.retain(|m| m.peer_id == local_peer_id);
+    guard.diagnostics = DiagnosticsSnapshot::default();
+    if matches!(exit_reason, SessionExitReason::Disconnected) {
+        guard.p2p_remote_cap = None;
+        guard.end_p2p();
+    }
+    drop(guard);
+    (exit_reason, true)
+}
+
+/// How long the main place is kept for a PC whose connection dropped.
+const KEEP_MAIN: Duration = Duration::from_secs(20);
+
+/// Turns on what only one session can have at a time.
+fn take_main_role(
+    config: &DaemonConfigSummary,
+    coordinator: &mut SessionCoordinator,
+    video_streams: &mut ActiveVideoStreams,
+) {
+    coordinator.set_unified_alt_tab(config.unified_alt_tab);
+    coordinator.set_window_streaming_flags(
+        config.window_streaming_enabled,
+        config.drag_to_stream_enabled,
+    );
+    video_streams.with_another_pc = false;
+    video_streams.enabled = config.window_streaming_enabled;
+    video_streams.preset = StreamQualityPreset::from_str_lossy(&config.stream_quality_preset);
+}
+
+fn direct_link_sync(cap: &DirectLinkCapability) -> ControlMessage {
+    ControlMessage::DirectLinkCapabilitySync {
+        supported: cap.supported,
+        adapter_name: cap.adapter_name.clone(),
+        device_name: cap.device_name.clone(),
+        reason: cap.reason.clone(),
+    }
+}
+
+impl App {
+    /// The session of `own` got the main place. Returns the settings to go on with.
+    fn move_to_main(&self, own: &SharedState) -> DaemonConfigSummary {
+        let mut guard = self.lock();
+        guard.others.retain(|state| !Arc::ptr_eq(state, own));
+        let mut own = own.lock().expect("ipc snapshot mutex");
+        guard.cmd_tx = own.cmd_tx.take();
+        guard.connected_peer_name = own.connected_peer_name.take();
+        guard.connection_status = std::mem::take(&mut own.connection_status);
+        guard.saved_lan_addr = own.saved_lan_addr;
+        guard.p2p_remote_cap = own.p2p_remote_cap.take();
+        guard.links = std::mem::take(&mut own.links);
+        guard.placed_at = own.placed_at;
+        guard.refresh_p2p_status();
+        guard.config.clone()
     }
 
-    if let Ok(mut guard) = ipc_state.lock() {
-        guard.cmd_tx = None;
-        guard.connected_peer = None;
-        guard.connected_peer_name = None;
-        guard.active_peer = None;
-        guard.active_streams.clear();
-        guard.windows.clear();
-        guard.streamed_windows.clear();
-        guard.monitors.retain(|m| m.peer_id == local_peer_id);
-        guard.diagnostics = DiagnosticsSnapshot::default();
-        if matches!(exit_reason, SessionExitReason::Disconnected) {
-            guard.config.p2p_active = false;
-            guard.config.p2p_enabled = false;
-            guard.p2p_connecting = false;
-            guard.p2p_remote_cap = None;
-            guard.refresh_p2p_status();
+    /// Another PC was put at the edge where `peer` is. The one that was put there last stays, and
+    /// `peer` gets a free edge.
+    fn edge_to_move_to(&self, peer: PeerId, own: &SharedState) -> Option<ScreenEdge> {
+        let guard = self.lock();
+        let mut mine = None;
+        let mut others = Vec::new();
+        let mut note = |state: &IpcSnapshotState, is_mine: bool| {
+            let place = state.connected_peer.and_then(|p| state.edge_of(p));
+            if let Some(place) = place {
+                let entry = (place, state.placed_at, state.connected_peer);
+                if is_mine {
+                    mine = Some(entry);
+                } else {
+                    others.push(entry);
+                }
+            }
+        };
+        note(&guard, Arc::ptr_eq(own, &self.state));
+        for other in &guard.others {
+            note(
+                &other.lock().expect("ipc snapshot mutex"),
+                Arc::ptr_eq(own, other),
+            );
         }
+        let (place, at, _) = mine?;
+        let rival = others
+            .iter()
+            .any(|(p, t, id)| *p == place && (*t, *id) > (at, Some(peer)));
+        let taken: Vec<ScreenEdge> = others
+            .iter()
+            .filter(|((monitor, _), ..)| *monitor == place.0)
+            .map(|((_, edge), ..)| *edge)
+            .collect();
+        rival.then(|| free_edge(&taken)).flatten()
     }
-    exit_reason
 }
 
 fn handle_daemon_command(
     cmd: DaemonCommand,
     coordinator: &mut SessionCoordinator,
-    ipc_state: &Arc<Mutex<IpcSnapshotState>>,
+    ipc_state: &SharedState,
 ) {
     match cmd {
         DaemonCommand::FocusWindow {
@@ -5662,61 +5976,6 @@ mod tests {
         assert_eq!(taskbar_click(orca, None, false, false), None);
         assert!(is_own_window("yestkvm-0.1.0-beta.3", "Yest KVM"));
         assert!(!is_own_window("chrome", "Yest KVM on GitHub"));
-    }
-
-    #[test]
-    fn reconnecting_tries_the_saved_and_the_announced_address_until_a_disconnect() {
-        let (low, high) = (PeerId::from_bytes([1; 32]), PeerId::from_bytes([9; 32]));
-        let config: DaemonConfigSummary = serde_json::from_str(
-            r#"{"display_name":"A","listen_port":24800,"udp_port":24801,"clipboard_enabled":true,
-                "unified_alt_tab":false,"network_profile":"Private"}"#,
-        )
-        .unwrap();
-        let state = |local| {
-            IpcSnapshotState::new(
-                local,
-                Vec::new(),
-                config.clone(),
-                None,
-                true,
-                DirectLinkCapability::default(),
-                StreamCapabilities {
-                    supported: false,
-                    hw_encoder: false,
-                    encoder_name: String::new(),
-                    summary: String::new(),
-                },
-            )
-        };
-        let saved: SocketAddr = "192.168.1.5:24800".parse().unwrap();
-        let mut a = state(low);
-        assert_eq!(a.reconnect_target(0), None);
-        a.last_connected_addr = Some(saved);
-        a.last_peer = Some(LastPeer {
-            peer_id: high,
-            addr: saved,
-        });
-        assert_eq!(a.reconnect_target(1), Some(saved), "not announced yet");
-        a.discovered_peers.push(DiscoveredPeerItem {
-            peer_id: high,
-            display_name: "B".into(),
-            endpoint: "192.168.1.77:24800".into(),
-        });
-        assert_eq!(a.reconnect_target(0), Some(saved));
-        assert_eq!(a.reconnect_target(1), "192.168.1.77:24800".parse().ok());
-
-        let mut b = state(high);
-        b.last_peer = Some(LastPeer {
-            peer_id: low,
-            addr: saved,
-        });
-        let backoff = Duration::from_secs(2);
-        assert_eq!(a.reconnect_delay(backoff), backoff);
-        assert!(b.reconnect_delay(backoff) > backoff + Duration::from_secs(3));
-
-        a.stay_disconnected();
-        assert_eq!(a.reconnect_target(0), None);
-        assert_eq!(a.last_peer, None, "would connect again at the next start");
     }
 
     #[test]
@@ -5995,6 +6254,274 @@ mod tests {
         streams.wait_until_closed(Duration::from_secs(5)).await;
         assert!(start.elapsed() >= Duration::from_millis(400));
         assert!(streams.closing.is_empty());
+    }
+
+    #[test]
+    fn settings_from_the_time_of_one_other_pc_are_kept() {
+        let peer = PeerId::from_bytes([7; 32]);
+        let addr: SocketAddr = "192.168.1.5:24800".parse().unwrap();
+        let old = serde_json::json!({
+            "unified_alt_tab": true,
+            "preferred_edge": "Left",
+            "last_peer": { "peer_id": peer, "addr": addr },
+        });
+        let prefs = parse_prefs(&old.to_string());
+        assert!(prefs.unified_alt_tab);
+        assert_eq!(
+            prefs.peers.known,
+            [LastPeer {
+                peer_id: peer,
+                addr
+            }]
+        );
+        assert_eq!(prefs.peers.edge(peer), Some(ScreenEdge::Left));
+        let saved = serde_json::to_string(&prefs).unwrap();
+        let again = parse_prefs(&saved);
+        assert_eq!(again.peers, prefs.peers);
+        assert!(!saved.contains("last_peer"));
+    }
+
+    /// The app of one simulated PC on a port of its own.
+    struct TestPc {
+        app: Arc<App>,
+        addr: SocketAddr,
+        runs: tokio::task::JoinHandle<()>,
+    }
+
+    impl TestPc {
+        async fn start(name: &str) -> Self {
+            // Below the ports that Windows gives to others in the meantime.
+            static NEXT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
+            let first = 20_000 + (std::process::id() % 4_000) as u16;
+            let port = loop {
+                let port = first + NEXT.fetch_add(1, Ordering::Relaxed);
+                if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+                    break port;
+                }
+            };
+            let config: DaemonConfigSummary = serde_json::from_value(serde_json::json!({
+                "display_name": name, "listen_port": port, "udp_port": port,
+                "clipboard_enabled": true, "unified_alt_tab": false,
+                "network_profile": "Private",
+            }))
+            .unwrap();
+            let identity = DeviceIdentity::load_or_create(&mut InMemorySecretStore::new()).unwrap();
+            let local_peer_id = identity.peer_id();
+            let state = IpcSnapshotState::new(
+                local_peer_id,
+                Vec::new(),
+                config,
+                None,
+                true,
+                DirectLinkCapability::default(),
+                StreamCapabilities {
+                    supported: false,
+                    hw_encoder: false,
+                    encoder_name: String::new(),
+                    summary: String::new(),
+                },
+            );
+            let app = Arc::new(App {
+                local_peer_id,
+                keypair: identity.keypair,
+                args: DaemonArgs {
+                    display_name: name.into(),
+                    listen_port: port,
+                    udp_port: port,
+                    pair: true,
+                    ephemeral: true,
+                    ..DaemonArgs::default()
+                },
+                config: HybridConfig::default(),
+                state: Arc::new(Mutex::new(state)),
+                store: Arc::new(Mutex::new(Box::new(InMemorySecretStore::new()))),
+                overlay_tx: flume::unbounded().0,
+                p2p_mgr: DirectP2pManager::new().into(),
+                file_links: FileLinks::default(),
+                input: InputHub::new(create_platform_capture),
+                window_changes: WindowChanges::default(),
+                shutdown_flag: Arc::default(),
+                shutdown: Arc::default(),
+            });
+            let serving = Arc::clone(&app);
+            let pc = Self {
+                app,
+                addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port),
+                runs: tokio::spawn(async move { serving.serve_peers().await }),
+            };
+            pc.until(|_| pc.app.lock().standby_tx.is_some()).await;
+            pc
+        }
+
+        fn id(&self) -> PeerId {
+            self.app.local_peer_id
+        }
+
+        async fn connect(&self, to: &Self) {
+            let standby = self.app.lock().standby_tx.clone().unwrap();
+            standby
+                .send(StandbyCommand::Connect(to.addr))
+                .await
+                .unwrap();
+        }
+
+        /// Names of the connected PCs, the main one first.
+        fn peers(&self) -> Vec<String> {
+            let peers = self.app.lock().connected_peers();
+            peers.into_iter().map(|p| p.display_name).collect()
+        }
+
+        async fn until(&self, done: impl Fn(&Self) -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while !done(self) {
+                let (status, error) = {
+                    let state = self.app.lock();
+                    (state.connection_status.clone(), state.last_error.clone())
+                };
+                let peers = self.peers();
+                assert!(
+                    Instant::now() < deadline,
+                    "{} {peers:?}, {status} {error:?}",
+                    self.app.args.display_name
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+
+        fn edge_to(&self, peer: &Self) -> Option<ScreenEdge> {
+            let peers = self.app.lock().connected_peers();
+            peers.iter().find(|p| p.peer_id == peer.id())?.edge
+        }
+
+        async fn place(&self, peer: &Self, edge: ScreenEdge) {
+            let (session, link) = {
+                let state = self.app.lock();
+                let link = MonitorLink {
+                    source_peer: self.id(),
+                    source_monitor_id: "here".into(),
+                    source_edge: edge,
+                    target_peer: peer.id(),
+                    target_monitor_id: "there".into(),
+                };
+                (state.session_with(peer.id()).unwrap(), link)
+            };
+            let (reply, done) = oneshot::channel();
+            let command = DaemonCommand::SetMonitorLink { link, reply };
+            session.send(command).await.unwrap();
+            done.await.unwrap();
+        }
+
+        async fn stop(self) {
+            self.app.shutdown_flag.store(true, Ordering::Release);
+            self.app.shutdown.notify_waiters();
+            tokio::time::timeout(Duration::from_secs(10), self.runs)
+                .await
+                .expect("stops in time")
+                .unwrap();
+            assert!(self.app.lock().connected_peers().is_empty());
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn one_pc_serves_several_others_at_once() {
+        let a = TestPc::start("A").await;
+        let b = TestPc::start("B").await;
+        let c = TestPc::start("C").await;
+        // One dialed by A and one that dials A.
+        a.connect(&b).await;
+        a.until(|a| a.peers() == ["B"]).await;
+        c.connect(&a).await;
+        a.until(|a| a.peers() == ["B", "C"]).await;
+        c.until(|c| c.peers() == ["A"]).await;
+
+        // The second one put at an edge gets it, and the first one moves.
+        a.place(&b, ScreenEdge::Right).await;
+        a.until(|a| a.edge_to(&b) == Some(ScreenEdge::Right)).await;
+        a.place(&c, ScreenEdge::Right).await;
+        a.until(|a| a.edge_to(&b) == Some(ScreenEdge::Left)).await;
+        assert_eq!(a.edge_to(&c), Some(ScreenEdge::Right));
+        b.until(|b| b.edge_to(&a) == Some(ScreenEdge::Right)).await;
+
+        // A setting reaches every session.
+        tell_sessions(&a.app.state, |reply| DaemonCommand::SetCursorLocked {
+            locked: true,
+            reply,
+        })
+        .await;
+        let other = Arc::clone(&a.app.lock().others[0]);
+        for state in [&a.app.state, &other] {
+            assert!(state.lock().unwrap().config.cursor_locked);
+        }
+
+        // The user disconnects the main one. The other takes its place and nobody comes back.
+        let session = {
+            let mut state = a.app.lock();
+            state.peers.forget(b.id());
+            state.session_with(b.id()).unwrap()
+        };
+        session.send(DaemonCommand::Disconnect).await.unwrap();
+        a.until(|a| a.peers() == ["C"] && a.app.lock().others.is_empty())
+            .await;
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        assert!(b.peers().is_empty());
+        assert_eq!(a.peers(), ["C"]);
+        for pc in [a, b, c] {
+            pc.stop().await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pc_that_dropped_out_is_dialed_again_and_keeps_its_place() {
+        let a = TestPc::start("A").await;
+        let b = TestPc::start("B").await;
+        let c = TestPc::start("C").await;
+        a.connect(&b).await;
+        a.until(|a| a.peers() == ["B"]).await;
+        a.connect(&c).await;
+        a.until(|a| a.peers() == ["B", "C"]).await;
+        // B's app stops without a goodbye from its user, and starts again.
+        b.app.shutdown_flag.store(true, Ordering::Release);
+        a.until(|a| a.peers() == ["C"]).await;
+        assert!(
+            !a.app.lock().others.is_empty(),
+            "the main place is kept for B"
+        );
+        b.app.shutdown_flag.store(false, Ordering::Release);
+        let b = {
+            tokio::time::timeout(Duration::from_secs(10), b.runs)
+                .await
+                .unwrap()
+                .unwrap();
+            let serving = Arc::clone(&b.app);
+            TestPc {
+                runs: tokio::spawn(async move { serving.serve_peers().await }),
+                ..b
+            }
+        };
+        a.until(|a| a.peers() == ["B", "C"]).await;
+        for pc in [a, b, c] {
+            pc.stop().await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn two_pcs_that_dial_each_other_keep_one_session() {
+        for _ in 0..5 {
+            let a = TestPc::start("A").await;
+            let b = TestPc::start("B").await;
+            tokio::join!(a.connect(&b), b.connect(&a));
+            a.until(|a| a.peers() == ["B"]).await;
+            b.until(|b| b.peers() == ["A"]).await;
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            a.until(|a| a.peers() == ["B"]).await;
+            b.until(|b| b.peers() == ["A"]).await;
+            // The one that is left works in both directions.
+            a.place(&b, ScreenEdge::Top).await;
+            b.until(|b| b.edge_to(&a) == Some(ScreenEdge::Bottom)).await;
+            for pc in [a, b] {
+                pc.stop().await;
+            }
+        }
     }
 
     #[test]

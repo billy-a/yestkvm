@@ -48,6 +48,28 @@ impl MonitorTopology {
         self.links.push(link);
     }
 
+    /// Links the same two monitors at the edge of `link` only, in both directions. Returns the
+    /// direction back.
+    pub fn move_link(&mut self, link: MonitorLink) -> MonitorLink {
+        let back = MonitorLink {
+            source_peer: link.target_peer,
+            source_monitor_id: link.target_monitor_id.clone(),
+            source_edge: link.source_edge.opposite(),
+            target_peer: link.source_peer,
+            target_monitor_id: link.source_monitor_id.clone(),
+        };
+        let same_monitors = |a: &MonitorLink, b: &MonitorLink| {
+            (a.source_peer, a.target_peer) == (b.source_peer, b.target_peer)
+                && a.source_monitor_id == b.source_monitor_id
+                && a.target_monitor_id == b.target_monitor_id
+        };
+        self.links
+            .retain(|l| !same_monitors(l, &link) && !same_monitors(l, &back));
+        self.add_link(link);
+        self.add_link(back.clone());
+        back
+    }
+
     pub fn remove_peer(&mut self, peer_id: PeerId) {
         self.monitors.retain(|(id, _)| *id != peer_id);
         self.links

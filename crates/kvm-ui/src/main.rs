@@ -9,8 +9,8 @@ mod win32_overlay;
 
 use kvm_core::{Hotkey, PeerId, ScreenEdge, WindowId, WindowInfo};
 use kvm_ipc::{
-    DEFAULT_IPC_ENDPOINT, DiscoveredPeerItem, IpcClient, IpcRequest, IpcResponse, OverlayIpcEvent,
-    OverlayWindowItem, PeerMonitorItem, PeerSummary, SetupStateSnapshot,
+    ConnectedPeer, DEFAULT_IPC_ENDPOINT, DiscoveredPeerItem, IpcClient, IpcRequest, IpcResponse,
+    OverlayIpcEvent, OverlayWindowItem, PeerMonitorItem, PeerSummary, SetupStateSnapshot,
 };
 use raw_window_handle::HasWindowHandle;
 use slint::{
@@ -56,13 +56,15 @@ enum UiCommand {
     DetachVdd,
     StopWindowStream(Option<u64>),
     ConnectPeer(String),
-    DisconnectPeer,
+    /// Short id of the PC.
+    DisconnectPeer(String),
     RespondPairing {
         peer_id: PeerId,
         approve: bool,
     },
     UnpairPeer(String),
-    SetQuickEdge(ScreenEdge),
+    /// Edge for a connected PC, given by its short id.
+    SetQuickEdge(String, ScreenEdge),
     FocusWindow {
         peer_id: PeerId,
         window_id: WindowId,
@@ -81,6 +83,7 @@ struct UiCache {
     latest_setup: Option<SetupStateSnapshot>,
     last_discovered: Vec<DiscoveredPeerItem>,
     last_paired: Vec<PeerSummary>,
+    last_connected: Vec<ConnectedPeer>,
     last_monitors: Vec<PeerMonitorItem>,
     has_rendered_lists: bool,
     last_incoming_code: Option<String>,
@@ -110,6 +113,7 @@ impl Default for UiCache {
             latest_setup: None,
             last_discovered: Vec::new(),
             last_paired: Vec::new(),
+            last_connected: Vec::new(),
             last_monitors: Vec::new(),
             has_rendered_lists: false,
             last_incoming_code: None,
@@ -258,7 +262,11 @@ fn render_filtered_peer_lists(
 ) {
     let discovered: Vec<DiscoveredPeerRow> = discovered_src
         .iter()
-        .filter(|d| matches_device_filter(filter, &[&d.display_name, &d.endpoint]))
+        .filter(|d| {
+            let connected = |p: &PeerSummary| p.connected && p.peer_id == d.peer_id;
+            !paired_src.iter().any(connected)
+                && matches_device_filter(filter, &[&d.display_name, &d.endpoint])
+        })
         .map(|d| DiscoveredPeerRow {
             name: d.display_name.as_str().into(),
             endpoint: d.endpoint.as_str().into(),
@@ -667,6 +675,7 @@ fn apply_setup_snapshot(
 ) {
     cache.local_peer_id = Some(snap.local_peer_id);
     let has_peer = snap.connected_peer.is_some();
+    let controlled = snap.connected_peers.iter().find(|p| p.controlled);
     let d = &snap.diagnostics;
 
     let rtt_text = if has_peer {
@@ -676,7 +685,7 @@ fn apply_setup_snapshot(
     };
     let tray_status = if !has_peer {
         TrayStatus::Standby
-    } else if d.input_state.starts_with("Controlling") || d.input_state.starts_with("Controlled") {
+    } else if controlled.is_some() || d.input_state.starts_with("Controlled") {
         TrayStatus::Controlling
     } else {
         TrayStatus::Connected
@@ -687,6 +696,10 @@ fn apply_setup_snapshot(
         .map(String::as_str)
         .unwrap_or("127.0.0.1");
     let tray_tooltip = match &snap.connected_peer {
+        Some(_) if snap.connected_peers.len() > 1 => match controlled {
+            Some(peer) => format!("Yest KVM: Controlling {}", peer.display_name),
+            None => format!("Yest KVM: {} PCs connected", snap.connected_peers.len()),
+        },
         Some(peer) => format!(
             "Yest KVM: {} ({}, {rtt_text})",
             d.input_state, peer.display_name
@@ -958,13 +971,20 @@ fn apply_setup_snapshot(
     }
     cache.has_rendered_lists = true;
 
-    let active_edge = snap
-        .links
-        .iter()
-        .find(|l| l.source_peer == snap.local_peer_id)
-        .map(|l| edge_label(l.source_edge))
-        .unwrap_or("");
-    s.set_active_edge(active_edge.into());
+    if cache.last_connected != snap.connected_peers {
+        let rows: Vec<ConnectedPeerRow> = snap
+            .connected_peers
+            .iter()
+            .map(|p| ConnectedPeerRow {
+                name: p.display_name.as_str().into(),
+                peer_hex: p.peer_id.short_hex().into(),
+                edge: p.edge.map_or("", edge_label).into(),
+                main: p.main,
+            })
+            .collect();
+        s.set_connected_peers(ModelRc::from(Rc::new(VecModel::from(rows))));
+        cache.last_connected = snap.connected_peers.clone();
+    }
 
     s.set_diag_last_error(snap.last_error.as_deref().unwrap_or("").into());
     if cache.last_logged_status.as_deref() != Some(snap.connection_status.as_str()) {
@@ -1062,6 +1082,13 @@ async fn apply_latest_snapshot(
             }
         });
     }
+}
+
+fn connected_peer(cache: &Mutex<UiCache>, short_id: &str) -> Option<PeerId> {
+    let guard = cache.lock().expect("ui cache mutex");
+    let peers = &guard.latest_setup.as_ref()?.connected_peers;
+    let peer = peers.iter().find(|p| p.peer_id.short_hex() == short_id)?;
+    Some(peer.peer_id)
 }
 
 /// Apps to list for streaming: those on this PC, then those on the connected PC.
@@ -1574,9 +1601,13 @@ async fn send_ipc_command(
                 set_settings_banner(weak_settings, cache, format!("Daemon offline: {e}"), true);
             }
         },
-        UiCommand::DisconnectPeer => {
+        UiCommand::DisconnectPeer(short_id) => {
+            let peer_id = connected_peer(cache, &short_id);
             if let Ok(mut client) = IpcClient::connect(DEFAULT_IPC_ENDPOINT).await {
-                match client.request(&IpcRequest::DisconnectPeer).await {
+                match client
+                    .request(&IpcRequest::DisconnectPeer { peer_id })
+                    .await
+                {
                     Ok(IpcResponse::Ok { message }) => {
                         set_settings_banner(weak_settings, cache, message, false);
                     }
@@ -1636,7 +1667,8 @@ async fn send_ipc_command(
                 }
             }
         }
-        UiCommand::SetQuickEdge(edge) => {
+        UiCommand::SetQuickEdge(short_id, edge) => {
+            let picked = connected_peer(cache, &short_id);
             let link_params = {
                 let guard = cache.lock().expect("ui cache mutex");
                 guard.latest_setup.as_ref().and_then(|snap| {
@@ -1644,10 +1676,8 @@ async fn send_ipc_command(
                         .monitors
                         .iter()
                         .find(|m| m.peer_id == snap.local_peer_id)?;
-                    let target_peer = snap
-                        .connected_peer
-                        .as_ref()
-                        .map(|p| p.peer_id)
+                    let target_peer = picked
+                        .or_else(|| snap.connected_peer.as_ref().map(|p| p.peer_id))
                         .or_else(|| snap.paired_peers.first().map(|p| p.peer_id))?;
                     let target_mon = snap
                         .monitors
@@ -2605,8 +2635,8 @@ fn main() {
 
     settings.on_disconnect_peer({
         let tx = cmd_tx.clone();
-        move || {
-            let _ = tx.send(UiCommand::DisconnectPeer);
+        move |short_id| {
+            let _ = tx.send(UiCommand::DisconnectPeer(short_id.into()));
             let _ = tx.send(UiCommand::RefreshSetupState);
         }
     });
@@ -2638,9 +2668,9 @@ fn main() {
 
     settings.on_set_quick_edge({
         let tx = cmd_tx.clone();
-        move |edge_name| {
+        move |short_id, edge_name| {
             if let Some(edge) = parse_quick_edge(&edge_name) {
-                let _ = tx.send(UiCommand::SetQuickEdge(edge));
+                let _ = tx.send(UiCommand::SetQuickEdge(short_id.into(), edge));
                 let _ = tx.send(UiCommand::RefreshSetupState);
             }
         }
@@ -3109,6 +3139,43 @@ mod tests {
         ui.set_local_stream_windows(rows(&[("Orca", "Orca"), ("ms-teams", "Chat | Teams")]));
         ui.show().unwrap();
         write_window_png(&window, 980, 1100, "streaming-list");
+    }
+
+    /// Renders the first page with several PCs to `target/connections-*.png` for a look.
+    #[test]
+    #[ignore = "writes images; run alone: cargo test -p kvm-ui -- --ignored render_connections"]
+    fn render_connections_preview() {
+        let window = offscreen_window();
+        let ui = SettingsWindow::new().unwrap();
+        let row = |name: &str, edge: &str, main| ConnectedPeerRow {
+            name: name.into(),
+            peer_hex: "3f9a01c2".into(),
+            edge: edge.into(),
+            main,
+        };
+        let show = |rows: Vec<ConnectedPeerRow>, name| {
+            ui.set_has_connected_peer(!rows.is_empty());
+            ui.set_connected_peers(ModelRc::from(Rc::new(VecModel::from(rows))));
+            ui.show().unwrap();
+            write_window_png(&window, 980, 760, name);
+        };
+        ui.set_diag_rtt_text("0.8 ms".into());
+        ui.set_discovered_peers(ModelRc::from(Rc::new(VecModel::from(vec![
+            DiscoveredPeerRow {
+                name: "OFFICE".into(),
+                endpoint: "192.168.1.20:24800".into(),
+            },
+        ]))));
+        show(Vec::new(), "connections-none");
+        show(vec![row("DESKTOP", "Right", true)], "connections-one");
+        show(
+            vec![
+                row("DESKTOP", "Right", true),
+                row("LAPTOP", "Left", false),
+                row("MINI-PC", "", false),
+            ],
+            "connections-three",
+        );
     }
 
     /// Renders the settings page to `target/settings-*.png` for a look.

@@ -188,6 +188,11 @@ impl InputCapture for Seat {
         }
         if state.capture.is_none() {
             let mut capture = (self.hub.make)();
+            // The main session turns it on. Without one nobody would open the switcher.
+            let config = CaptureConfig {
+                swallow_alt_tab: false,
+                ..config
+            };
             let events = capture.start(config, self.coalescer())?;
             state.capture = Some(capture);
             let hub = Arc::downgrade(&self.hub);
@@ -229,7 +234,12 @@ impl InputCapture for Seat {
         self.set_forwarding_active(false);
         let mut state = self.hub.lock();
         state.seats.retain(|(id, _)| *id != self.id);
-        state.main.take_if(|id| *id == self.id);
+        if state.main.take_if(|id| *id == self.id).is_some()
+            && let Some(capture) = &mut state.capture
+        {
+            capture.set_overlay_active(false);
+            capture.set_swallow_alt_tab(false);
+        }
         if !state.seats.is_empty() {
             return Ok(());
         }
@@ -251,19 +261,22 @@ mod tests {
     use std::time::Duration;
 
     /// Stands in for the hook of Windows.
-    struct Hook(flume::Receiver<CapturedInputEvent>, Arc<Mutex<Vec<bool>>>);
+    struct Hook(flume::Receiver<CapturedInputEvent>, Arc<Mutex<bool>>);
 
     impl InputCapture for Hook {
         fn start(
             &mut self,
-            _: CaptureConfig,
+            config: CaptureConfig,
             _: Arc<LockFreeDeltaCoalescer>,
         ) -> Result<flume::Receiver<CapturedInputEvent>, CaptureError> {
+            self.set_swallow_alt_tab(config.swallow_alt_tab);
             Ok(self.0.clone())
         }
 
-        fn set_forwarding_active(&mut self, active: bool) {
-            self.1.lock().unwrap().push(active);
+        fn set_forwarding_active(&mut self, _: bool) {}
+
+        fn set_swallow_alt_tab(&mut self, swallow: bool) {
+            *self.1.lock().unwrap() = swallow;
         }
 
         fn stop(&mut self) -> Result<(), CaptureError> {
@@ -284,8 +297,14 @@ mod tests {
     }
 
     fn three_pcs() -> (flume::Sender<CapturedInputEvent>, [(Seat, Events); 2]) {
+        three_pcs_with(Arc::default())
+    }
+
+    fn three_pcs_with(
+        alt_tab: Arc<Mutex<bool>>,
+    ) -> (flume::Sender<CapturedInputEvent>, [(Seat, Events); 2]) {
         let (hook, events) = flume::unbounded();
-        let hub = InputHub::new(move || Box::new(Hook(events.clone(), Arc::default())));
+        let hub = InputHub::new(move || Box::new(Hook(events.clone(), alt_tab.clone())));
         let seats = [(); 2].map(|()| {
             let mut seat = hub.seat();
             let events = seat
@@ -315,6 +334,21 @@ mod tests {
 
         c.stop().unwrap();
         assert!(!b.other_has_turn(), "a closed session keeps nothing");
+    }
+
+    #[test]
+    fn windows_keeps_its_own_alt_tab_unless_the_main_session_takes_it() {
+        let taken = Arc::new(Mutex::new(false));
+        let (_hook, [(mut b, _), (mut c, _)]) = three_pcs_with(taken.clone());
+        assert!(!*taken.lock().unwrap(), "nobody is the main one yet");
+        c.make_main();
+        b.set_swallow_alt_tab(true);
+        assert!(!*taken.lock().unwrap(), "b is not the main one");
+        c.set_swallow_alt_tab(true);
+        assert!(*taken.lock().unwrap());
+        c.stop().unwrap();
+        assert!(!*taken.lock().unwrap(), "nobody would open the switcher");
+        assert!(!b.is_main());
     }
 
     #[test]

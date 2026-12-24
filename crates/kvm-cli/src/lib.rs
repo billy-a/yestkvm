@@ -50,7 +50,7 @@ pub fn print_help() {
     println!("    peers               List paired local peers");
     println!("    add-peer <ip:port>  Register manual LAN endpoint fallback (bypass mDNS)");
     println!("    connect <ip[:port]> Initiate Noise pairing/connection via running daemon");
-    println!("    disconnect          Close the active remote peer session cleanly");
+    println!("    disconnect [PC]     Disconnect from one PC, by name or hex-id, or from all");
     println!("    unpair <hex-id>     Remove a pinned peer from OS keystore");
     println!("    p2p <scan|on|off>   Scan or toggle Direct Wi-Fi P2P (\"net-merge\") transport");
     println!(
@@ -377,7 +377,27 @@ where
                 .enable_all()
                 .build()
                 .expect("build CLI runtime");
-            match rt.block_on(query_daemon(IpcRequest::DisconnectPeer)) {
+            let peer_id = match args.next() {
+                None => None,
+                Some(wanted) => {
+                    let peers = match rt.block_on(query_daemon(IpcRequest::ListPeers)) {
+                        Ok(IpcResponse::Peers(peers)) => peers,
+                        _ => Vec::new(),
+                    };
+                    let found = peers.iter().find(|p| {
+                        p.connected
+                            && (p.display_name.eq_ignore_ascii_case(&wanted)
+                                || p.peer_id.short_hex() == wanted
+                                || p.peer_id.to_string() == wanted)
+                    });
+                    let Some(peer) = found else {
+                        eprintln!("Not connected to {wanted}.");
+                        return 1;
+                    };
+                    Some(peer.peer_id)
+                }
+            };
+            match rt.block_on(query_daemon(IpcRequest::DisconnectPeer { peer_id })) {
                 Ok(IpcResponse::Ok { message }) => {
                     println!("{message}");
                     0

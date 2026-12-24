@@ -184,33 +184,6 @@ impl HybridListener {
         self.video_broker.clone()
     }
 
-    /// Only hands out video sockets and refuses new sessions.
-    pub async fn pump_video_accepts(&self) {
-        loop {
-            match self.tcp_listener.accept().await {
-                Ok((mut stream, _addr)) => {
-                    let _ = stream.set_nodelay(true);
-                    configure_low_latency_tcp_stream(&stream);
-                    let mut preamble = [0u8; 2];
-                    if tokio::time::timeout(
-                        Duration::from_secs(2),
-                        stream.read_exact(&mut preamble),
-                    )
-                    .await
-                    .is_ok_and(|r| r.is_ok())
-                        && preamble == [PROTOCOL_VERSION, HANDSHAKE_MODE_VIDEO_STREAM]
-                    {
-                        let broker = self.video_broker.clone();
-                        tokio::spawn(async move {
-                            dispatch_video_stream(stream, broker).await;
-                        });
-                    }
-                }
-                Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
-            }
-        }
-    }
-
     /// Accepts and authenticates one incoming peer connection.
     pub async fn accept(&self, policy: PeerAuthPolicy) -> Result<HybridSession, TransportError> {
         loop {
@@ -345,8 +318,9 @@ impl HybridListener {
             _ => self.udp_bind_addr,
         };
         let udp_socket = match bind_udp_socket(udp_req, remote_addr.ip()).await {
-            // The session with another PC has the usual port. The other side is told which it is.
-            Err(TransportError::Io(e)) if e.kind() == std::io::ErrorKind::AddrInUse => {
+            // The session with another PC has the usual port, or Windows keeps it for itself. The
+            // other side is told which one it is.
+            Err(TransportError::Io(_)) if udp_req.port() != 0 => {
                 bind_udp_socket(SocketAddr::new(udp_req.ip(), 0), remote_addr.ip()).await?
             }
             other => other?,

@@ -9,6 +9,7 @@ pub mod file_drag;
 pub mod file_link;
 
 pub mod p2p;
+mod peers;
 pub mod runtime;
 pub mod window_sync;
 

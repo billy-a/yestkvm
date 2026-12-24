@@ -27,6 +27,15 @@ export struct PairedPeerRow {
     connected: bool,
 }
 
+// A PC with a running session.
+export struct ConnectedPeerRow {
+    name: string,
+    peer-hex: string,
+    edge: string,
+    // Has streaming and the shared Alt+Tab, which work with one PC at a time.
+    main: bool,
+}
+
 export struct LocalWindowRow {
     window-id-str: string,
     app-name: string,
@@ -751,7 +760,9 @@ export component SettingsWindow inherits Window {
     in property <[DiscoveredPeerRow]> discovered-peers: [];
     in property <[PairedPeerRow]> paired-peers: [];
     in property <[string]> monitors: [];
-    in property <string> active-edge: "";
+    in property <[ConnectedPeerRow]> connected-peers: [];
+    // One for each edge of the screen.
+    out property <bool> can-connect: root.connected-peers.length < 4;
 
     in property <string> diag-rtt-text: "-- ms";
     in property <int> diag-rtt-level: -1;
@@ -795,10 +806,10 @@ export component SettingsWindow inherits Window {
     callback open-display-settings();
     callback refresh-displays();
     callback connect-peer(string);
-    callback disconnect-peer();
+    callback disconnect-peer(/* peer-hex */ string);
     callback approve-pairing(bool);
     callback unpair-peer(string);
-    callback set-quick-edge(string);
+    callback set-quick-edge(/* peer-hex, empty for the last one */ string, /* edge */ string);
     callback copy-local-address();
     callback open-network-settings();
     callback refresh-requested();
@@ -1184,8 +1195,8 @@ export component SettingsWindow inherits Window {
                                 background: Theme.border-subtle;
                             }
 
-                            // Row 2: Desk Edge Segmented Control
-                            HorizontalLayout {
+                            // Row 2: Which edge leads to which PC
+                            if root.connected-peers.length == 0: HorizontalLayout {
                                 padding-left: 14px;
                                 padding-right: 14px;
                                 padding-top: 10px;
@@ -1201,11 +1212,10 @@ export component SettingsWindow inherits Window {
                                         color: Theme.ink-primary;
                                         font-size: 13px;
                                         font-weight: 500;
+                                        overflow: elide;
                                     }
                                     Text {
-                                        text: root.active-edge == ""
-                                            ? "Pick which edge crosses to the other PC. The return edge syncs on its own."
-                                            : "Active edge: " + root.active-edge + " (return edge synced)";
+                                        text: "Pick which edge crosses to the other PC. The return edge syncs on its own.";
                                         color: Theme.ink-secondary;
                                         font-size: 11px;
                                         overflow: elide;
@@ -1215,8 +1225,50 @@ export component SettingsWindow inherits Window {
                                 WinSegmentedEdge {
                                     width: 286px;
                                     y: (parent.height - self.height) / 2;
-                                    active-edge: root.active-edge;
-                                    selected(e) => { root.set-quick-edge(e); }
+                                    active-edge: "";
+                                    selected(e) => { root.set-quick-edge("", e); }
+                                }
+                            }
+                            for p[idx] in root.connected-peers: VerticalLayout {
+                                if idx > 0: Rectangle {
+                                    height: 1px;
+                                    background: Theme.border-subtle;
+                                }
+
+                                HorizontalLayout {
+                                    padding-left: 14px;
+                                    padding-right: 14px;
+                                    padding-top: 10px;
+                                    padding-bottom: 10px;
+                                    spacing: 12px;
+
+                                    VerticalLayout {
+                                        horizontal-stretch: 1;
+                                        alignment: center;
+                                        spacing: 1px;
+                                        Text {
+                                            text: root.connected-peers.length > 1 ? "Edge to " + p.name : "Desk edge";
+                                            color: Theme.ink-primary;
+                                            font-size: 13px;
+                                            font-weight: 500;
+                                            overflow: elide;
+                                        }
+                                        Text {
+                                            text: p.edge == ""
+                                                ? "Pick which edge crosses to " + p.name + ". The return edge syncs on its own."
+                                                : "Active edge: " + p.edge + " (return edge synced)";
+                                            color: Theme.ink-secondary;
+                                            font-size: 11px;
+                                            overflow: elide;
+                                        }
+                                    }
+
+                                    WinSegmentedEdge {
+                                        width: 286px;
+                                        y: (parent.height - self.height) / 2;
+                                        active-edge: p.edge;
+                                        selected(e) => { root.set-quick-edge(p.peer-hex, e); }
+                                    }
                                 }
                             }
                         }
@@ -1230,7 +1282,7 @@ export component SettingsWindow inherits Window {
                             vertical-alignment: center;
                         }
                         Text {
-                            text: root.has-connected-peer ? "1 active session" : (root.discovered-peers.length > 0 ? root.discovered-peers.length + " discovered on LAN" : "Scanning via mDNS");
+                            text: root.connected-peers.length > 0 ? root.connected-peers.length + " connected" : (root.discovered-peers.length > 0 ? root.discovered-peers.length + " discovered on LAN" : "Scanning via mDNS");
                             color: Theme.ink-muted;
                             font-size: 11px;
                             vertical-alignment: center;
@@ -1244,8 +1296,13 @@ export component SettingsWindow inherits Window {
                         border-color: Theme.border-subtle;
 
                         VerticalLayout {
-                            for p in root.paired-peers: VerticalLayout {
-                                if p.connected: Rectangle {
+                            for p[idx] in root.connected-peers: VerticalLayout {
+                                if idx > 0: Rectangle {
+                                    height: 1px;
+                                    background: Theme.border-subtle;
+                                }
+
+                                Rectangle {
                                     height: 48px;
                                     background: Theme.accent-subtle;
 
@@ -1274,10 +1331,11 @@ export component SettingsWindow inherits Window {
                                                 overflow: elide;
                                             }
                                             Text {
-                                                text: "Connected · Peer " + p.peer-hex + " · " + root.diag-rtt-text;
+                                                text: "Connected · Peer " + p.peer-hex + (p.main ? " · " + root.diag-rtt-text : "") + (p.main && root.connected-peers.length > 1 ? " · streaming and Alt+Tab" : "");
                                                 color: Theme.accent;
                                                 font-family: "Consolas";
                                                 font-size: 11px;
+                                                overflow: elide;
                                             }
                                         }
 
@@ -1285,7 +1343,7 @@ export component SettingsWindow inherits Window {
                                             y: (parent.height - self.height) / 2;
                                             label: "Disconnect";
                                             variant: "danger";
-                                            clicked => { root.disconnect-peer(); }
+                                            clicked => { root.disconnect-peer(p.peer-hex); }
                                         }
                                     }
                                 }
@@ -1338,7 +1396,7 @@ export component SettingsWindow inherits Window {
                                         }
 
                                         Text {
-                                            text: root.has-connected-peer ? "Busy" : "Available";
+                                            text: root.can-connect ? "Available" : "4 PCs at most";
                                             color: Theme.ink-muted;
                                             font-size: 11px;
                                             vertical-alignment: center;
@@ -1348,7 +1406,7 @@ export component SettingsWindow inherits Window {
                                             y: (parent.height - self.height) / 2;
                                             label: "Connect";
                                             variant: "primary";
-                                            disabled: root.has-connected-peer;
+                                            disabled: !root.can-connect;
                                             clicked => { root.connect-peer(row.endpoint); }
                                         }
                                     }
@@ -1412,10 +1470,8 @@ export component SettingsWindow inherits Window {
                                         font-weight: 500;
                                     }
                                     Text {
-                                        text: root.has-connected-peer
-                                            ? "Session active on " + root.diag-remote-endpoint
-                                            : "TCP " + root.tcp-port-text + " + UDP " + root.udp-port-text + ", encrypted";
-                                        color: root.has-connected-peer ? Theme.accent : Theme.ink-secondary;
+                                        text: "TCP " + root.tcp-port-text + " + UDP " + root.udp-port-text + ", encrypted";
+                                        color: Theme.ink-secondary;
                                         font-size: 11px;
                                         overflow: elide;
                                     }
@@ -1456,26 +1512,20 @@ export component SettingsWindow inherits Window {
                                             }
                                         }
                                         accepted => {
-                                            if !root.has-connected-peer {
+                                            if root.can-connect {
                                                 root.connect-peer(root.manual-endpoint);
                                             }
                                         }
                                     }
                                 }
 
-                                if !root.has-connected-peer: WinButton {
+                                WinButton {
                                     width: 92px;
                                     y: (parent.height - self.height) / 2;
                                     label: "Connect";
                                     variant: "primary";
+                                    disabled: !root.can-connect;
                                     clicked => { root.connect-peer(root.manual-endpoint); }
-                                }
-                                if root.has-connected-peer: WinButton {
-                                    width: 92px;
-                                    y: (parent.height - self.height) / 2;
-                                    label: "Disconnect";
-                                    variant: "danger";
-                                    clicked => { root.disconnect-peer(); }
                                 }
                             }
 
@@ -1905,7 +1955,7 @@ export component SettingsWindow inherits Window {
                                             y: (parent.height - self.height) / 2;
                                             label: "Connect";
                                             variant: "primary";
-                                            disabled: root.has-connected-peer;
+                                            disabled: !root.can-connect;
                                             clicked => { root.connect-peer(row.endpoint); }
                                         }
                                     }
@@ -1992,7 +2042,7 @@ export component SettingsWindow inherits Window {
                                             y: (parent.height - self.height) / 2;
                                             label: "Disconnect";
                                             variant: "danger";
-                                            clicked => { root.disconnect-peer(); }
+                                            clicked => { root.disconnect-peer(p.peer-hex); }
                                         }
 
                                         WinButton {
