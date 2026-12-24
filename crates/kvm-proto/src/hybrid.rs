@@ -184,8 +184,7 @@ impl HybridListener {
         self.video_broker.clone()
     }
 
-    /// Pumps incoming `[PROTOCOL_VERSION, HANDSHAKE_MODE_VIDEO_STREAM]` sockets while an active
-    /// KVM session is running and [`Self::accept`] is not currently polled.
+    /// Only hands out video sockets and refuses new sessions.
     pub async fn pump_video_accepts(&self) {
         loop {
             match self.tcp_listener.accept().await {
@@ -214,28 +213,40 @@ impl HybridListener {
 
     /// Accepts and authenticates one incoming peer connection.
     pub async fn accept(&self, policy: PeerAuthPolicy) -> Result<HybridSession, TransportError> {
-        let (mut stream, remote_addr, preamble1) = loop {
-            let (mut stream, remote_addr) = self.tcp_listener.accept().await?;
-            stream.set_nodelay(true)?;
-            configure_low_latency_tcp_stream(&stream);
+        loop {
+            let (stream, remote_addr) = self.accept_socket().await?;
+            if let Some(session) = self.answer(stream, remote_addr, policy.clone()).await? {
+                return Ok(session);
+            }
+        }
+    }
 
-            let mut preamble = [0u8; 2];
-            stream.read_exact(&mut preamble).await?;
-            if preamble[0] != PROTOCOL_VERSION {
-                return Err(TransportError::Encryption(format!(
-                    "unsupported protocol version {}",
-                    preamble[0]
-                )));
-            }
-            if preamble[1] == HANDSHAKE_MODE_VIDEO_STREAM {
-                let broker = self.video_broker.clone();
-                tokio::spawn(async move {
-                    dispatch_video_stream(stream, broker).await;
-                });
-                continue;
-            }
-            break (stream, remote_addr, preamble[1]);
-        };
+    pub async fn accept_socket(&self) -> Result<(TcpStream, SocketAddr), TransportError> {
+        Ok(self.tcp_listener.accept().await?)
+    }
+
+    /// Finds out what an accepted socket is for. `None` when it was video for a running session.
+    pub async fn answer(
+        &self,
+        mut stream: TcpStream,
+        remote_addr: SocketAddr,
+        policy: PeerAuthPolicy,
+    ) -> Result<Option<HybridSession>, TransportError> {
+        stream.set_nodelay(true)?;
+        configure_low_latency_tcp_stream(&stream);
+        let mut preamble = [0u8; 2];
+        stream.read_exact(&mut preamble).await?;
+        if preamble[0] != PROTOCOL_VERSION {
+            return Err(TransportError::Encryption(format!(
+                "unsupported protocol version {}",
+                preamble[0]
+            )));
+        }
+        if preamble[1] == HANDSHAKE_MODE_VIDEO_STREAM {
+            dispatch_video_stream(stream, self.video_broker.clone()).await;
+            return Ok(None);
+        }
+        let preamble1 = preamble[1];
 
         let (mut hs, is_ik) = match preamble1 {
             HANDSHAKE_MODE_XX_PAIRING => {
@@ -333,7 +344,13 @@ impl HybridListener {
             }
             _ => self.udp_bind_addr,
         };
-        let udp_socket = bind_udp_socket(udp_req, remote_addr.ip()).await?;
+        let udp_socket = match bind_udp_socket(udp_req, remote_addr.ip()).await {
+            // The session with another PC has the usual port. The other side is told which it is.
+            Err(TransportError::Io(e)) if e.kind() == std::io::ErrorKind::AddrInUse => {
+                bind_udp_socket(SocketAddr::new(udp_req.ip(), 0), remote_addr.ip()).await?
+            }
+            other => other?,
+        };
         let local_udp_port = udp_socket.local_addr()?.port();
         let ack_setup = SessionSetup {
             udp_port: local_udp_port,
@@ -345,7 +362,7 @@ impl HybridListener {
         write_encrypted_payload(&mut tcp_write, &transport_mutex, &ack_bytes).await?;
 
         let remote_udp_addr = SocketAddr::new(remote_addr.ip(), remote_setup.udp_port);
-        Ok(HybridSession::spawn_tasks(
+        Ok(Some(HybridSession::spawn_tasks(
             PeerId::from_bytes(remote_pub),
             remote_setup.display_name,
             remote_udp_addr,
@@ -358,7 +375,7 @@ impl HybridListener {
             tcp_read,
             tcp_write,
             self.config,
-        ))
+        )))
     }
 }
 
@@ -1111,6 +1128,7 @@ pub struct CoalescerPump {
     coalescer: Arc<LockFreeDeltaCoalescer>,
     session: Arc<dyn TransportSession>,
     next_seq: AtomicU64,
+    paused: AtomicBool,
 }
 
 impl CoalescerPump {
@@ -1119,11 +1137,23 @@ impl CoalescerPump {
             coalescer,
             session,
             next_seq: AtomicU64::new(1),
+            paused: AtomicBool::new(false),
+        }
+    }
+
+    /// Several sessions can share one coalescer. Only the one that has the mouse may drain it.
+    pub fn set_paused(&self, paused: bool) {
+        if self.paused.swap(paused, Ordering::AcqRel) && !paused {
+            // Movement from before belongs to another PC.
+            let _ = self.coalescer.drain();
         }
     }
 
     /// Zero-wait flush called immediately before discrete clicks, scroll, or keyboard events.
     pub fn flush_now(&self) -> Result<bool, TransportError> {
+        if self.paused.load(Ordering::Acquire) {
+            return Ok(false);
+        }
         let drained = self.coalescer.drain();
         if drained.dx == 0 && drained.dy == 0 {
             return Ok(false);

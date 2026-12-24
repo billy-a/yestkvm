@@ -1,3 +1,4 @@
+pub mod hub;
 pub mod logic;
 pub mod mock;
 
@@ -44,6 +45,8 @@ pub enum CapturedInputEvent {
     SwitchPc,
     /// The hotkey that turns the cursor lock on or off.
     ToggleCursorLock,
+    /// Another session has the mouse and keyboard now, see [`hub`].
+    TurnLost,
 }
 
 /// Configuration for the platform input capture hook.
@@ -87,4 +90,9 @@ pub trait InputCapture: Send {
     fn set_hotkeys(&mut self, _switch_pc: Option<Hotkey>, _toggle_lock: Option<Hotkey>) {}
 
     fn stop(&mut self) -> Result<(), CaptureError>;
+
+    /// Set when the capture is shared with sessions to other PCs.
+    fn seat(&self) -> Option<hub::Seat> {
+        None
+    }
 }

@@ -7,6 +7,7 @@ use kvm_core::{
     ModifierState, MonitorLink, MonitorRect, MonitorTopology, MouseButtonState, NetworkQuality,
     Options, PeerId, ScreenEdge, StreamCursor, StreamInputEvent, StreamTarget, WindowId,
 };
+use kvm_input_capture::hub::{CursorHome, Seat};
 use kvm_input_capture::logic::vk_to_modifier;
 use kvm_input_capture::{CaptureConfig, CapturedInputEvent, InputCapture};
 use kvm_input_emulation::{EmulatedInputEvent, InputEmulation};
@@ -34,6 +35,14 @@ pub struct SessionCoordinator {
     pump_handle: Option<JoinHandle<()>>,
     capture: Box<dyn InputCapture>,
     capture_rx: flume::Receiver<CapturedInputEvent>,
+    /// Set when there can be sessions with other PCs next to this one.
+    seat: Option<Seat>,
+    /// Input from the peer is going on to a third PC, where its user moved the cursor.
+    relaying: bool,
+    /// The peer got the cursor here while the mouse of this PC was on a third one. When a leave
+    /// message follows right away, it was this PC's own mouse coming back the other way round, and
+    /// the cursor must stay where it is.
+    came_home: Option<Instant>,
     emulation: Box<dyn InputEmulation>,
     switcher: UnifiedSwitcherEngine,
     clipboard_engine: ClipboardSyncEngine,
@@ -53,7 +62,7 @@ pub struct SessionCoordinator {
     /// Corner where the cursor waits while the other PC has the mouse.
     parked: Option<(i32, i32)>,
     /// Where the cursor was before it was parked.
-    before_park: Option<(i32, i32)>,
+    cursor_home: CursorHome,
     displays_changed: Option<Instant>,
     topology: MonitorTopology,
     edge_detector: EdgeDetector,
@@ -160,7 +169,9 @@ impl SessionCoordinator {
         initial_forwarding: bool,
         clipboard_enabled: bool,
     ) -> Result<Self, String> {
-        let coalescer = Arc::new(LockFreeDeltaCoalescer::new());
+        let seat = capture.seat();
+        let coalescer = seat.as_ref().map(Seat::coalescer).unwrap_or_default();
+        let cursor_home = seat.as_ref().map(Seat::cursor_home).unwrap_or_default();
         let capture_rx = capture
             .start(CaptureConfig::default(), Arc::clone(&coalescer))
             .map_err(|e| format!("start input capture: {e}"))?;
@@ -168,6 +179,7 @@ impl SessionCoordinator {
 
         let transport: Arc<dyn TransportSession> = session.clone();
         let pump = Arc::new(CoalescerPump::new(Arc::clone(&coalescer), transport));
+        pump.set_paused(!initial_forwarding);
         let pump_stop = Arc::new(AtomicBool::new(false));
         let pump_handle = Some(pump.spawn(network_quality, Arc::clone(&pump_stop)));
 
@@ -181,6 +193,9 @@ impl SessionCoordinator {
             pump_handle,
             capture,
             capture_rx,
+            seat,
+            relaying: false,
+            came_home: None,
             emulation,
             switcher,
             clipboard_engine: ClipboardSyncEngine::new(clipboard_enabled),
@@ -193,7 +208,7 @@ impl SessionCoordinator {
             dragging_peer_files: false,
             options: Options::default(),
             parked: None,
-            before_park: None,
+            cursor_home,
             displays_changed: None,
             topology: MonitorTopology::new(),
             edge_detector: EdgeDetector::default(),
@@ -405,7 +420,41 @@ impl SessionCoordinator {
             self.entered_at = None;
         }
         self.forwarding_active = active;
+        self.pump.set_paused(!active);
         self.capture.set_forwarding_active(active);
+    }
+
+    /// Whether this session has what only one can have: Alt+Tab over both PCs and streaming.
+    fn is_main(&self) -> bool {
+        self.seat.as_ref().is_none_or(Seat::is_main)
+    }
+
+    /// The mouse and keyboard are on a third PC.
+    fn away_with_another(&self) -> bool {
+        self.seat.as_ref().is_some_and(Seat::other_has_turn)
+    }
+
+    /// Hands input of the peer on when its user moved the cursor from here to a third PC.
+    fn relay(&mut self, event: CapturedInputEvent) -> bool {
+        let relayed =
+            self.remote_controlling_us && self.seat.as_ref().is_some_and(|seat| seat.relay(event));
+        if relayed && !self.relaying {
+            // Their release will go to the third PC.
+            self.release_local_inbound_modifiers();
+        }
+        self.relaying = relayed;
+        relayed
+    }
+
+    /// The peer no longer controls this PC, so nor the PC it reached through this one. It may not
+    /// have sent anything there yet, so `relaying` doesn't tell.
+    fn end_relay(&mut self) {
+        self.relaying = false;
+        if self.remote_controlling_us
+            && let Some(seat) = &self.seat
+        {
+            seat.end_other_turn();
+        }
     }
 
     pub fn is_overlay_active(&self) -> bool {
@@ -481,10 +530,13 @@ impl SessionCoordinator {
 
     fn park_local_cursor(&mut self) {
         if self.parked.is_none() {
-            self.before_park = self
-                .switcher
-                .cursor_pos()
-                .filter(|(x, y)| !self.on_virtual_monitor(*x, *y));
+            // With another PC in between it is still parked from before.
+            if !self.away_with_another() {
+                *self.cursor_home.lock().expect("cursor home poisoned") = self
+                    .switcher
+                    .cursor_pos()
+                    .filter(|(x, y)| !self.on_virtual_monitor(*x, *y));
+            }
         }
         self.parked = self
             .topology
@@ -573,11 +625,12 @@ impl SessionCoordinator {
     /// Puts the cursor where it was before the other PC got the mouse.
     fn restore_cursor(&mut self) {
         let local = self.switcher.local_peer_id();
-        if let Some((x, y)) = self
-            .before_park
-            .take()
-            .or_else(|| self.topology.primary_center(local))
-        {
+        let home = self
+            .cursor_home
+            .lock()
+            .expect("cursor home poisoned")
+            .take();
+        if let Some((x, y)) = home.or_else(|| self.topology.primary_center(local)) {
             let _ = self
                 .emulation
                 .emit(EmulatedInputEvent::MouseMoveAbs { x, y });
@@ -1100,9 +1153,14 @@ impl SessionCoordinator {
         cursor_x: i32,
         cursor_y: i32,
     ) -> Option<(ScreenEdge, EdgeTransition)> {
+        if self.away_with_another() {
+            return None;
+        }
         if self.on_virtual_monitor(cursor_x, cursor_y) {
             self.drag_edge_since = None;
-            self.bring_cursor_back(cursor_x, cursor_y);
+            if self.is_main() {
+                self.bring_cursor_back(cursor_x, cursor_y);
+            }
             return None;
         }
         self.last_hidden_cursor = None;
@@ -1201,9 +1259,16 @@ impl SessionCoordinator {
     fn controlled_by_peer(&mut self) {
         self.parked = None;
         self.forwarding_active = false;
+        self.pump.set_paused(true);
         self.capture.set_forwarding_active(false);
         self.remote_controlling_us = true;
         self.returned_cursor = false;
+        self.relaying = false;
+        self.came_home = None;
+        if let Some(seat) = self.seat.as_ref().filter(|s| s.other_has_turn()) {
+            seat.end_other_turn();
+            self.came_home = Some(Instant::now());
+        }
         self.entered_at = Some(Instant::now());
         self.edge_detector.mark_returned();
     }
@@ -1287,9 +1352,14 @@ impl SessionCoordinator {
                             acc_dx.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
                             acc_dy.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
                         );
+                        let relayed = self.relay(CapturedInputEvent::MouseDelta {
+                            dx: acc_dx.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+                            dy: acc_dy.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+                        });
                         // Moving the parked cursor could push it over an edge, and this PC would
                         // then take over the peer with the peer's own mouse.
-                        if (dx != 0 || dy != 0)
+                        if !relayed
+                            && (dx != 0 || dy != 0)
                             && !self.returned_cursor
                             && let Err(err) = self
                                 .emulation
@@ -1298,6 +1368,7 @@ impl SessionCoordinator {
                             tracing::warn!(%err, "mouse delta skipped (UIPI or desktop state)");
                         }
                         if self.remote_controlling_us
+                            && !relayed
                             && !self.inbound_mouse_buttons.any_pressed()
                             && self
                                 .entered_at
@@ -1433,6 +1504,11 @@ impl SessionCoordinator {
                 self.last_input_activity = Instant::now();
                 self.set_cursor_locked(!self.cursor_locked);
             }
+            CapturedInputEvent::TurnLost => {
+                if self.forwarding_active && !self.seat.as_ref().is_some_and(Seat::has_turn) {
+                    self.set_forwarding_active(false);
+                }
+            }
             CapturedInputEvent::OverlayTrigger => {
                 self.last_input_activity = Instant::now();
                 if self.forwarding_active {
@@ -1527,6 +1603,13 @@ impl SessionCoordinator {
                 pressed,
             } => {
                 self.last_input_activity = Instant::now();
+                if self.relay(CapturedInputEvent::Key {
+                    scan_code,
+                    virtual_key,
+                    pressed,
+                }) {
+                    return Ok(());
+                }
                 if let Some(mod_key) = vk_to_modifier(virtual_key) {
                     self.inbound_modifiers.set_pressed(mod_key, pressed);
                 }
@@ -1540,6 +1623,9 @@ impl SessionCoordinator {
             }
             ControlMessage::MouseButton { button, pressed } => {
                 self.last_input_activity = Instant::now();
+                if self.relay(CapturedInputEvent::MouseButton { button, pressed }) {
+                    return Ok(());
+                }
                 self.inbound_mouse_buttons.set_pressed(button, pressed);
                 if button == 1 && !pressed {
                     self.end_drag();
@@ -1553,6 +1639,9 @@ impl SessionCoordinator {
             }
             ControlMessage::MouseWheel { delta_x, delta_y } => {
                 self.last_input_activity = Instant::now();
+                if self.relay(CapturedInputEvent::MouseWheel { delta_x, delta_y }) {
+                    return Ok(());
+                }
                 if let Err(err) = self
                     .emulation
                     .emit(EmulatedInputEvent::MouseWheel { delta_x, delta_y })
@@ -1577,11 +1666,19 @@ impl SessionCoordinator {
                 self.restore_cursor();
             }
             ControlMessage::ScreenEdgeLeave => {
+                self.end_relay();
                 self.remote_controlling_us = false;
                 self.returned_cursor = false;
                 self.entered_at = None;
                 self.release_local_inbound_modifiers();
-                self.park_local_cursor();
+                const WAY_ROUND: Duration = Duration::from_secs(1);
+                if self
+                    .came_home
+                    .take()
+                    .is_none_or(|t| t.elapsed() > WAY_ROUND)
+                {
+                    self.park_local_cursor();
+                }
             }
             ControlMessage::ScreenEdgeReturn { edge: _, x, y } => {
                 self.drag_held = self.outbound_mouse_buttons.any_pressed();
@@ -1922,6 +2019,7 @@ impl Drop for SessionCoordinator {
         if let Some(handle) = self.pump_handle.take() {
             handle.abort();
         }
+        self.end_relay();
         let _ = self.capture.stop();
         self.release_local_inbound_modifiers();
     }
