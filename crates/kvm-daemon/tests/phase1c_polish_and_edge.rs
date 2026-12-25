@@ -785,6 +785,7 @@ async fn setup_center_ipc_roundtrips_state_connect_pairing_and_disconnect() {
                         connection_status: status.clone(),
                         connected_peer: None,
                         connected_peers: Vec::new(),
+                        local_devices: Default::default(),
                         pending_pairing: pending.clone(),
                         discovered_peers: vec![DiscoveredPeerItem {
                             peer_id: remote_peer,

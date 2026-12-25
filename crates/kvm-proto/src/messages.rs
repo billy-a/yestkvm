@@ -1,6 +1,6 @@
 use kvm_core::{
-    MonitorLink, MonitorRect, PadState, PeerId, ScreenEdge, StreamCursor, StreamInputEvent,
-    StreamSpawnMode, StreamTarget, WindowId, WindowInfo,
+    DeviceDrivers, MonitorLink, MonitorRect, PadState, PeerId, ScreenEdge, StreamCursor,
+    StreamInputEvent, StreamSpawnMode, StreamTarget, WindowId, WindowInfo,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -345,8 +345,11 @@ pub enum ControlMessage {
     GamepadError {
         message: String,
     },
-    /// The sender got a driver for microphones or gamepads, so ones it refused can be sent again.
-    DriverReady,
+    /// Which devices of the receiver the sender can show to its programs. Sent at the start and
+    /// whenever it changes.
+    DriverStatus {
+        drivers: DeviceDrivers,
+    },
 }
 
 impl ControlMessage {
@@ -394,7 +397,7 @@ impl ControlMessage {
             | Self::MicStop
             | Self::MicError { .. }
             | Self::GamepadError { .. }
-            | Self::DriverReady
+            | Self::DriverStatus { .. }
             | Self::FileError { .. } => ControlPriority::Normal,
             Self::IconChunk { .. }
             | Self::ClipboardOffer { .. }

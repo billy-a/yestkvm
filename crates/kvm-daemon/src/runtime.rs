@@ -10,9 +10,10 @@ use crate::{
     UnifiedSwitcherEngine, encode_icon_blob, encode_thumbnail_blob,
 };
 use kvm_core::{
-    DisplayOutputInfo, DpiDeltaScaler, DpiScale, EdgeDetector, LockFreeDeltaCoalescer, MonitorLink,
-    MonitorRect, MonitorTopology, NetworkQuality, Options, PeerId, ScreenEdge, StreamInputEvent,
-    StreamSpawnMode, StreamTarget, UnifiedWindowAggregator, VddState, WindowId, WindowInfo,
+    DeviceDrivers, DisplayOutputInfo, DpiDeltaScaler, DpiScale, EdgeDetector,
+    LockFreeDeltaCoalescer, MonitorLink, MonitorRect, MonitorTopology, NetworkQuality, Options,
+    PeerId, ScreenEdge, StreamInputEvent, StreamSpawnMode, StreamTarget, UnifiedWindowAggregator,
+    VddState, WindowId, WindowInfo,
 };
 use kvm_discovery::{
     DeviceIdentity, DiscoveryEvent, InMemorySecretStore, MdnsPeerDiscovery, NetworkProfileStatus,
@@ -27,7 +28,8 @@ use kvm_input_emulation::{EmulatedInputEvent, InputEmulation};
 use kvm_ipc::{
     ActiveStreamIpcItem, ConnectedPeer, DEFAULT_IPC_ENDPOINT, DaemonConfigSummary,
     DiagnosticsSnapshot, DiscoveredPeerItem, IpcClient, IpcRequest, IpcResponse, IpcServer,
-    OverlayIpcEvent, PeerMonitorItem, PeerSummary, PendingPairingInfo, SetupStateSnapshot,
+    LocalDevices, LocalMicrophone, OverlayIpcEvent, PeerMonitorItem, PeerSummary,
+    PendingPairingInfo, SetupStateSnapshot, Sharing,
 };
 use kvm_proto::{
     ControlMessage, FocusOutcome, HybridConfig, HybridListener, HybridSession, IconCache,
@@ -706,6 +708,58 @@ fn detect_local_ipv4_addrs() -> Vec<String> {
 }
 
 /// Parses either `<ip>:<port>` or bare `<ip>` (defaulting to `default_port`).
+/// What this PC can share, and which drivers it has. Takes a few milliseconds.
+fn find_local_devices() -> LocalDevices {
+    LocalDevices {
+        microphone: match kvm_audio::default_microphone() {
+            None => LocalMicrophone::Missing,
+            Some((name, false)) => LocalMicrophone::Found(name),
+            Some((name, true)) => LocalMicrophone::OnlyVirtual(name),
+        },
+        gamepads: kvm_gamepad::plugged_in(),
+        drivers: DeviceDrivers {
+            microphone: kvm_audio::virtual_microphone().is_some(),
+            gamepad: kvm_gamepad::driver_ready(),
+        },
+    }
+}
+
+async fn update_local_devices(state: &SharedState) {
+    if let Ok(found) = tokio::task::spawn_blocking(find_local_devices).await {
+        let mut guard = state.lock().expect("ipc snapshot mutex");
+        guard.local_devices = found;
+        guard.local_devices_known = true;
+    }
+}
+
+/// Why `new` can't be used. Something that is on already stays on, it starts to work when the
+/// other PC is ready.
+fn options_refusal(state: &IpcSnapshotState, new: &Options) -> Option<String> {
+    let now = state.config.options;
+    if new.switch_hotkey.is_some() && new.switch_hotkey == new.lock_hotkey {
+        return Some("Both shortcuts use the same keys.".into());
+    }
+    let (local, peers) = (&state.local_devices, state.connected_peers());
+    let refusal = |on: bool, was_on: bool, what: &str, sharing: Sharing| {
+        let problem = sharing.problem().filter(|_| on && !was_on)?;
+        Some(format!("The {what} can't be shared yet. {problem}"))
+    };
+    refusal(
+        new.send_microphone,
+        now.send_microphone,
+        "microphone",
+        Sharing::of_microphone(local, &peers),
+    )
+    .or_else(|| {
+        refusal(
+            new.send_gamepad,
+            now.send_gamepad,
+            "gamepads",
+            Sharing::of_gamepads(local, &peers),
+        )
+    })
+}
+
 fn parse_peer_endpoint(raw: &str, default_port: u16) -> Result<SocketAddr, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -988,6 +1042,10 @@ struct IpcSnapshotState {
     peers: PeerBook,
     /// When this PC was put at its edge.
     placed_at: Option<Instant>,
+    /// Only kept up to date in the main one.
+    local_devices: LocalDevices,
+    local_devices_known: bool,
+    peer_drivers: Option<DeviceDrivers>,
     local_peer_id: PeerId,
     local_addresses: Vec<String>,
     connection_status: String,
@@ -1042,6 +1100,9 @@ impl IpcSnapshotState {
             main_kept_for: None,
             peers: PeerBook::default(),
             placed_at: None,
+            local_devices: LocalDevices::default(),
+            local_devices_known: false,
+            peer_drivers: None,
             local_peer_id,
             local_addresses,
             connection_status: "Starting up...".into(),
@@ -1090,6 +1151,7 @@ impl IpcSnapshotState {
         own.monitors.clear();
         own.links.clear();
         own.placed_at = None;
+        own.peer_drivers = None;
         own.last_error = None;
         own.pending_pairing = None;
         own.saved_lan_addr = None;
@@ -1167,6 +1229,7 @@ impl IpcSnapshotState {
             edge: self.edge_of(peer_id).map(|(_, edge)| edge),
             main: true,
             controlled: self.active_peer.is_some(),
+            drivers: self.peer_drivers,
         })
     }
 
@@ -1346,6 +1409,7 @@ fn build_setup_state(state: &IpcSnapshotState, store: &dyn SecretStore) -> Setup
         connection_status,
         connected_peer,
         connected_peers,
+        local_devices: state.local_devices.clone(),
         pending_pairing: state.pending_pairing.as_ref().map(|p| p.info.clone()),
         discovered_peers: state.discovered_peers.clone(),
         paired_peers,
@@ -1616,14 +1680,12 @@ fn spawn_local_ipc_server(
                                     let _ = conn.send(&IpcResponse::Config(cfg)).await;
                                 }
                                 Ok(IpcRequest::SetOptions(options)) => {
-                                    if options.switch_hotkey.is_some()
-                                        && options.switch_hotkey == options.lock_hotkey
-                                    {
-                                        let _ = conn
-                                            .send(&IpcResponse::Error(
-                                                "Both shortcuts use the same keys.".into(),
-                                            ))
-                                            .await;
+                                    let refused = options_refusal(
+                                        &state_ref.lock().expect("ipc snapshot mutex"),
+                                        &options,
+                                    );
+                                    if let Some(refused) = refused {
+                                        let _ = conn.send(&IpcResponse::Error(refused)).await;
                                         continue;
                                     }
                                     {
@@ -1772,6 +1834,9 @@ fn spawn_local_ipc_server(
                                     }
                                 }
                                 Ok(IpcRequest::HoldDrivers { hold }) => {
+                                    if !hold {
+                                        update_local_devices(&state_ref).await;
+                                    }
                                     let sessions = state_ref
                                         .lock()
                                         .expect("ipc snapshot mutex")
@@ -2578,6 +2643,21 @@ async fn async_main(args: DaemonArgs, shutdown_flag: Arc<AtomicBool>, shutdown: 
         shutdown_flag,
         shutdown,
     });
+
+    {
+        let state = Arc::clone(&app.state);
+        tokio::spawn(async move {
+            loop {
+                update_local_devices(&state).await;
+                let connected = !state
+                    .lock()
+                    .expect("ipc snapshot mutex")
+                    .all_sessions()
+                    .is_empty();
+                tokio::time::sleep(Duration::from_secs(if connected { 2 } else { 10 })).await;
+            }
+        });
+    }
 
     if let Some(target_addr) = app.args.connect {
         app.connect_once(target_addr).await;
@@ -4958,6 +5038,7 @@ async fn run_active_session(
         guard.cmd_tx = Some(cmd_tx);
         guard.connected_peer = Some(remote_peer_id);
         guard.connected_peer_name = Some(remote_name.clone());
+        guard.peer_drivers = None;
         guard.connection_status = if is_p2p {
             format!("Connected to {remote_name} (Direct P2P)")
         } else {
@@ -5744,6 +5825,14 @@ async fn run_active_session(
                         persist_state_prefs(&app.state);
                     }
                 }
+                let own_drivers = {
+                    let guard = app.lock();
+                    guard.local_devices_known.then_some(guard.local_devices.drivers)
+                };
+                if let Some(drivers) = own_drivers {
+                    devices.set_own_drivers(drivers);
+                }
+                ipc_state.lock().expect("ipc snapshot mutex").peer_drivers = devices.peer_drivers();
                 coordinator.keep_cursor_parked();
                 devices.set_gamepad_active(
                     coordinator.is_forwarding_active()
@@ -5851,6 +5940,7 @@ impl App {
         guard.connection_status = std::mem::take(&mut own.connection_status);
         guard.saved_lan_addr = own.saved_lan_addr;
         guard.p2p_remote_cap = own.p2p_remote_cap.take();
+        guard.peer_drivers = own.peer_drivers;
         guard.links = std::mem::take(&mut own.links);
         guard.placed_at = own.placed_at;
         guard.refresh_p2p_status();
@@ -6305,6 +6395,16 @@ mod tests {
         assert!(streams.closing.is_empty());
     }
 
+    /// Runs every two seconds while connected, so it has to be quick.
+    #[test]
+    fn looking_at_the_devices_of_this_pc_is_quick() {
+        find_local_devices();
+        let start = Instant::now();
+        let found = find_local_devices();
+        println!("{found:?} in {:?}", start.elapsed());
+        assert!(start.elapsed() < Duration::from_millis(500));
+    }
+
     #[test]
     fn settings_from_the_time_of_one_other_pc_are_kept() {
         let peer = PeerId::from_bytes([7; 32]);
@@ -6508,6 +6608,39 @@ mod tests {
         for state in [&a.app.state, &other] {
             assert!(state.lock().unwrap().config.cursor_locked);
         }
+
+        // Sharing the microphone needs one here and the driver on one of the others.
+        let share = Options {
+            send_microphone: true,
+            ..Options::default()
+        };
+        let has = |microphone| LocalDevices {
+            microphone: LocalMicrophone::Found("Headset".into()),
+            drivers: DeviceDrivers {
+                microphone,
+                gamepad: false,
+            },
+            ..LocalDevices::default()
+        };
+        for (pc, driver) in [(&a, false), (&b, false), (&c, false)] {
+            let mut state = pc.app.lock();
+            state.local_devices = has(driver);
+            state.local_devices_known = true;
+        }
+        let drivers = |a: &TestPc| -> Vec<_> {
+            let peers = a.app.lock().connected_peers();
+            peers
+                .iter()
+                .map(|p| p.drivers.map(|d| d.microphone))
+                .collect()
+        };
+        a.until(|a| drivers(a) == [Some(false), Some(false)]).await;
+        let refused = options_refusal(&a.app.lock(), &share).unwrap();
+        assert!(refused.contains("B: VB-CABLE is missing"), "{refused}");
+        // C, which is not the main one, gets the driver.
+        c.app.lock().local_devices = has(true);
+        a.until(|a| drivers(a) == [Some(false), Some(true)]).await;
+        assert_eq!(options_refusal(&a.app.lock(), &share), None);
 
         // The user disconnects the main one. The other takes its place and nobody comes back.
         let session = {

@@ -11,7 +11,7 @@ pub use buffer::JitterBuffer;
 #[cfg(target_os = "windows")]
 pub use default_devices::DefaultDevices;
 #[cfg(target_os = "windows")]
-pub use windows::{SoundCapture, SoundPlayer, virtual_microphone};
+pub use windows::{SoundCapture, SoundPlayer, default_microphone, virtual_microphone};
 
 pub const SAMPLE_RATE: u32 = 48_000;
 pub const CHANNELS: usize = 2;
@@ -61,6 +61,11 @@ impl SoundPlayer {
     }
 
     pub fn push(&self, _pcm: &[u8]) {}
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn default_microphone() -> Option<(String, bool)> {
+    None
 }
 
 #[cfg(not(target_os = "windows"))]

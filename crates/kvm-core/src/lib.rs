@@ -19,6 +19,13 @@ pub use types::{
     VddState, WindowId, WindowInfo,
 };
 
+/// Drivers of a PC that show devices of other PCs to its programs. True when usable right now.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct DeviceDrivers {
+    pub microphone: bool,
+    pub gamepad: bool,
+}
+
 /// State of one gamepad, with the ranges and button bits of XInput.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct PadState {

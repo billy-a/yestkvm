@@ -1,13 +1,16 @@
+pub mod sharing;
 pub mod transport;
 
 use kvm_core::{
-    DisplayOutputInfo, MonitorLink, MonitorRect, Options, VddState, WindowId, WindowInfo,
+    DeviceDrivers, DisplayOutputInfo, MonitorLink, MonitorRect, Options, VddState, WindowId,
+    WindowInfo,
 };
 pub use kvm_core::{PeerId, ScreenEdge};
 use kvm_proto::FocusOutcome;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub use sharing::{Check, LocalDevices, LocalMicrophone, Sharing};
 pub use transport::{IpcClient, IpcServer, IpcStream};
 
 /// Default local IPC endpoint between `yestkvm-daemon` and `yestkvm-ui` / `yestkvm-cli`.
@@ -220,6 +223,8 @@ pub struct SetupStateSnapshot {
     pub connected_peer: Option<PeerSummary>,
     #[serde(default)]
     pub connected_peers: Vec<ConnectedPeer>,
+    #[serde(default)]
+    pub local_devices: LocalDevices,
     pub pending_pairing: Option<PendingPairingInfo>,
     pub discovered_peers: Vec<DiscoveredPeerItem>,
     pub paired_peers: Vec<PeerSummary>,
@@ -381,6 +386,9 @@ pub struct ConnectedPeer {
     pub main: bool,
     /// The mouse and keyboard are there.
     pub controlled: bool,
+    /// What it said about its drivers. Versions up to 0.1.0-beta.19 say nothing.
+    #[serde(default)]
+    pub drivers: Option<DeviceDrivers>,
 }
 
 /// Responses returned by `yestkvm-daemon` over local IPC.
@@ -543,6 +551,7 @@ mod tests {
             connection_status: "Ready".into(),
             connected_peer: None,
             connected_peers: Vec::new(),
+            local_devices: LocalDevices::default(),
             pending_pairing: Some(PendingPairingInfo {
                 peer_id: PeerId::from_bytes([2u8; 32]),
                 display_name: "LAPTOP-B".into(),

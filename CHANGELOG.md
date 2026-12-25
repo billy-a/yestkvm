@@ -2,6 +2,21 @@
 
 Release notes are taken from the section that matches the tag, so add one before tagging.
 
+## [0.1.0-beta.20]
+
+Use beta.20 on all PCs. An older version doesn't say which drivers it has, so sharing with it can't be turned on.
+
+### Changed
+- **Clearer microphone and gamepad settings.** They have their own section now, with what this PC sends and what it
+  receives. Under each switch you see whether this PC has a microphone or gamepad, and whether each connected PC has
+  the driver.
+- Sharing can only be turned on when it can work. Otherwise the switch is off and the text says on which PC to click
+  Install.
+- The microphone is only opened while a connected PC has the driver for it.
+
+### Fixed
+- The virtual microphone of VB-CABLE is never shared, because that would send another PC's voice back to it.
+
 ## [0.1.0-beta.19]
 
 ### Added

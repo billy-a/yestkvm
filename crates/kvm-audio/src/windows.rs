@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
-use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
+use windows::Win32::Foundation::{CloseHandle, ERROR_NOT_SUPPORTED, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Media::Audio::*;
 use windows::Win32::System::Com::StructuredStorage::{
     PROPVARIANT, PROPVARIANT_0, PROPVARIANT_0_0, PROPVARIANT_0_0_0,
@@ -15,7 +15,7 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::System::Threading::{CreateEventW, GetCurrentProcessId, WaitForSingleObject};
 use windows::Win32::System::Variant::VT_BLOB;
-use windows::core::{BSTR, HRESULT, IUnknown, Interface, Ref, Result, implement};
+use windows::core::{BSTR, Error, HRESULT, IUnknown, Interface, Ref, Result, implement};
 
 /// 10 ms of sound, the size of one message.
 const PACKET: usize = SAMPLE_RATE as usize / 100 * FRAME_BYTES;
@@ -167,13 +167,32 @@ fn peak(pcm: &[u8]) -> u16 {
         .unwrap_or(0)
 }
 
-fn open_microphone() -> Result<IAudioClient> {
+fn microphone() -> Result<IMMDevice> {
     unsafe {
         let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-        devices
-            .GetDefaultAudioEndpoint(eCapture, eCommunications)?
-            .Activate(CLSCTX_ALL, None)
+        devices.GetDefaultAudioEndpoint(eCapture, eCommunications)
     }
+}
+
+/// Name of the microphone that would be shared, and whether it is only the end of a virtual
+/// cable.
+pub fn default_microphone() -> Option<(String, bool)> {
+    let _com = Com::new();
+    let name = device_name(&microphone().ok()?).ok()?;
+    let is_virtual = is_cable(&name);
+    Some((name, is_virtual))
+}
+
+fn open_microphone() -> Result<IAudioClient> {
+    let microphone = microphone()?;
+    // It has what the other PC sent, which would go straight back.
+    if is_cable(&device_name(&microphone)?) {
+        return Err(Error::new(
+            ERROR_NOT_SUPPORTED.to_hresult(),
+            "the default microphone is the virtual one of VB-CABLE",
+        ));
+    }
+    unsafe { microphone.Activate(CLSCTX_ALL, None) }
 }
 
 /// Ready to record after `Start`. `event` is set whenever there is something to read.

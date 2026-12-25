@@ -27,6 +27,13 @@ export struct PairedPeerRow {
     connected: bool,
 }
 
+// One thing that sharing a device depends on.
+export struct CheckRow {
+    text: string,
+    // 0 fine, 1 worth knowing, 2 missing
+    level: int,
+}
+
 // A driver of someone else that Yest KVM can install and remove.
 export struct DriverRow {
     id: string,
@@ -604,6 +611,77 @@ component OptionRow inherits HorizontalLayout {
     @children
 }
 
+// Turns sharing of a device on, and shows on which PC something is missing.
+component ShareRow inherits HorizontalLayout {
+    in property <string> title;
+    in property <string> detail;
+    in property <[CheckRow]> checks;
+    in property <bool> possible;
+    in property <bool> checked;
+    callback toggled();
+
+    padding-left: 14px;
+    padding-right: 14px;
+    padding-top: 10px;
+    padding-bottom: 10px;
+    spacing: 8px;
+
+    VerticalLayout {
+        horizontal-stretch: 1;
+        alignment: center;
+        spacing: 1px;
+        Text {
+            text: root.title;
+            color: Theme.ink-primary;
+            font-size: 13px;
+            font-weight: 500;
+        }
+        Text {
+            text: root.detail;
+            color: Theme.ink-secondary;
+            font-size: 11px;
+            overflow: elide;
+        }
+        for check in root.checks: HorizontalLayout {
+            padding-top: 4px;
+            spacing: 7px;
+            VerticalLayout {
+                alignment: start;
+                padding-top: 4px;
+                Rectangle {
+                    width: 7px;
+                    height: 7px;
+                    border-radius: 3.5px;
+                    background: check.level == 0 ? Theme.success : (check.level == 1 ? Theme.ink-muted : Theme.danger);
+                }
+            }
+            Text {
+                horizontal-stretch: 1;
+                text: check.text;
+                color: check.level == 2 ? Theme.danger : Theme.ink-secondary;
+                font-size: 11px;
+                wrap: word-wrap;
+            }
+        }
+    }
+
+    WinToggle {
+        y: (parent.height - self.height) / 2;
+        // Something that is on can always be turned off.
+        enabled: root.possible || root.checked;
+        checked: root.checked;
+        toggled => { root.toggled(); }
+    }
+}
+
+component DriverButton inherits WinButton {
+    in property <DriverRow> driver;
+    width: 92px;
+    label: root.driver.busy ? "Working..." : (root.driver.installed ? "Uninstall" : "Install");
+    variant: root.driver.installed ? "secondary" : "primary";
+    disabled: root.driver.busy;
+}
+
 component Chip inherits Rectangle {
     in property <string> label;
     in property <bool> checked;
@@ -752,7 +830,13 @@ export component SettingsWindow inherits Window {
     in property <string> connected-peer-name: "the other PC";
     in property <[ActiveStreamRow]> active-streams: [];
     in property <bool> vdd-installed: false;
-    in property <[DriverRow]> drivers: [];
+    in property <DriverRow> microphone-driver;
+    in property <DriverRow> gamepad-driver;
+    in property <DriverRow> monitor-driver;
+    in property <[CheckRow]> microphone-checks: [];
+    in property <[CheckRow]> gamepad-checks: [];
+    in property <bool> microphone-possible: false;
+    in property <bool> gamepad-possible: false;
     in property <bool> vdd-extended: false;
     in property <string> vdd-status-text: "Checking displays...";
     in property <[DisplayOutputRow]> display-outputs: [];
@@ -2644,42 +2728,6 @@ export component SettingsWindow inherits Window {
                             }
 
                             OptionRow {
-                                title: "Share this PC's microphone";
-                                detail: "Programs on the other PC can record it. It needs a driver there, see Drivers below";
-                                WinToggle {
-                                    y: (parent.height - self.height) / 2;
-                                    checked: root.send-microphone;
-                                    toggled => {
-                                        root.send-microphone = !root.send-microphone;
-                                        root.set-option("send-microphone", root.send-microphone ? "on" : "off");
-                                    }
-                                }
-                            }
-
-                            Rectangle {
-                                height: 1px;
-                                background: Theme.border-subtle;
-                            }
-
-                            OptionRow {
-                                title: "Share this PC's gamepads";
-                                detail: "Games on the other PC get them while you control it. It needs a driver there, see Drivers below";
-                                WinToggle {
-                                    y: (parent.height - self.height) / 2;
-                                    checked: root.send-gamepad;
-                                    toggled => {
-                                        root.send-gamepad = !root.send-gamepad;
-                                        root.set-option("send-gamepad", root.send-gamepad ? "on" : "off");
-                                    }
-                                }
-                            }
-
-                            Rectangle {
-                                height: 1px;
-                                background: Theme.border-subtle;
-                            }
-
-                            OptionRow {
                                 title: "Shortcut to switch PC";
                                 detail: "Moves mouse and keyboard to the other PC and back, such as Ctrl+Alt+S";
                                 HotkeyField {
@@ -2719,6 +2767,76 @@ export component SettingsWindow inherits Window {
                                         root.connect-on-start = !root.connect-on-start;
                                         root.set-option("connect-on-start", root.connect-on-start ? "on" : "off");
                                     }
+                                }
+                            }
+                        }
+                    }
+
+                    SectionHeading { text: "MICROPHONE & GAMEPADS"; }
+
+                    Rectangle {
+                        border-radius: 6px;
+                        background: Theme.bg-surface;
+                        border-width: 1px;
+                        border-color: Theme.border-subtle;
+
+                        VerticalLayout {
+                            ShareRow {
+                                title: "Send this PC's microphone";
+                                detail: "Programs on the other PC can record it";
+                                checks: root.microphone-checks;
+                                possible: root.microphone-possible;
+                                checked: root.send-microphone;
+                                toggled => {
+                                    root.send-microphone = !root.send-microphone;
+                                    root.set-option("send-microphone", root.send-microphone ? "on" : "off");
+                                }
+                            }
+
+                            Rectangle {
+                                height: 1px;
+                                background: Theme.border-subtle;
+                            }
+
+                            OptionRow {
+                                title: root.microphone-driver.title;
+                                detail: root.microphone-driver.detail;
+                                DriverButton {
+                                    y: (parent.height - self.height) / 2;
+                                    driver: root.microphone-driver;
+                                    clicked => { root.change-driver("microphone", !root.microphone-driver.installed); }
+                                }
+                            }
+
+                            Rectangle {
+                                height: 1px;
+                                background: Theme.border-subtle;
+                            }
+
+                            ShareRow {
+                                title: "Send this PC's gamepads";
+                                detail: "Games on the other PC get them while you control it";
+                                checks: root.gamepad-checks;
+                                possible: root.gamepad-possible;
+                                checked: root.send-gamepad;
+                                toggled => {
+                                    root.send-gamepad = !root.send-gamepad;
+                                    root.set-option("send-gamepad", root.send-gamepad ? "on" : "off");
+                                }
+                            }
+
+                            Rectangle {
+                                height: 1px;
+                                background: Theme.border-subtle;
+                            }
+
+                            OptionRow {
+                                title: root.gamepad-driver.title;
+                                detail: root.gamepad-driver.detail;
+                                DriverButton {
+                                    y: (parent.height - self.height) / 2;
+                                    driver: root.gamepad-driver;
+                                    clicked => { root.change-driver("gamepad", !root.gamepad-driver.installed); }
                                 }
                             }
                         }
@@ -3037,36 +3155,10 @@ export component SettingsWindow inherits Window {
                                         variant: "secondary";
                                         clicked => { root.refresh-displays(); }
                                     }
-                                }
-                            }
-                        }
-                    }
-
-                    SectionHeading { text: "DRIVERS"; }
-
-                    Rectangle {
-                        border-radius: 6px;
-                        background: Theme.bg-surface;
-                        border-width: 1px;
-                        border-color: Theme.border-subtle;
-
-                        VerticalLayout {
-                            for d[idx] in root.drivers: VerticalLayout {
-                                if idx > 0: Rectangle {
-                                    height: 1px;
-                                    background: Theme.border-subtle;
-                                }
-
-                                OptionRow {
-                                    title: d.title;
-                                    detail: d.detail;
-                                    WinButton {
-                                        width: 92px;
+                                    if root.monitor-driver.installed: DriverButton {
                                         y: (parent.height - self.height) / 2;
-                                        label: d.busy ? "Working..." : (d.installed ? "Uninstall" : "Install");
-                                        variant: d.installed ? "secondary" : "primary";
-                                        disabled: d.busy;
-                                        clicked => { root.change-driver(d.id, !d.installed); }
+                                        driver: root.monitor-driver;
+                                        clicked => { root.change-driver("monitor", false); }
                                     }
                                 }
                             }

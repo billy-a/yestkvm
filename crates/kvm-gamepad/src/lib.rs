@@ -9,7 +9,7 @@ mod windows;
 
 pub use kvm_core::PadState;
 #[cfg(target_os = "windows")]
-pub use windows::{PadReader, VirtualPads, driver_ready};
+pub use windows::{PadReader, VirtualPads, driver_ready, plugged_in};
 
 /// Most gamepads XInput can have at once.
 pub const MAX_PADS: usize = 4;
@@ -32,6 +32,11 @@ impl PadReader {
 #[cfg(not(target_os = "windows"))]
 pub fn driver_ready() -> bool {
     false
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn plugged_in() -> u8 {
+    0
 }
 
 #[cfg(not(target_os = "windows"))]

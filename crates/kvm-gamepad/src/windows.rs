@@ -98,6 +98,13 @@ impl Drop for Plugged {
     }
 }
 
+/// Gamepads plugged into this PC, without our own virtual ones.
+pub fn plugged_in() -> u8 {
+    let own = VIRTUAL_SLOTS.load(Ordering::Relaxed);
+    let real = |i: &u32| own & (1 << i) == 0 && read(*i).is_some();
+    (0..MAX_PADS as u32).filter(real).count() as u8
+}
+
 /// Whether the ViGEmBus driver is installed and running.
 pub fn driver_ready() -> bool {
     Client::connect().is_ok()
@@ -114,7 +121,7 @@ fn plug_in() -> Result<Plugged, Error> {
 
 fn explain(err: Error) -> String {
     match err {
-        Error::BusNotFound => "the ViGEmBus driver is not installed on it. Open Yest KVM there and click Install under Settings > Drivers".into(),
+        Error::BusNotFound => "the ViGEmBus driver is not installed on it. Open Yest KVM there and click Install in Settings, next to Receive gamepads".into(),
         err => format!("its ViGEmBus driver reports: {err}"),
     }
 }

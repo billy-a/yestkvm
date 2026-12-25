@@ -4,7 +4,7 @@
 //! sent by the PC they are plugged into, after its own user turned that on.
 
 use kvm_audio::{CaptureEvent, Output, SoundCapture, SoundPlayer, Source, virtual_microphone};
-use kvm_core::Options;
+use kvm_core::{DeviceDrivers, Options};
 use kvm_gamepad::{PadReader, VirtualPads};
 use kvm_proto::{ControlMessage, TransportSession};
 use std::sync::Arc;
@@ -12,6 +12,10 @@ use std::sync::Arc;
 pub struct DeviceLink {
     session: Arc<dyn TransportSession>,
     options: Options,
+    /// Told to the other PC last.
+    own_drivers: Option<DeviceDrivers>,
+    /// `None` until the other PC says something, which older versions never do.
+    peer_drivers: Option<DeviceDrivers>,
     /// A driver is being removed, so nothing here may use one.
     drivers_on_hold: bool,
     /// What the user of this PC has to know.
@@ -32,6 +36,8 @@ impl DeviceLink {
         Self {
             session,
             options: Options::default(),
+            own_drivers: None,
+            peer_drivers: None,
             drivers_on_hold: false,
             problems,
             player: None,
@@ -44,16 +50,39 @@ impl DeviceLink {
         }
     }
 
-    /// Lets go of the drivers while one is removed. Afterwards, or when there is a new one, the
-    /// other PC can try again.
+    /// Lets go of the drivers while one is removed.
     pub fn hold_drivers(&mut self, hold: bool) {
         self.drivers_on_hold = hold;
+        if hold {
+            self.tell_drivers(DeviceDrivers::default());
+        }
         self.mic_player = None;
         self.virtual_pads = None;
         self.mic_refused = false;
-        if !hold {
-            self.send(ControlMessage::DriverReady);
+    }
+
+    /// Tells the other PC which drivers this one has, if that changed.
+    pub fn set_own_drivers(&mut self, drivers: DeviceDrivers) {
+        if !self.drivers_on_hold {
+            self.tell_drivers(drivers);
         }
+    }
+
+    fn tell_drivers(&mut self, drivers: DeviceDrivers) {
+        if self.own_drivers.replace(drivers) != Some(drivers) {
+            self.mic_refused = false;
+            self.send(ControlMessage::DriverStatus { drivers });
+        }
+    }
+
+    pub fn peer_drivers(&self) -> Option<DeviceDrivers> {
+        self.peer_drivers
+    }
+
+    /// Whether to send a device the user shares. Without the driver over there nobody would hear
+    /// or see it, so it is not even opened here.
+    fn wanted(&self, shared: bool, usable: fn(DeviceDrivers) -> bool) -> bool {
+        shared && self.peer_drivers.is_none_or(usable)
     }
 
     pub fn set_options(&mut self, options: &Options) {
@@ -63,8 +92,9 @@ impl DeviceLink {
             self.player = on.then(|| SoundPlayer::start(Output::Speakers));
             self.send(ControlMessage::SoundRequest { on });
         }
-        if options.send_microphone != self.mic_capture.is_some() {
-            self.mic_capture = options.send_microphone.then(|| {
+        let send_microphone = self.wanted(options.send_microphone, |d| d.microphone);
+        if send_microphone != self.mic_capture.is_some() {
+            self.mic_capture = send_microphone.then(|| {
                 let session = Arc::clone(&self.session);
                 let problems = self.problems.clone();
                 SoundCapture::start(Source::Microphone, move |event| match event {
@@ -76,12 +106,13 @@ impl DeviceLink {
                     }
                 })
             });
-            if !options.send_microphone {
+            if !send_microphone {
                 self.send(ControlMessage::MicStop);
             }
         }
-        if options.send_gamepad != self.pads.is_some() {
-            self.pads = options.send_gamepad.then(|| {
+        let send_gamepad = self.wanted(options.send_gamepad, |d| d.gamepad);
+        if send_gamepad != self.pads.is_some() {
+            self.pads = send_gamepad.then(|| {
                 let session = Arc::clone(&self.session);
                 PadReader::start(move |(index, state)| {
                     let _ = session.send_control(ControlMessage::GamepadState { index, state });
@@ -139,7 +170,7 @@ impl DeviceLink {
                     } else {
                         self.mic_refused = true;
                         self.send(ControlMessage::MicError {
-                            message: "VB-CABLE is not installed on it. Open Yest KVM there and click Install under Settings > Drivers".into(),
+                            message: "VB-CABLE is not installed on it. Open Yest KVM there and click Install in Settings, next to Receive a microphone".into(),
                         });
                     }
                 }
@@ -175,7 +206,8 @@ impl DeviceLink {
                 self.pads = None;
                 self.tell_user(format!("The other PC cannot use this gamepad: {message}."));
             }
-            ControlMessage::DriverReady => {
+            ControlMessage::DriverStatus { drivers } => {
+                self.peer_drivers = Some(drivers);
                 let options = self.options;
                 self.set_options(&options);
             }
@@ -240,39 +272,67 @@ mod tests {
         assert_eq!(refusals(), 2);
     }
 
+    const NO_DRIVERS: DeviceDrivers = DeviceDrivers {
+        microphone: false,
+        gamepad: false,
+    };
+    const GAMEPAD_ONLY: DeviceDrivers = DeviceDrivers {
+        microphone: false,
+        gamepad: true,
+    };
+
     #[test]
-    fn a_new_driver_makes_the_other_pc_send_again() {
-        let (mut link, _sent, problems) = link();
+    fn devices_are_only_opened_while_the_other_pc_has_the_driver() {
+        let (mut link, _sent, _problems) = link();
+        let status = |drivers| ControlMessage::DriverStatus { drivers };
+        link.handle(status(NO_DRIVERS));
         link.set_options(&Options {
             send_gamepad: true,
+            send_microphone: true,
             ..Options::default()
         });
-        link.handle(ControlMessage::GamepadError {
-            message: "no driver".into(),
-        });
-        assert!(link.pads.is_none());
-        assert_eq!(problems.len(), 1);
-        link.handle(ControlMessage::DriverReady);
+        assert!(link.pads.is_none() && link.mic_capture.is_none());
+        link.handle(status(GAMEPAD_ONLY));
         assert!(link.pads.is_some());
+        assert!(link.mic_capture.is_none(), "would record for nobody");
+        link.handle(status(NO_DRIVERS));
+        assert!(link.pads.is_none());
         // Turned off in the meantime: stays off.
         link.set_options(&Options::default());
-        link.handle(ControlMessage::DriverReady);
+        link.handle(status(GAMEPAD_ONLY));
         assert!(link.pads.is_none());
     }
 
     #[test]
     fn nothing_uses_a_driver_that_is_being_removed() {
         let (mut link, sent, _problems) = link();
+        let told = || std::mem::take(&mut *sent.0.lock().unwrap());
+        link.set_own_drivers(GAMEPAD_ONLY);
+        link.set_own_drivers(GAMEPAD_ONLY);
+        assert_eq!(
+            told(),
+            [ControlMessage::DriverStatus {
+                drivers: GAMEPAD_ONLY
+            }]
+        );
         link.hold_drivers(true);
+        assert_eq!(
+            told(),
+            [ControlMessage::DriverStatus {
+                drivers: NO_DRIVERS
+            }]
+        );
+        link.set_own_drivers(GAMEPAD_ONLY);
         link.handle(ControlMessage::MicData { pcm: vec![0; 8] });
         link.handle(ControlMessage::GamepadState {
             index: 0,
             state: Some(Default::default()),
         });
         assert!(link.mic_player.is_none() && link.virtual_pads.is_none());
-        assert!(sent.0.lock().unwrap().is_empty());
+        assert!(told().is_empty());
         link.hold_drivers(false);
-        assert_eq!(*sent.0.lock().unwrap(), [ControlMessage::DriverReady]);
+        link.set_own_drivers(GAMEPAD_ONLY);
+        assert_eq!(told().len(), 1);
     }
 
     #[test]

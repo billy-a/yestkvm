@@ -9,8 +9,9 @@ mod win32_overlay;
 
 use kvm_core::{Hotkey, PeerId, ScreenEdge, WindowId, WindowInfo};
 use kvm_ipc::{
-    ConnectedPeer, DEFAULT_IPC_ENDPOINT, DiscoveredPeerItem, IpcClient, IpcRequest, IpcResponse,
-    OverlayIpcEvent, OverlayWindowItem, PeerMonitorItem, PeerSummary, SetupStateSnapshot,
+    Check, ConnectedPeer, DEFAULT_IPC_ENDPOINT, DiscoveredPeerItem, IpcClient, IpcRequest,
+    IpcResponse, OverlayIpcEvent, OverlayWindowItem, PeerMonitorItem, PeerSummary,
+    SetupStateSnapshot, Sharing,
 };
 use raw_window_handle::HasWindowHandle;
 use slint::{
@@ -85,6 +86,7 @@ struct UiCache {
     last_discovered: Vec<DiscoveredPeerItem>,
     last_paired: Vec<PeerSummary>,
     last_connected: Vec<ConnectedPeer>,
+    last_sharing: Option<(Sharing, Sharing)>,
     last_monitors: Vec<PeerMonitorItem>,
     has_rendered_lists: bool,
     last_incoming_code: Option<String>,
@@ -119,6 +121,7 @@ impl Default for UiCache {
             last_discovered: Vec::new(),
             last_paired: Vec::new(),
             last_connected: Vec::new(),
+            last_sharing: None,
             last_monitors: Vec::new(),
             has_rendered_lists: false,
             last_incoming_code: None,
@@ -979,6 +982,15 @@ fn apply_setup_snapshot(
     }
     cache.has_rendered_lists = true;
 
+    let microphone = Sharing::of_microphone(&snap.local_devices, &snap.connected_peers);
+    let gamepads = Sharing::of_gamepads(&snap.local_devices, &snap.connected_peers);
+    if cache.last_sharing.as_ref() != Some(&(microphone.clone(), gamepads.clone())) {
+        s.set_microphone_possible(microphone.possible);
+        s.set_microphone_checks(check_rows(&microphone));
+        s.set_gamepad_possible(gamepads.possible);
+        s.set_gamepad_checks(check_rows(&gamepads));
+        cache.last_sharing = Some((microphone, gamepads));
+    }
     if cache.last_connected != snap.connected_peers {
         let rows: Vec<ConnectedPeerRow> = snap
             .connected_peers
@@ -1092,19 +1104,35 @@ async fn apply_latest_snapshot(
     }
 }
 
+fn check_rows(sharing: &Sharing) -> ModelRc<CheckRow> {
+    let rows: Vec<CheckRow> = sharing
+        .checks
+        .iter()
+        .map(|(check, text)| CheckRow {
+            text: text.as_str().into(),
+            level: match check {
+                Check::Ok => 0,
+                Check::Note => 1,
+                Check::Missing => 2,
+            },
+        })
+        .collect();
+    ModelRc::from(Rc::new(VecModel::from(rows)))
+}
+
 fn driver_row(name: &str) -> DriverRow {
     use kvm_core::VddState;
     use kvm_drivers::{Driver, DriverState};
     let (title, needs, state) = match name {
         // Its maker asks for these words where other programs install it.
         "microphone" => (
-            "Use another PC's microphone here",
-            "Needs VB-CABLE from www.vb-cable.com. It is donationware, all participations are welcome",
+            "Receive a microphone",
+            "Needs VB-CABLE on this PC, from www.vb-cable.com. It is donationware, all participations are welcome",
             Driver::Microphone.state(),
         ),
         "gamepad" => (
-            "Use another PC's gamepads here",
-            "Needs ViGEmBus from Nefarius, which is free and open source",
+            "Receive gamepads",
+            "Needs ViGEmBus on this PC, from Nefarius. It is free and open source",
             Driver::Gamepad.state(),
         ),
         _ => (
@@ -1120,9 +1148,9 @@ fn driver_row(name: &str) -> DriverRow {
         (DriverState::NotInstalled, _) => needs,
         (DriverState::NeedsRestart, _) => "Installed. Restart Windows to use it",
         (DriverState::Installed, "microphone") => {
-            "VB-CABLE is installed. Pick CABLE Output as the microphone in your programs"
+            "Ready. Pick CABLE Output as the microphone in your programs (VB-CABLE, www.vb-cable.com)"
         }
-        (DriverState::Installed, "gamepad") => "ViGEmBus is installed",
+        (DriverState::Installed, "gamepad") => "Ready, ViGEmBus is installed",
         (DriverState::Installed, _) => "The Virtual Display Driver is installed",
     };
     DriverRow {
@@ -1169,10 +1197,15 @@ fn show_drivers(weak_settings: &slint::Weak<SettingsWindow>, cache: &Arc<Mutex<U
                 ..row.clone()
             })
             .collect();
-        // New rows would swallow a click that is under way.
         if guard.drivers_shown != rows {
             guard.drivers_shown = rows.clone();
-            s.set_drivers(ModelRc::from(Rc::new(VecModel::from(rows))));
+            for row in rows {
+                match row.id.as_str() {
+                    "microphone" => s.set_microphone_driver(row),
+                    "gamepad" => s.set_gamepad_driver(row),
+                    _ => s.set_monitor_driver(row),
+                }
+            }
         }
     });
 }
@@ -3282,10 +3315,32 @@ mod tests {
         ui.set_active_tab(2);
         ui.set_switch_hotkey("Ctrl+Alt+S".into());
         ui.set_clipboard_images(false);
-        let mut drivers: Vec<DriverRow> =
-            kvm_cli::DRIVER_NAMES.into_iter().map(driver_row).collect();
-        drivers[1].busy = true;
-        ui.set_drivers(ModelRc::from(Rc::new(VecModel::from(drivers))));
+        ui.set_microphone_driver(driver_row("microphone"));
+        ui.set_gamepad_driver(DriverRow {
+            busy: true,
+            ..driver_row("gamepad")
+        });
+        ui.set_monitor_driver(driver_row("monitor"));
+        let peer = |name: &str, microphone, gamepad| ConnectedPeer {
+            peer_id: PeerId::from_bytes([1; 32]),
+            display_name: name.into(),
+            edge: None,
+            main: true,
+            controlled: false,
+            drivers: Some(kvm_core::DeviceDrivers {
+                microphone,
+                gamepad,
+            }),
+        };
+        let peers = [peer("LAPTOP", true, false), peer("OFFICE", false, false)];
+        let local = kvm_ipc::LocalDevices {
+            microphone: kvm_ipc::LocalMicrophone::Found("Headset (USB Audio)".into()),
+            ..Default::default()
+        };
+        let microphone = Sharing::of_microphone(&local, &peers);
+        ui.set_microphone_possible(microphone.possible);
+        ui.set_microphone_checks(check_rows(&microphone));
+        ui.set_gamepad_checks(check_rows(&Sharing::of_gamepads(&local, &peers)));
         ui.show().unwrap();
         write_window_png(&window, 980, 1900, "settings-wide");
         write_window_png(&window, 740, 1900, "settings-narrow");
