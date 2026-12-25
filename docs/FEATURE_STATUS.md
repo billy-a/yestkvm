@@ -4,7 +4,7 @@ This matrix reflects the verified state of `yestkvm` as of this revision, follow
 
 - **Implemented:** End-to-end functional and verified by automated tests and/or live hardware checks.
 - **Partial:** Core functionality works with explicit scope constraints or platform/OS limits.
-- **Experimental:** Functional opt-in capability with active edge cases; disabled or clearly marked in UI.
+- **Experimental:** Functional opt-in capability with active edge cases. This page says which; the app itself has no label for it.
 - **Planned:** Designed or specified, not yet built.
 - **Unsupported:** Blocked or prohibited by Windows OS security architecture.
 

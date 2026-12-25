@@ -343,4 +343,4 @@ Critical behaviors are backed by workspace unit/integration tests (`cargo test -
 
 ### L. Implementation Integrity
 
-Never upgrade a status to `Implemented` until it is end-to-end verified on Windows. Keep experimental features (`Unified Alt+Tab`, `Window & display streaming`, `Direct Wi-Fi P2P`) clearly labeled and non-blocking for standard KVM operation.
+Never upgrade a status to `Implemented` until it is end-to-end verified on Windows. Keep experimental features (`Unified Alt+Tab`, `Window & display streaming`, `Direct Wi-Fi P2P`) off by default, listed as experimental in `FEATURE_STATUS.md`, and non-blocking for standard KVM operation.

@@ -2847,7 +2847,7 @@ dependencies = [
 
 [[package]]
 name = "kvm-audio"
-version = "0.1.0-beta.20"
+version = "0.1.0-beta.21"
 dependencies = [
  "flume",
  "tracing",
@@ -2857,7 +2857,7 @@ dependencies = [
 
 [[package]]
 name = "kvm-cli"
-version = "0.1.0-beta.20"
+version = "0.1.0-beta.21"
 dependencies = [
  "kvm-core",
  "kvm-drivers",
@@ -2868,7 +2868,7 @@ dependencies = [
 
 [[package]]
 name = "kvm-core"
-version = "0.1.0-beta.20"
+version = "0.1.0-beta.21"
 dependencies = [
  "nucleo-matcher",
  "serde",
@@ -2877,7 +2877,7 @@ dependencies = [
 
 [[package]]
 name = "kvm-daemon"
-version = "0.1.0-beta.20"
+version = "0.1.0-beta.21"
 dependencies = [
  "flume",
  "getrandom 0.4.4",
@@ -2906,7 +2906,7 @@ dependencies = [
 
 [[package]]
 name = "kvm-discovery"
-version = "0.1.0-beta.20"
+version = "0.1.0-beta.21"
 dependencies = [
  "flume",
  "kvm-core",
@@ -2922,7 +2922,7 @@ dependencies = [
 
 [[package]]
 name = "kvm-drivers"
-version = "0.1.0-beta.20"
+version = "0.1.0-beta.21"
 dependencies = [
  "kvm-audio",
  "kvm-gamepad",
@@ -2933,7 +2933,7 @@ dependencies = [
 
 [[package]]
 name = "kvm-gamepad"
-version = "0.1.0-beta.20"
+version = "0.1.0-beta.21"
 dependencies = [
  "flume",
  "kvm-core",
@@ -2943,7 +2943,7 @@ dependencies = [
 
 [[package]]
 name = "kvm-input-capture"
-version = "0.1.0-beta.20"
+version = "0.1.0-beta.21"
 dependencies = [
  "flume",
  "kvm-core",
@@ -2953,7 +2953,7 @@ dependencies = [
 
 [[package]]
 name = "kvm-input-emulation"
-version = "0.1.0-beta.20"
+version = "0.1.0-beta.21"
 dependencies = [
  "kvm-core",
  "thiserror 2.0.21",
@@ -2962,7 +2962,7 @@ dependencies = [
 
 [[package]]
 name = "kvm-ipc"
-version = "0.1.0-beta.20"
+version = "0.1.0-beta.21"
 dependencies = [
  "kvm-core",
  "kvm-proto",
@@ -2974,7 +2974,7 @@ dependencies = [
 
 [[package]]
 name = "kvm-proto"
-version = "0.1.0-beta.20"
+version = "0.1.0-beta.21"
 dependencies = [
  "chacha20poly1305",
  "flume",
@@ -2992,7 +2992,7 @@ dependencies = [
 
 [[package]]
 name = "kvm-stream"
-version = "0.1.0-beta.20"
+version = "0.1.0-beta.21"
 dependencies = [
  "chacha20poly1305",
  "flume",
@@ -3011,7 +3011,7 @@ dependencies = [
 
 [[package]]
 name = "kvm-ui"
-version = "0.1.0-beta.20"
+version = "0.1.0-beta.21"
 dependencies = [
  "flume",
  "kvm-cli",
@@ -3035,7 +3035,7 @@ dependencies = [
 
 [[package]]
 name = "kvm-window-mgr"
-version = "0.1.0-beta.20"
+version = "0.1.0-beta.21"
 dependencies = [
  "flume",
  "kvm-core",

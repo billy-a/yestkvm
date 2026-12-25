@@ -2,6 +2,12 @@
 
 Release notes are taken from the section that matches the tag, so add one before tagging.
 
+## [0.1.0-beta.21]
+
+### Changed
+- Settings and the tray menu no longer say "Experimental" next to Alt+Tab over both PCs and streaming. Both stay off
+  until you turn them on.
+
 ## [0.1.0-beta.20]
 
 Use beta.20 on all PCs. An older version doesn't say which drivers it has, so sharing with it can't be turned on.

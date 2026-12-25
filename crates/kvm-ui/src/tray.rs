@@ -187,7 +187,7 @@ impl TrayHandle {
         let open_settings = MenuItem::new("Open Yest KVM...", true, None);
         let open_diag = MenuItem::new("Diagnostics...", true, None);
         let show_overlay = MenuItem::new("Preview Alt+Tab Switcher", true, None);
-        let unified_item = CheckMenuItem::new("Unified Alt+Tab (Experimental)", true, false, None);
+        let unified_item = CheckMenuItem::new("Unified Alt+Tab", true, false, None);
         let clipboard_item = CheckMenuItem::new("Shared Clipboard", true, true, None);
         let auto_dpi_item = CheckMenuItem::new("Auto DPI Mouse Scaling", true, false, None);
         let cursor_lock_item = CheckMenuItem::new("Lock Cursor to This PC", true, false, None);
