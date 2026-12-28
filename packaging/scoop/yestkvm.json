@@ -9,7 +9,9 @@
       "hash": "REPLACE_WITH_RELEASE_SHA256"
     }
   },
-  "bin": "yestkvm.exe",
+  "bin": [
+    "yestkvm.exe"
+  ],
   "shortcuts": [
     [
       "yestkvm.exe",
