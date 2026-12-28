@@ -20,10 +20,16 @@ pub const MIME_TEXT_PLAIN: &str = "text/plain;charset=utf-8";
 /// Wire MIME type for PNG images.
 pub const MIME_IMAGE_PNG: &str = "image/png";
 
+/// Wire MIME type for [`ClipboardPayload::Secret`].
+pub const MIME_SECRET: &str = "text/plain;charset=utf-8;secret";
+
 /// Supported cross-PC clipboard contents.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub enum ClipboardPayload {
     Text(String),
+    /// Text that must stay out of the clipboard history and the cloud, such as a password copied
+    /// from a password manager. Empty when the password manager took it back.
+    Secret(String),
     Png(Vec<u8>),
     /// Files and folders copied on this PC. Sent as a [`FileManifest`] built off the
     /// session loop, see [`ClipboardSyncEngine::take_file_offer`].
@@ -32,10 +38,18 @@ pub enum ClipboardPayload {
     RemoteFiles(FileManifest),
 }
 
+/// Never shows what was copied, because this can end up in a log.
+impl std::fmt::Debug for ClipboardPayload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ClipboardPayload({})", self.mime())
+    }
+}
+
 impl ClipboardPayload {
     pub fn mime(&self) -> &'static str {
         match self {
             Self::Text(_) => MIME_TEXT_PLAIN,
+            Self::Secret(_) => MIME_SECRET,
             Self::Png(_) => MIME_IMAGE_PNG,
             Self::Files(_) | Self::RemoteFiles(_) => MIME_FILES,
         }
@@ -44,7 +58,7 @@ impl ClipboardPayload {
     /// Bytes sent for this payload. Empty for local files, whose list is built elsewhere.
     pub fn encode_wire(&self) -> Vec<u8> {
         match self {
-            Self::Text(text) => text.as_bytes().to_vec(),
+            Self::Text(text) | Self::Secret(text) => text.as_bytes().to_vec(),
             Self::Png(bytes) => bytes.clone(),
             Self::Files(_) => Vec::new(),
             Self::RemoteFiles(manifest) => manifest.encode().unwrap_or_default(),
@@ -59,10 +73,15 @@ impl ClipboardPayload {
             ));
         }
         match mime {
-            MIME_TEXT_PLAIN => {
+            MIME_TEXT_PLAIN | MIME_SECRET => {
                 let text = std::str::from_utf8(bytes)
-                    .map_err(|e| format!("invalid UTF-8 clipboard text: {e}"))?;
-                Ok(Self::Text(text.to_string()))
+                    .map_err(|e| format!("invalid UTF-8 clipboard text: {e}"))?
+                    .to_string();
+                Ok(if mime == MIME_SECRET {
+                    Self::Secret(text)
+                } else {
+                    Self::Text(text)
+                })
             }
             MIME_IMAGE_PNG => {
                 // Validate PNG structure before applying to OS clipboard.
@@ -79,7 +98,7 @@ impl ClipboardPayload {
         hasher.update(self.mime().as_bytes());
         hasher.update([0u8]);
         match self {
-            Self::Text(text) => hasher.update(text.as_bytes()),
+            Self::Text(text) | Self::Secret(text) => hasher.update(text.as_bytes()),
             Self::Png(bytes) => hasher.update(bytes),
             Self::Files(paths) => {
                 for path in paths {
@@ -260,6 +279,10 @@ pub struct ClipboardSyncEngine {
     incoming: HashMap<u64, IncomingOffer>,
     file_offer: Option<(u64, Vec<PathBuf>)>,
     dragged_files: Option<FileManifest>,
+    /// The last thing sent was a [`ClipboardPayload::Secret`].
+    secret_sent: bool,
+    /// Clipboard sequence number right after a secret of the other PC was put there.
+    secret_received: Option<u64>,
     sent_count: u64,
     received_count: u64,
     last_event: String,
@@ -283,6 +306,8 @@ impl ClipboardSyncEngine {
             incoming: HashMap::new(),
             file_offer: None,
             dragged_files: None,
+            secret_sent: false,
+            secret_received: None,
             sent_count: 0,
             received_count: 0,
             last_event: "Ready".into(),
@@ -303,7 +328,7 @@ impl ClipboardSyncEngine {
     fn shares(&self, mime: &str) -> bool {
         self.enabled
             && match mime {
-                MIME_TEXT_PLAIN => self.options.clipboard_text,
+                MIME_TEXT_PLAIN | MIME_SECRET => self.options.clipboard_text,
                 MIME_IMAGE_PNG => self.options.clipboard_images,
                 MIME_FILES => self.options.clipboard_files,
                 _ => false,
@@ -372,7 +397,17 @@ impl ClipboardSyncEngine {
         }
         self.last_sequence_num = seq;
 
-        let Some(payload) = provider.read()? else {
+        let mut read = provider.read()?;
+        // The password manager took its secret back, so the other PC has to forget it too.
+        let gone = match &read {
+            None => true,
+            Some(ClipboardPayload::Text(text)) => text.is_empty(),
+            Some(_) => false,
+        };
+        if std::mem::take(&mut self.secret_sent) && gone {
+            read = Some(ClipboardPayload::Secret(String::new()));
+        }
+        let Some(payload) = read else {
             return Ok(Vec::new());
         };
         if !self.sends(payload.mime()) {
@@ -400,9 +435,12 @@ impl ClipboardSyncEngine {
 
         self.last_seen_local_hash = Some(hash);
         self.last_applied_remote_hash = None;
+        self.secret_sent = matches!(&payload, ClipboardPayload::Secret(t) if !t.is_empty());
         self.sent_count = self.sent_count.saturating_add(1);
         self.last_event = match &payload {
             ClipboardPayload::Text(t) => format!("Sent {} chars", t.chars().count()),
+            ClipboardPayload::Secret(t) if t.is_empty() => "Password cleared".into(),
+            ClipboardPayload::Secret(_) => "Sent a password".into(),
             ClipboardPayload::Png(b) => format!("Sent PNG ({} KB)", b.len().div_ceil(1024)),
             ClipboardPayload::Files(paths) => format!("Sent {} copied items", paths.len()),
             ClipboardPayload::RemoteFiles(m) => format!("Sent {} files", m.file_count()),
@@ -441,6 +479,7 @@ impl ClipboardSyncEngine {
                     ));
                 }
                 if mime != MIME_TEXT_PLAIN
+                    && mime != MIME_SECRET
                     && mime != MIME_IMAGE_PNG
                     && mime != MIME_FILES
                     && mime != MIME_FILE_DRAG
@@ -498,6 +537,13 @@ impl ClipboardSyncEngine {
                 }
                 let payload = ClipboardPayload::decode_wire(&finished.mime, &finished.buffer)?;
                 let hash = payload.content_hash();
+                let secret_received = self.secret_received.take();
+                let secret = matches!(payload, ClipboardPayload::Secret(_));
+                let clears = secret && finished.buffer.is_empty();
+                // Something copied here in the meantime stays.
+                if clears && secret_received != Some(provider.sequence_number()) {
+                    return Ok(false);
+                }
 
                 if self.last_seen_local_hash == Some(hash) {
                     return Ok(false);
@@ -509,9 +555,14 @@ impl ClipboardSyncEngine {
                 self.last_seen_local_hash = Some(hash);
                 provider.write(&payload)?;
                 self.last_sequence_num = provider.sequence_number();
+                if secret && !clears {
+                    self.secret_received = Some(self.last_sequence_num);
+                }
                 self.received_count = self.received_count.saturating_add(1);
                 self.last_event = match &payload {
                     ClipboardPayload::Text(t) => format!("Received {} chars", t.chars().count()),
+                    ClipboardPayload::Secret(_) if clears => "Password cleared".into(),
+                    ClipboardPayload::Secret(_) => "Received a password".into(),
                     ClipboardPayload::Png(b) => {
                         format!("Received PNG ({} KB)", b.len().div_ceil(1024))
                     }
@@ -569,6 +620,41 @@ mod windows_backend {
     const WM_APP_CLIP_CMD: u32 = WM_APP + 1;
 
     static CLIP_EVENT_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    /// What password managers put next to a password. The first counts when it is there, the
+    /// others when they hold a zero.
+    const KEEP_OUT: PCWSTR = w!("ExcludeClipboardContentFromMonitorProcessing");
+    const NOT_IN: [PCWSTR; 2] = [
+        w!("CanIncludeInClipboardHistory"),
+        w!("CanUploadToCloudClipboard"),
+    ];
+
+    /// Call it with the clipboard open.
+    fn is_secret() -> bool {
+        // SAFETY: Registers names, and reads from the open clipboard.
+        unsafe {
+            IsClipboardFormatAvailable(RegisterClipboardFormatW(KEEP_OUT)).is_ok()
+                || NOT_IN.iter().any(|name| {
+                    read_clipboard_hglobal_bytes(RegisterClipboardFormatW(*name), 64)
+                        .is_some_and(|data| data.len() >= 4 && data[..4] == [0; 4])
+                })
+        }
+    }
+
+    fn mark_as_secret() -> Result<(), String> {
+        for name in [KEEP_OUT, NOT_IN[0], NOT_IN[1]] {
+            // SAFETY: Registers a name.
+            let format = unsafe { RegisterClipboardFormatW(name) };
+            write_clipboard_global(format, &[0; 4])?;
+        }
+        Ok(())
+    }
+
+    fn write_text(text: &str) -> Result<(), String> {
+        let units = text.encode_utf16().chain(Some(0));
+        let bytes: Vec<u8> = units.flat_map(u16::to_le_bytes).collect();
+        write_clipboard_global(CF_UNICODETEXT_FMT, &bytes)
+    }
 
     enum ClipCmd {
         Read(flume::Sender<Result<Option<ClipboardPayload>, String>>),
@@ -1034,7 +1120,11 @@ mod windows_backend {
             if text.len() > MAX_CLIPBOARD_BYTES {
                 return Ok(None);
             }
-            return Ok(Some(ClipboardPayload::Text(text)));
+            return Ok(Some(if is_secret() {
+                ClipboardPayload::Secret(text)
+            } else {
+                ClipboardPayload::Text(text)
+            }));
         }
 
         if has_png
@@ -1062,15 +1152,12 @@ mod windows_backend {
         unsafe { EmptyClipboard() }.map_err(|e| format!("EmptyClipboard failed: {e}"))?;
 
         match payload {
-            ClipboardPayload::Text(text) => {
-                let mut utf16: Vec<u16> = text.encode_utf16().collect();
-                utf16.push(0);
-                let byte_len = utf16.len() * 2;
-                let mut bytes = Vec::with_capacity(byte_len);
-                for unit in utf16 {
-                    bytes.extend_from_slice(&unit.to_le_bytes());
-                }
-                write_clipboard_global(CF_UNICODETEXT_FMT, &bytes)
+            ClipboardPayload::Text(text) => write_text(text),
+            ClipboardPayload::Secret(text) if text.is_empty() => Ok(()),
+            ClipboardPayload::Secret(text) => {
+                // First, so the text is never there without them.
+                mark_as_secret()?;
+                write_text(text)
             }
             ClipboardPayload::Png(png_bytes) => {
                 let dib = build_dib_from_png(png_bytes)?;
@@ -1144,6 +1231,76 @@ pub use windows_backend::WindowsClipboardProvider;
 mod tests {
     use super::*;
     use kvm_core::ClipboardDirection;
+
+    /// Copies `payload` on the PC of `from` and hands it to the other one.
+    fn pass_on(
+        payload: Option<ClipboardPayload>,
+        from: (&mut ClipboardSyncEngine, &MockClipboardProvider),
+        to: (&mut ClipboardSyncEngine, &MockClipboardProvider),
+    ) {
+        from.1.set_local(payload);
+        for msg in from.0.poll_local_changes(from.1).unwrap() {
+            to.0.handle_remote_message(&msg, to.1).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_password_stays_marked_and_is_taken_back() {
+        let secret = |s: &str| Some(ClipboardPayload::Secret(s.into()));
+        let (mut a, mut b) = (
+            ClipboardSyncEngine::default(),
+            ClipboardSyncEngine::default(),
+        );
+        let (on_a, on_b) = (
+            MockClipboardProvider::new(None),
+            MockClipboardProvider::new(None),
+        );
+        for cleared in [None, Some(ClipboardPayload::Text(String::new()))] {
+            pass_on(secret("hunter2"), (&mut a, &on_a), (&mut b, &on_b));
+            assert_eq!(on_b.snapshot(), secret("hunter2"));
+            assert!(!b.last_event().contains('7'), "not even its length shows");
+            assert!(b.poll_local_changes(&on_b).unwrap().is_empty(), "no echo");
+            pass_on(cleared, (&mut a, &on_a), (&mut b, &on_b));
+            assert_eq!(on_b.snapshot(), secret(""));
+            assert!(b.poll_local_changes(&on_b).unwrap().is_empty(), "no echo");
+        }
+
+        // Something copied on the other PC since then is not lost.
+        pass_on(secret("hunter3"), (&mut a, &on_a), (&mut b, &on_b));
+        let newer = Some(ClipboardPayload::Text("mine".into()));
+        on_b.set_local(newer.clone());
+        pass_on(None, (&mut a, &on_a), (&mut b, &on_b));
+        assert_eq!(on_b.snapshot(), newer);
+
+        // Clearing the clipboard after normal text changes nothing on the other PC.
+        let text = Some(ClipboardPayload::Text("hello".into()));
+        pass_on(text.clone(), (&mut a, &on_a), (&mut b, &on_b));
+        pass_on(None, (&mut a, &on_a), (&mut b, &on_b));
+        assert_eq!(on_b.snapshot(), text);
+        assert!(!format!("{:?}", secret("hunter2")).contains("hunter2"));
+    }
+
+    /// Uses the real clipboard of this PC.
+    #[cfg(target_os = "windows")]
+    #[test]
+    #[ignore = "replaces what is on the clipboard"]
+    fn windows_keeps_the_mark_of_a_password() {
+        let clipboard = WindowsClipboardProvider::new();
+        let before = clipboard.read().unwrap();
+        for payload in [
+            ClipboardPayload::Secret("hunter2".into()),
+            ClipboardPayload::Text("hello".into()),
+        ] {
+            clipboard.write(&payload).unwrap();
+            assert!(clipboard.read().unwrap() == Some(payload));
+        }
+        let secret = ClipboardPayload::Secret(String::new());
+        clipboard.write(&secret).unwrap();
+        assert!(clipboard.read().unwrap().is_none());
+        if let Some(before @ (ClipboardPayload::Text(_) | ClipboardPayload::Png(_))) = before {
+            clipboard.write(&before).unwrap();
+        }
+    }
 
     #[test]
     fn clipboard_text_sync_suppresses_echo_loops() {
