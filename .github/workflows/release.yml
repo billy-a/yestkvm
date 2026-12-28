@@ -1,172 +1,200 @@
 name: Release
 
+# Builds a tag and leaves the result as a draft release. Publishing is done by hand after checking
+# the files, see docs/RELEASE_GUIDE.md.
 on:
   push:
     tags:
       - "v*"
+  # To start it by hand, pick the tag as the ref. On a branch it only builds.
   workflow_dispatch:
-    inputs:
-      version:
-        description: "Release version without leading v (e.g., 0.1.0)"
-        required: false
-        default: "0.1.0"
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  windows:
-    name: Build Windows x86_64 Release
-    runs-on: windows-latest
+  version:
+    name: Check the version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.read.outputs.version }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Compare the tag, Cargo.toml and the changelog
+        id: read
+        env:
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+        run: |
+          version="$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"$/\1/p' Cargo.toml)"
+          if [ "$REF_TYPE" = tag ] && [ "$REF_NAME" != "v$version" ]; then
+            echo "::error::tag $REF_NAME does not match version $version in Cargo.toml"
+            exit 1
+          fi
+          bash scripts/release-notes.sh "$version" > /dev/null
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  checks:
+    name: Checks
+    needs: version
+    uses: ./.github/workflows/ci.yml
+
+  windows:
+    name: Build Windows x86_64 Release
+    needs: [version, checks]
+    runs-on: windows-latest
+    env:
+      RELEASE_VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install Rust stable toolchain
-        uses: dtolnay/rust-toolchain@stable
+        run: rustup toolchain install stable --profile minimal && rustup default stable
 
-      - name: Cache Cargo registry and build artifacts
-        uses: Swatinem/rust-cache@v2
+      # No build cache here, so nothing from another run can get into a release.
+      - name: Build release binary
+        run: cargo build --release --locked -p kvm-ui
 
-      - name: Determine version
+      - name: Check the binary
         shell: pwsh
         run: |
-          $raw = if ("${{ github.ref_name }}".StartsWith("v")) { "${{ github.ref_name }}".Substring(1) } elseif ("${{ inputs.version }}") { "${{ inputs.version }}" } else { "0.1.0" }
-          "RELEASE_VERSION=$raw" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          $exe = "target/release/yestkvm.exe"
+          $printed = (& $exe --version | Out-String).Trim()
+          if ($printed -notmatch [regex]::Escape($env:RELEASE_VERSION)) {
+            throw "the binary says '$printed', expected $env:RELEASE_VERSION"
+          }
+          if (Select-String -Path $exe -Pattern "VCRUNTIME140" -SimpleMatch -Quiet) {
+            throw "the binary needs the Visual C++ runtime, which a new Windows does not have"
+          }
 
-      - name: Build release binaries
-        run: cargo build --release --workspace
-
-      - name: Stage portable ZIP bundle
+      - name: Build portable zip
         shell: pwsh
         run: |
-          $ver = $env:RELEASE_VERSION
           New-Item -ItemType Directory -Force -Path dist/stage | Out-Null
-          Copy-Item target/release/yestkvm.exe dist/stage/
-          Copy-Item LICENSE, PRIVACY.md, CODE_SIGNING_POLICY.md, README.md dist/stage/
-          $zipPath = "dist/yestkvm-$ver-windows-x86_64.zip"
-          Compress-Archive -Path dist/stage/* -DestinationPath $zipPath -Force
+          Copy-Item target/release/yestkvm.exe, LICENSE, PRIVACY.md, README.md dist/stage/
+          Compress-Archive -Path dist/stage/* -DestinationPath "dist/yestkvm-$env:RELEASE_VERSION-windows-x86_64.zip" -Force
 
-      - name: Build WiX v4 per-user MSI installer
+      - name: Build per-user MSI installer
         shell: pwsh
         run: |
-          $ver = $env:RELEASE_VERSION
-          dotnet tool install --global wix --version 4.*
+          dotnet tool install --global wix --version 4.0.6
           $env:PATH = "$env:USERPROFILE\.dotnet\tools;$env:PATH"
           # MSI versions are numeric only, so drop a suffix such as -beta.1.
           wix build packaging/wix/yestkvm.wxs `
-            -d Version=$($ver.Split("-")[0]) `
+            -arch x64 `
+            -d Version=$($env:RELEASE_VERSION.Split("-")[0]) `
             -d BinDir=target\release `
             -d RootDir=. `
-            -o "dist/yestkvm-$ver-windows-x86_64.msi"
+            -o "dist/yestkvm-$env:RELEASE_VERSION-windows-x86_64.msi"
 
-      - name: Generate Windows SHA-256 checksums
+      - name: Install and uninstall the MSI
         shell: pwsh
         run: |
-          $ver = $env:RELEASE_VERSION
-          $lines = @()
-          foreach ($file in @("yestkvm-$ver-windows-x86_64.zip", "yestkvm-$ver-windows-x86_64.msi")) {
-            $hash = (Get-FileHash "dist/$file" -Algorithm SHA256).Hash.ToLowerInvariant()
-            $lines += "$hash  $file"
-          }
-          $lines | Out-File -FilePath dist/windows.sha256 -Encoding ascii
+          $msi = (Resolve-Path "dist/yestkvm-$env:RELEASE_VERSION-windows-x86_64.msi").Path
+          $exe = "$env:LOCALAPPDATA\Programs\yestkvm\yestkvm.exe"
+          $p = Start-Process msiexec -ArgumentList "/i `"$msi`" /qn" -Wait -PassThru
+          if ($p.ExitCode -ne 0 -or -not (Test-Path $exe)) { throw "install failed: $($p.ExitCode)" }
+          $p = Start-Process msiexec -ArgumentList "/x `"$msi`" /qn" -Wait -PassThru
+          if ($p.ExitCode -ne 0 -or (Test-Path $exe)) { throw "uninstall failed: $($p.ExitCode)" }
 
       - name: Upload Windows artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dist-windows
+          if-no-files-found: error
           path: |
             dist/*.zip
             dist/*.msi
-            dist/windows.sha256
 
   macos:
-    name: Build macOS ARM64 Release (Phase 2 Readiness Bundle)
+    name: Build macOS ARM64 Release (developer preview)
     # Off until the repository variable BUILD_MACOS is set to true.
     if: vars.BUILD_MACOS == 'true'
+    needs: [version, checks]
     runs-on: macos-latest
+    env:
+      RELEASE_VERSION: ${{ needs.version.outputs.version }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install Rust stable toolchain
-        uses: dtolnay/rust-toolchain@stable
+        run: rustup toolchain install stable --profile minimal && rustup default stable
 
-      - name: Cache Cargo registry and build artifacts
-        uses: Swatinem/rust-cache@v2
-
-      - name: Determine version
-        run: |
-          if [[ "${GITHUB_REF_NAME}" == v* ]]; then
-            echo "RELEASE_VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
-          elif [[ -n "${{ inputs.version }}" ]]; then
-            echo "RELEASE_VERSION=${{ inputs.version }}" >> "$GITHUB_ENV"
-          else
-            echo "RELEASE_VERSION=0.1.0" >> "$GITHUB_ENV"
-          fi
-
-      - name: Build release binaries
-        run: cargo build --release --workspace
+      - name: Build release binary
+        run: cargo build --release --locked -p kvm-ui
 
       - name: Assemble yestkvm.app bundle and tar.gz
         run: |
-          VER="${RELEASE_VERSION}"
           APP="dist/yestkvm.app"
           mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
           cp target/release/yestkvm "$APP/Contents/MacOS/yestkvm"
           cp packaging/macos/Info.plist "$APP/Contents/Info.plist"
-          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VER" "$APP/Contents/Info.plist"
-          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $VER" "$APP/Contents/Info.plist"
-          cp LICENSE PRIVACY.md CODE_SIGNING_POLICY.md "$APP/Contents/Resources/"
-          tar -C dist -czf "dist/yestkvm-${VER}-macos-arm64.tar.gz" yestkvm.app
-          (cd dist && shasum -a 256 "yestkvm-${VER}-macos-arm64.tar.gz" > macos.sha256)
+          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $RELEASE_VERSION" "$APP/Contents/Info.plist"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $RELEASE_VERSION" "$APP/Contents/Info.plist"
+          cp LICENSE PRIVACY.md "$APP/Contents/Resources/"
+          tar -C dist -czf "dist/yestkvm-${RELEASE_VERSION}-macos-arm64.tar.gz" yestkvm.app
 
       - name: Upload macOS artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dist-macos
-          path: |
-            dist/*.tar.gz
-            dist/macos.sha256
+          if-no-files-found: error
+          path: dist/*.tar.gz
 
   release:
-    name: Publish GitHub Release
-    needs: [windows, macos]
-    if: ${{ !cancelled() && needs.windows.result == 'success' && contains(fromJSON('["success", "skipped"]'), needs.macos.result) }}
+    name: Draft GitHub Release
+    needs: [version, windows, macos]
+    if: ${{ !cancelled() && github.ref_type == 'tag' && needs.windows.result == 'success' && contains(fromJSON('["success", "skipped"]'), needs.macos.result) }}
     runs-on: ubuntu-latest
+    # Only this job can write, and it runs nothing from the build or from other people.
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      RELEASE_VERSION: ${{ needs.version.outputs.version }}
+      GH_TOKEN: ${{ github.token }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Download release artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          path: artifacts
+          path: release-files
+          merge-multiple: true
 
-      - name: Combine SHA256SUMS.txt
+      - name: Write SHA256SUMS.txt
+        working-directory: release-files
+        run: sha256sum yestkvm-* | tee SHA256SUMS.txt
+
+      - name: Attest that the files were built here
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: release-files/yestkvm-*
+
+      - name: Create the draft
         run: |
-          mkdir -p release-files
-          cp artifacts/dist-windows/*.zip release-files/
-          cp artifacts/dist-windows/*.msi release-files/
-          cp artifacts/dist-windows/windows.sha256 release-files/SHA256SUMS.txt
-          if [ -d artifacts/dist-macos ]; then
-            cp artifacts/dist-macos/*.tar.gz release-files/
-            cat artifacts/dist-macos/macos.sha256 >> release-files/SHA256SUMS.txt
-          fi
-          cat release-files/SHA256SUMS.txt
-
-      - name: Write release notes
-        if: startsWith(github.ref, 'refs/tags/v')
-        run: bash scripts/release-notes.sh "${GITHUB_REF_NAME#v}" | tee notes.md
-
-      - name: Create GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
-        with:
-          name: Yest KVM ${{ github.ref_name }}
-          files: release-files/*
-          prerelease: ${{ contains(github.ref_name, '-') }}
-          body_path: notes.md
+          bash scripts/release-notes.sh "$RELEASE_VERSION" | tee notes.md
+          flags=()
+          case "$RELEASE_VERSION" in *-*) flags+=(--prerelease) ;; esac
+          gh release create "v$RELEASE_VERSION" release-files/* --draft --verify-tag \
+            --title "Yest KVM $RELEASE_VERSION" --notes-file notes.md "${flags[@]}"
