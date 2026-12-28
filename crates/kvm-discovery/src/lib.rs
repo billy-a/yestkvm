@@ -9,9 +9,7 @@ pub mod macos_cred;
 
 use kvm_core::PeerId;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::fmt;
 use std::net::SocketAddr;
 use thiserror::Error;
 
@@ -61,41 +59,6 @@ pub enum DiscoveryEvent {
     PeerFound(PeerEndpoint),
     PeerRemoved(PeerId),
     NetworkProfileChanged(NetworkProfileStatus),
-}
-
-/// Deterministic 6-digit Trust-On-First-Use verification code displayed on both peers.
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-pub struct TofuVerificationCode(u32);
-
-impl TofuVerificationCode {
-    /// Derives a symmetric 6-digit SAS code from both peers' static public keys.
-    ///
-    /// Keys are sorted lexicographically prior to hashing so both initiator and responder
-    /// compute the exact same code.
-    pub fn derive(local_pubkey: &[u8; 32], remote_pubkey: &[u8; 32]) -> Self {
-        let (first, second) = if local_pubkey <= remote_pubkey {
-            (local_pubkey, remote_pubkey)
-        } else {
-            (remote_pubkey, local_pubkey)
-        };
-        let mut hasher = Sha256::new();
-        hasher.update(b"yestkvm-tofu-v1");
-        hasher.update(first);
-        hasher.update(second);
-        let digest: [u8; 32] = hasher.finalize().into();
-        let raw = u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]]);
-        Self(raw % 1_000_000)
-    }
-
-    pub const fn as_u32(self) -> u32 {
-        self.0
-    }
-}
-
-impl fmt::Display for TofuVerificationCode {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{:03}-{:03}", self.0 / 1000, self.0 % 1000)
-    }
 }
 
 #[derive(Debug, Error)]
@@ -160,16 +123,6 @@ impl SecretStore for InMemorySecretStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn tofu_code_is_symmetric_regardless_of_initiator() {
-        let a = [0x11u8; 32];
-        let b = [0x42u8; 32];
-        let code_ab = TofuVerificationCode::derive(&a, &b);
-        let code_ba = TofuVerificationCode::derive(&b, &a);
-        assert_eq!(code_ab, code_ba);
-        assert_eq!(code_ab.to_string().len(), 7);
-    }
 
     #[test]
     fn in_memory_secret_store_roundtrips_and_deletes() {

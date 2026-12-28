@@ -9,7 +9,7 @@ use kvm_discovery::{DeviceIdentity, InMemorySecretStore};
 use kvm_input_capture::hub::InputHub;
 use kvm_input_capture::{CaptureConfig, CaptureError, CapturedInputEvent, InputCapture};
 use kvm_input_emulation::{EmulatedInputEvent, EmulationError, InputEmulation};
-use kvm_proto::{HybridConfig, HybridListener, HybridSession, PeerAuthPolicy};
+use kvm_proto::{Decision, HybridConfig, HybridListener, HybridSession, PeerAuthPolicy};
 use kvm_window_mgr::WindowManager;
 use kvm_window_mgr::mock::MockWindowManager;
 use std::net::{Ipv4Addr, SocketAddr};
@@ -249,7 +249,7 @@ fn run(mut coordinator: SessionCoordinator, desk: Arc<Desk>) -> JoinHandle<()> {
 /// Connects two PCs, `right` being at the right side of `left`.
 async fn link(left: &Pc, right: &Pc) -> [JoinHandle<()>; 2] {
     let any = |port| SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-    let allow = PeerAuthPolicy::TofuPairing(Arc::new(|_, _| true));
+    let allow = PeerAuthPolicy::TofuPairing(Arc::new(|_, _| Decision::Allow));
     let config = HybridConfig::default();
     let listener =
         HybridListener::bind(any(0), any(0), right.identity.keypair.clone(), "R", config)

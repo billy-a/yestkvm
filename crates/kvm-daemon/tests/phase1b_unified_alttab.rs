@@ -4,7 +4,7 @@ use kvm_discovery::{DeviceIdentity, InMemorySecretStore};
 use kvm_input_capture::{CaptureConfig, CaptureError, CapturedInputEvent, InputCapture};
 use kvm_input_emulation::{EmulatedInputEvent, EmulationError, InputEmulation};
 use kvm_ipc::{IpcClient, IpcRequest, IpcResponse, IpcServer, OverlayIpcEvent};
-use kvm_proto::{HybridConfig, HybridListener, HybridSession, PeerAuthPolicy};
+use kvm_proto::{Decision, HybridConfig, HybridListener, HybridSession, PeerAuthPolicy};
 use kvm_window_mgr::mock::MockWindowManager;
 use kvm_window_mgr::{FocusResult, IconBitmap, WindowManager, WindowMgrError};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -33,7 +33,7 @@ async fn make_paired_sessions() -> (Arc<HybridSession>, Arc<HybridSession>) {
     .unwrap();
     let addr = listener.local_tcp_addr().unwrap();
 
-    let allow = PeerAuthPolicy::TofuPairing(Arc::new(|_, _| true));
+    let allow = PeerAuthPolicy::TofuPairing(Arc::new(|_, _| Decision::Allow));
     let allow_srv = allow.clone();
     let accept_task = tokio::spawn(async move { listener.accept(allow_srv).await.unwrap() });
     let sess_host = Arc::new(

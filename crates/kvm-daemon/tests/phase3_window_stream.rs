@@ -7,8 +7,8 @@ use kvm_discovery::{DeviceIdentity, InMemorySecretStore};
 use kvm_input_capture::mock::MockInputCapture;
 use kvm_input_emulation::{EmulatedInputEvent, EmulationError, InputEmulation};
 use kvm_proto::{
-    ControlMessage, HybridConfig, HybridListener, HybridSession, PeerAuthPolicy, SessionEvent,
-    TransportSession,
+    ControlMessage, Decision, HybridConfig, HybridListener, HybridSession, PeerAuthPolicy,
+    SessionEvent, TransportSession,
 };
 use kvm_stream::{
     EncodedVideoFrame, FRAME_FLAG_KEYFRAME, StreamCodec, VideoFrameCipher,
@@ -49,7 +49,7 @@ async fn make_paired_sessions() -> (
     .unwrap();
     let addr = listener.local_tcp_addr().unwrap();
 
-    let allow = PeerAuthPolicy::TofuPairing(Arc::new(|_, _| true));
+    let allow = PeerAuthPolicy::TofuPairing(Arc::new(|_, _| Decision::Allow));
     let connect_fut = HybridSession::connect_pairing(
         addr,
         loopback_addr(0),

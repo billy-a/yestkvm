@@ -8,6 +8,7 @@ use crate::messages::{
     HANDSHAKE_MODE_VIDEO_STREAM, HANDSHAKE_MODE_XX_PAIRING, NOISE_PATTERN_PAIRING,
     NOISE_PATTERN_SESSION, PROTOCOL_VERSION, ProtoError, ReplayGuard,
 };
+use crate::pairing::{self, Decision, PairingPolicy};
 use crate::transport::{TransportError, TransportSession};
 use kvm_core::{LockFreeDeltaCoalescer, NetworkQuality, PeerId};
 use serde::{Deserialize, Serialize};
@@ -21,27 +22,24 @@ use tokio::net::{TcpListener, TcpSocket, TcpStream, UdpSocket};
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
-/// Callback deciding whether to trust a new peer during 6-digit TOFU pairing.
-pub type TofuVerifier = Arc<dyn Fn(&[u8; 32], &[u8; 32]) -> bool + Send + Sync>;
-
 /// Predicate checking whether an authenticated peer identity is already pinned.
 pub type PinnedPeerPredicate = Arc<dyn Fn(&PeerId) -> bool + Send + Sync>;
 
 /// Policy callback deciding whether to accept an authenticated peer after Noise key exchange.
 #[derive(Clone)]
 pub enum PeerAuthPolicy {
-    /// Trust On First Use pairing: receives `(local_pubkey, remote_pubkey)` so caller can
-    /// derive/display the 6-digit confirmation code and approve or reject.
-    TofuPairing(TofuVerifier),
+    /// Trust On First Use pairing: the user compares a 6-digit code.
+    TofuPairing(PairingPolicy),
     /// Reconnects only if the remote static [`PeerId`] is already pinned.
     PinnedOnly(PinnedPeerPredicate),
 }
 
 impl PeerAuthPolicy {
-    fn authorize(&self, local_pub: &[u8; 32], remote_pub: &[u8; 32]) -> bool {
+    fn decide(&self, remote_pub: &[u8; 32], code: Option<pairing::PairingCode>) -> Decision {
         match self {
-            Self::TofuPairing(f) => f(local_pub, remote_pub),
-            Self::PinnedOnly(f) => f(&PeerId::from_bytes(*remote_pub)),
+            Self::TofuPairing(f) => f(remote_pub, code),
+            Self::PinnedOnly(f) if f(&PeerId::from_bytes(*remote_pub)) => Decision::Allow,
+            Self::PinnedOnly(_) => Decision::Refuse("that PC is not paired with this one"),
         }
     }
 }
@@ -129,6 +127,19 @@ impl VideoStreamBroker {
     }
 }
 
+/// A PC answers at once in a handshake. Whoever does not would only keep a connection open.
+async fn in_time<T>(
+    step: impl Future<Output = Result<T, TransportError>>,
+) -> Result<T, TransportError> {
+    tokio::time::timeout(Duration::from_secs(10), step)
+        .await
+        .unwrap_or_else(|_| {
+            Err(TransportError::Refused(
+                "the other PC did not answer".into(),
+            ))
+        })
+}
+
 async fn dispatch_video_stream(mut stream: TcpStream, broker: VideoStreamBroker) {
     let mut header = [0u8; 40];
     if tokio::time::timeout(Duration::from_secs(3), stream.read_exact(&mut header))
@@ -208,7 +219,7 @@ impl HybridListener {
         stream.set_nodelay(true)?;
         configure_low_latency_tcp_stream(&stream);
         let mut preamble = [0u8; 2];
-        stream.read_exact(&mut preamble).await?;
+        in_time(async { Ok(stream.read_exact(&mut preamble).await?) }).await?;
         if preamble[0] != PROTOCOL_VERSION {
             return Err(TransportError::Encryption(format!(
                 "unsupported protocol version {}",
@@ -260,37 +271,47 @@ impl HybridListener {
 
         let mut scratch = vec![0u8; 65_536];
         // Message 1: initiator -> responder (<- e / <- e, es, s, ss)
-        let msg1 = read_handshake_frame(&mut stream).await?;
-        hs.read_message(&msg1, &mut scratch)
+        let msg1 = in_time(read_handshake_frame(&mut stream)).await?;
+        let len = hs
+            .read_message(&msg1, &mut scratch)
             .map_err(|e| TransportError::Encryption(format!("Noise handshake msg1: {e}")))?;
 
+        let mut pairing = None;
         if is_ik {
             let remote_static = extract_remote_static(&hs)?;
-            if !policy.authorize(&self.local_keypair.public, &remote_static) {
-                return Err(TransportError::Encryption(
-                    "peer static key is not pinned".into(),
+            // There is no code in this handshake, so nothing to ask the user.
+            if !matches!(policy.decide(&remote_static, None), Decision::Allow) {
+                return Err(TransportError::Refused(
+                    "that PC is not paired with this one".into(),
                 ));
             }
+        } else if let Some(commitment) = pairing::part(&scratch[..len]) {
+            pairing = Some(pairing::Callee::new(commitment)?);
         }
 
         // Message 2: responder -> initiator
+        let number = pairing.as_ref().map_or(&[][..], |p| &p.number);
         let len = hs
-            .write_message(&[], &mut scratch)
+            .write_message(number, &mut scratch)
             .map_err(|e| TransportError::Encryption(format!("Noise handshake msg2: {e}")))?;
         write_handshake_frame(&mut stream, &scratch[..len]).await?;
 
+        let mut their_number = None;
         if !is_ik {
             // Message 3 for XX: initiator -> responder
-            let msg3 = read_handshake_frame(&mut stream).await?;
-            hs.read_message(&msg3, &mut scratch)
+            let msg3 = in_time(read_handshake_frame(&mut stream)).await?;
+            let len = hs
+                .read_message(&msg3, &mut scratch)
                 .map_err(|e| TransportError::Encryption(format!("Noise handshake msg3: {e}")))?;
+            their_number = pairing::part(&scratch[..len]);
         }
 
         let remote_pub = extract_remote_static(&hs)?;
-        if !is_ik && !policy.authorize(&self.local_keypair.public, &remote_pub) {
-            return Err(TransportError::Encryption(
-                "TOFU pairing rejected by user policy".into(),
-            ));
+        if !is_ik {
+            let code = pairing
+                .map(|p| p.code(&self.local_keypair.public, &remote_pub, their_number))
+                .transpose()?;
+            policy.decide(&remote_pub, code).settle(&stream).await?;
         }
 
         let handshake_hash = hs.get_handshake_hash().to_vec();
@@ -338,7 +359,7 @@ impl HybridListener {
         let remote_udp_addr = SocketAddr::new(remote_addr.ip(), remote_setup.udp_port);
         Ok(Some(HybridSession::spawn_tasks(
             PeerId::from_bytes(remote_pub),
-            remote_setup.display_name,
+            kvm_core::tidy_name(&remote_setup.display_name),
             remote_udp_addr,
             udp_socket,
             tcp_raw,
@@ -533,29 +554,33 @@ impl HybridSession {
             .map_err(|e| TransportError::Encryption(format!("Noise initiator: {e}")))?;
 
         let mut scratch = vec![0u8; 65_536];
+        let pairing = pairing::Caller::new(local_keypair.public)?;
         // Msg 1: -> e
         let len = hs
-            .write_message(&[], &mut scratch)
+            .write_message(&pairing.commitment(), &mut scratch)
             .map_err(|e| TransportError::Encryption(format!("Noise msg1: {e}")))?;
         write_handshake_frame(&mut stream, &scratch[..len]).await?;
 
         // Msg 2: <- e, ee, s, es
-        let msg2 = read_handshake_frame(&mut stream).await?;
-        hs.read_message(&msg2, &mut scratch)
+        let msg2 = in_time(read_handshake_frame(&mut stream)).await?;
+        let len = hs
+            .read_message(&msg2, &mut scratch)
             .map_err(|e| TransportError::Encryption(format!("Noise msg2: {e}")))?;
 
         let remote_pub = extract_remote_static(&hs)?;
-        if !policy.authorize(&local_keypair.public, &remote_pub) {
-            return Err(TransportError::Encryption(
-                "TOFU pairing rejected on initiator".into(),
-            ));
+        let code = pairing::part(&scratch[..len]).map(|n| pairing.code(&remote_pub, &n));
+        let decision = policy.decide(&remote_pub, code);
+        if let Decision::Refuse(reason) = decision {
+            return Err(TransportError::Refused(reason.into()));
         }
 
-        // Msg 3: -> s, se
+        // Msg 3: -> s, se. The other PC needs the number to show the code, so it goes out before
+        // the user here has answered.
         let len = hs
-            .write_message(&[], &mut scratch)
+            .write_message(&pairing.number, &mut scratch)
             .map_err(|e| TransportError::Encryption(format!("Noise msg3: {e}")))?;
         write_handshake_frame(&mut stream, &scratch[..len]).await?;
+        decision.settle(&stream).await?;
 
         finish_initiator_setup(
             stream,
@@ -633,7 +658,7 @@ impl HybridSession {
             .map_err(|e| TransportError::Encryption(format!("Noise IK msg1: {e}")))?;
         write_handshake_frame(&mut stream, &scratch[..len]).await?;
 
-        let msg2 = read_handshake_frame(&mut stream).await?;
+        let msg2 = in_time(read_handshake_frame(&mut stream)).await?;
         hs.read_message(&msg2, &mut scratch)
             .map_err(|e| TransportError::Encryption(format!("Noise IK msg2: {e}")))?;
 
@@ -1207,7 +1232,7 @@ async fn finish_initiator_setup(
     let remote_udp_addr = SocketAddr::new(remote_ip, ack.udp_port);
     Ok(HybridSession::spawn_tasks(
         PeerId::from_bytes(remote_pub),
-        ack.display_name,
+        kvm_core::tidy_name(&ack.display_name),
         remote_udp_addr,
         udp_socket,
         tcp_raw,

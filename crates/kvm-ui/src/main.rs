@@ -89,7 +89,7 @@ struct UiCache {
     last_sharing: Option<(Sharing, Sharing)>,
     last_monitors: Vec<PeerMonitorItem>,
     has_rendered_lists: bool,
-    last_incoming_code: Option<String>,
+    last_pairing_code: Option<String>,
     last_error_seen: Option<String>,
     banner_expires_at: Option<std::time::Instant>,
     last_synced_sensitivity_pct: Option<u16>,
@@ -124,7 +124,7 @@ impl Default for UiCache {
             last_sharing: None,
             last_monitors: Vec::new(),
             has_rendered_lists: false,
-            last_incoming_code: None,
+            last_pairing_code: None,
             last_error_seen: None,
             banner_expires_at: None,
             last_synced_sensitivity_pct: None,
@@ -922,27 +922,27 @@ fn apply_setup_snapshot(
 
     if let Some(pending) = &snap.pending_pairing {
         s.set_has_pending_pairing(true);
-        s.set_pending_pairing_incoming(pending.incoming);
+        s.set_pending_pairing_confirmed(pending.confirmed);
         s.set_pending_pairing_title(
             if pending.incoming {
-                format!("Incoming pairing request from {}", pending.display_name)
+                format!("{} wants to pair with this PC", pending.display_name)
             } else {
-                format!("Connecting to {}", pending.display_name)
+                format!("Pairing with {}", pending.display_name)
             }
             .into(),
         );
         s.set_pending_tofu_code(pending.tofu_code.as_str().into());
-        if pending.incoming && cache.last_incoming_code.as_deref() != Some(&pending.tofu_code) {
-            cache.last_incoming_code = Some(pending.tofu_code.clone());
+        if cache.last_pairing_code.as_deref() != Some(&pending.tofu_code) {
+            cache.last_pairing_code = Some(pending.tofu_code.clone());
             settings_visible.store(true, Ordering::Release);
             let _ = s.show();
         }
     } else {
         s.set_has_pending_pairing(false);
-        s.set_pending_pairing_incoming(false);
+        s.set_pending_pairing_confirmed(false);
         s.set_pending_pairing_title("".into());
         s.set_pending_tofu_code("".into());
-        cache.last_incoming_code = None;
+        cache.last_pairing_code = None;
     }
 
     if !cache.has_rendered_lists
@@ -3304,6 +3304,72 @@ mod tests {
             ],
             "connections-three",
         );
+    }
+
+    /// Renders the window at each step of pairing to `target/pairing-*.png`. The video in the
+    /// README uses them.
+    #[test]
+    #[ignore = "writes images; run alone: cargo test -p kvm-ui -- --ignored render_pairing"]
+    fn render_pairing_preview() {
+        let window = offscreen_window();
+        slint::platform::WindowAdapter::window(&*window)
+            .dispatch_event(slint::platform::WindowEvent::ScaleFactorChanged { scale_factor: 2.0 });
+        let ui = SettingsWindow::new().unwrap();
+        ui.set_version_text("v1.0.0".into());
+        ui.set_status_text("Ready".into());
+        ui.set_network_profile("Private".into());
+        ui.set_diag_rtt_text("0.8 ms".into());
+        let (w, h, logo) = tray::load_brand_logo_light_rgba();
+        ui.set_brand_logo(Image::from_rgba8(
+            SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(&logo, w, h),
+        ));
+        ui.set_pending_tofu_code("482-910".into());
+        for (pc, name, other, address, title) in [
+            (
+                "desktop",
+                "DESKTOP",
+                "LAPTOP",
+                "192.168.1.20",
+                "Pairing with 192.168.1.21:24800",
+            ),
+            (
+                "laptop",
+                "LAPTOP",
+                "DESKTOP",
+                "192.168.1.21",
+                "PC 3f9a01c2 wants to pair with this PC",
+            ),
+        ] {
+            ui.set_peer_name(name.into());
+            ui.set_local_ip_text(address.into());
+            ui.set_pending_pairing_title(title.into());
+            for step in ["found", "code", "waiting", "connected"] {
+                let connected = step == "connected";
+                ui.set_has_pending_pairing(matches!(step, "code" | "waiting"));
+                ui.set_pending_pairing_confirmed(step == "waiting");
+                ui.set_has_connected_peer(connected);
+                let found = DiscoveredPeerRow {
+                    name: other.into(),
+                    endpoint: if pc == "desktop" {
+                        "192.168.1.21:24800".into()
+                    } else {
+                        "192.168.1.20:24800".into()
+                    },
+                };
+                let peer = ConnectedPeerRow {
+                    name: other.into(),
+                    peer_hex: "3f9a01c2".into(),
+                    edge: if pc == "desktop" { "Right" } else { "Left" }.into(),
+                    main: true,
+                };
+                let found: Vec<_> = (!connected).then_some(found).into_iter().collect();
+                let peers: Vec<_> = connected.then_some(peer).into_iter().collect();
+                ui.set_discovered_peers(ModelRc::from(Rc::new(VecModel::from(found))));
+                ui.set_connected_peers(ModelRc::from(Rc::new(VecModel::from(peers))));
+                ui.show().unwrap();
+                write_window_png(&window, 1480, 960, &format!("pairing-{pc}-{step}"));
+            }
+        }
     }
 
     /// Renders the settings page to `target/settings-*.png` for a look.

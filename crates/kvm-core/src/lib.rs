@@ -37,9 +37,22 @@ pub struct PadState {
     pub right_stick: (i16, i16),
 }
 
+/// Name that another PC gives itself, made fit for one line on the screen.
+pub fn tidy_name(name: &str) -> String {
+    let name = name.chars().filter(|c| !c.is_control()).take(64);
+    name.collect::<String>().trim().to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn names_of_other_pcs_fit_one_line() {
+        assert_eq!(tidy_name(" DESKTOP-A "), "DESKTOP-A");
+        assert_eq!(tidy_name("a\r\nb\0"), "ab");
+        assert_eq!(tidy_name(&"\u{e9}".repeat(500)).chars().count(), 64);
+    }
 
     fn peer(byte: u8) -> PeerId {
         PeerId::from_bytes([byte; 32])

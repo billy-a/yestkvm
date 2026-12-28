@@ -61,6 +61,7 @@ windows = { workspace = true, features = [
 windows-core = { workspace = true }
 
 [dev-dependencies]
+snow = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 
 [target.'cfg(target_os = "windows")'.dev-dependencies]

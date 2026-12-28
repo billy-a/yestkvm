@@ -13,7 +13,8 @@ use std::time::Duration;
 
 /// Parses a 64-character hexadecimal [`PeerId`] string.
 pub fn parse_peer_id_hex(hex: &str) -> Option<PeerId> {
-    if hex.len() != 64 {
+    // Also guards the slicing below: other text could have a character across two bytes.
+    if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     let mut bytes = [0u8; 32];
@@ -140,11 +141,11 @@ impl PeerDiscovery for MdnsPeerDiscovery {
                             let udp_port = info
                                 .get_property_val_str("udp_port")
                                 .and_then(|s| s.parse::<u16>().ok())
-                                .unwrap_or(info.get_port() + 1);
-                            let display_name = info
-                                .get_property_val_str("name")
-                                .unwrap_or_else(|| info.get_hostname())
-                                .to_string();
+                                .unwrap_or(info.get_port().saturating_add(1));
+                            let display_name = kvm_core::tidy_name(
+                                info.get_property_val_str("name")
+                                    .unwrap_or_else(|| info.get_hostname()),
+                            );
 
                             let control_port = info.get_port();
                             let addrs: Vec<SocketAddr> = info
@@ -225,5 +226,26 @@ impl PeerDiscovery for MdnsPeerDiscovery {
         }
         self.events_tx = None;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_announced_id_can_be_anything() {
+        let good = "ab".repeat(32);
+        assert_eq!(parse_peer_id_hex(&good).unwrap().as_bytes(), &[0xAB; 32]);
+        for bad in [
+            "",
+            "ab",
+            // 64 bytes each, the first with characters across two of the 2-byte steps.
+            &format!("a{}", "\u{20ac}".repeat(21)),
+            &"+f".repeat(32),
+            &"zz".repeat(32),
+        ] {
+            assert!(parse_peer_id_hex(bad).is_none(), "{bad}");
+        }
     }
 }

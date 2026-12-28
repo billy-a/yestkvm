@@ -1,16 +1,14 @@
 use kvm_core::{ModifierKey, NetworkQuality, PeerId};
 use kvm_daemon::SessionCoordinator;
-use kvm_discovery::{
-    DeviceIdentity, InMemorySecretStore, PinnedPeer, PinnedPeerStore, TofuVerificationCode,
-};
+use kvm_discovery::{DeviceIdentity, InMemorySecretStore, PinnedPeer, PinnedPeerStore};
 use kvm_input_capture::logic::{VK_LCONTROL, VK_LMENU};
 use kvm_input_capture::mock::MockInputCapture;
 use kvm_input_capture::{CaptureConfig, CaptureError, CapturedInputEvent, InputCapture};
 use kvm_input_emulation::mock::MockInputEmulation;
 use kvm_input_emulation::{EmulatedInputEvent, InputEmulation};
 use kvm_proto::{
-    ControlMessage, FastDatagram, HybridConfig, HybridListener, HybridSession, PeerAuthPolicy,
-    SessionEvent, TransportSession,
+    ControlMessage, Decision, FastDatagram, HybridConfig, HybridListener, HybridSession,
+    PeerAuthPolicy, SessionEvent, TransportSession,
 };
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
@@ -28,8 +26,8 @@ async fn tofu_pairing_handshake_computes_matching_6_digit_code_and_pins_peers() 
     let id_a = DeviceIdentity::load_or_create(&mut store_a).unwrap();
     let id_b = DeviceIdentity::load_or_create(&mut store_b).unwrap();
 
-    let code_a = Arc::new(Mutex::new(None::<String>));
-    let code_b = Arc::new(Mutex::new(None::<String>));
+    let code_a = Arc::new(Mutex::new(None));
+    let code_b = Arc::new(Mutex::new(None));
 
     let listener = HybridListener::bind(
         loopback_addr(0),
@@ -45,13 +43,10 @@ async fn tofu_pairing_handshake_computes_matching_6_digit_code_and_pins_peers() 
     let code_b_clone = Arc::clone(&code_b);
     let accept_task = tokio::spawn(async move {
         listener
-            .accept(PeerAuthPolicy::TofuPairing(Arc::new(
-                move |local, remote| {
-                    *code_b_clone.lock().unwrap() =
-                        Some(TofuVerificationCode::derive(local, remote).to_string());
-                    true
-                },
-            )))
+            .accept(PeerAuthPolicy::TofuPairing(Arc::new(move |_, code| {
+                *code_b_clone.lock().unwrap() = code;
+                Decision::Allow
+            })))
             .await
             .unwrap()
     });
@@ -62,10 +57,9 @@ async fn tofu_pairing_handshake_computes_matching_6_digit_code_and_pins_peers() 
         loopback_addr(0),
         &id_a.keypair,
         "PC-A",
-        PeerAuthPolicy::TofuPairing(Arc::new(move |local, remote| {
-            *code_a_clone.lock().unwrap() =
-                Some(TofuVerificationCode::derive(local, remote).to_string());
-            true
+        PeerAuthPolicy::TofuPairing(Arc::new(move |_, code| {
+            *code_a_clone.lock().unwrap() = code;
+            Decision::Allow
         })),
         HybridConfig::default(),
     )
@@ -87,6 +81,63 @@ async fn tofu_pairing_handshake_computes_matching_6_digit_code_and_pins_peers() 
     )
     .unwrap();
     assert!(PinnedPeerStore::is_pinned(&store_a, &id_b.peer_id()).unwrap());
+}
+
+/// Versions before 1.0 took the code from the two keys, which anyone on the network could match.
+/// They still connect to a PC they are paired with, but can't pair any more.
+#[tokio::test]
+async fn an_older_version_gets_no_code() {
+    use kvm_proto::crypto::{read_handshake_frame, write_handshake_frame};
+    use tokio::io::AsyncWriteExt;
+
+    let id = DeviceIdentity::load_or_create(&mut InMemorySecretStore::new()).unwrap();
+    let old = DeviceIdentity::load_or_create(&mut InMemorySecretStore::new()).unwrap();
+    let listener = HybridListener::bind(
+        loopback_addr(0),
+        loopback_addr(0),
+        id.keypair,
+        "New",
+        HybridConfig::default(),
+    )
+    .await
+    .unwrap();
+    let addr = listener.local_tcp_addr().unwrap();
+    let (code_tx, code_rx) = flume::unbounded();
+    let accepting = tokio::spawn(async move {
+        let policy = PeerAuthPolicy::TofuPairing(Arc::new(move |_, code| {
+            code_tx.send(code).unwrap();
+            Decision::Refuse("too old")
+        }));
+        listener.accept(policy).await.map(|_| ())
+    });
+
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let preamble = [
+        kvm_proto::PROTOCOL_VERSION,
+        kvm_proto::HANDSHAKE_MODE_XX_PAIRING,
+    ];
+    stream.write_all(&preamble).await.unwrap();
+    let mut noise = snow::Builder::new(kvm_proto::NOISE_PATTERN_PAIRING.parse().unwrap())
+        .local_private_key(&old.keypair.private)
+        .unwrap()
+        .build_initiator()
+        .unwrap();
+    let mut buf = vec![0u8; 1024];
+    let len = noise.write_message(&[], &mut buf).unwrap();
+    write_handshake_frame(&mut stream, &buf[..len])
+        .await
+        .unwrap();
+    let answer = read_handshake_frame(&mut stream).await.unwrap();
+    let extra = noise.read_message(&answer, &mut buf).unwrap();
+    assert_eq!(extra, 0, "nothing an older version doesn't know");
+    let len = noise.write_message(&[], &mut buf).unwrap();
+    write_handshake_frame(&mut stream, &buf[..len])
+        .await
+        .unwrap();
+
+    let refused = accepting.await.unwrap().unwrap_err();
+    assert_eq!(refused.to_string(), "too old");
+    assert_eq!(code_rx.recv().unwrap(), None);
 }
 
 #[tokio::test]
@@ -186,7 +237,7 @@ async fn coalesced_8000hz_mouse_burst_preserves_exact_delta_sum_over_encrypted_u
     .unwrap();
     let addr = listener.local_tcp_addr().unwrap();
 
-    let allow_all = PeerAuthPolicy::TofuPairing(Arc::new(|_, _| true));
+    let allow_all = PeerAuthPolicy::TofuPairing(Arc::new(|_, _| Decision::Allow));
     let allow_all_srv = allow_all.clone();
     let accept_task = tokio::spawn(async move { listener.accept(allow_all_srv).await.unwrap() });
     let sess_host = Arc::new(
@@ -313,7 +364,7 @@ async fn spoofed_and_out_of_order_udp_packets_do_not_corrupt_replay_guard() {
     .unwrap();
     let addr = listener.local_tcp_addr().unwrap();
 
-    let allow = PeerAuthPolicy::TofuPairing(Arc::new(|_, _| true));
+    let allow = PeerAuthPolicy::TofuPairing(Arc::new(|_, _| Decision::Allow));
     let allow_srv = allow.clone();
     let accept_task = tokio::spawn(async move { listener.accept(allow_srv).await.unwrap() });
     let sess_a = HybridSession::connect_pairing(
@@ -411,7 +462,7 @@ async fn critical_control_messages_preempt_bulk_chunks_and_clicks_flush_coalesce
     .unwrap();
     let addr = listener.local_tcp_addr().unwrap();
 
-    let allow = PeerAuthPolicy::TofuPairing(Arc::new(|_, _| true));
+    let allow = PeerAuthPolicy::TofuPairing(Arc::new(|_, _| Decision::Allow));
     let allow_srv = allow.clone();
     let accept_task = tokio::spawn(async move { listener.accept(allow_srv).await.unwrap() });
     let sess_a = HybridSession::connect_pairing(
@@ -545,7 +596,7 @@ async fn forced_disconnect_releases_all_held_modifiers_without_stuck_keys() {
     .unwrap();
     let addr = listener.local_tcp_addr().unwrap();
 
-    let allow = PeerAuthPolicy::TofuPairing(Arc::new(|_, _| true));
+    let allow = PeerAuthPolicy::TofuPairing(Arc::new(|_, _| Decision::Allow));
     let allow_srv = allow.clone();
     let accept_task = tokio::spawn(async move { listener.accept(allow_srv).await.unwrap() });
     let sess_host = Arc::new(

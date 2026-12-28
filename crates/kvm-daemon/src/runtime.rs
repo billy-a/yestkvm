@@ -17,8 +17,7 @@ use kvm_core::{
 };
 use kvm_discovery::{
     DeviceIdentity, DiscoveryEvent, InMemorySecretStore, MdnsPeerDiscovery, NetworkProfileStatus,
-    PeerDiscovery, PinnedPeer, PinnedPeerStore, SecretStore, TofuVerificationCode,
-    current_network_profile,
+    PeerDiscovery, PinnedPeer, PinnedPeerStore, SecretStore, current_network_profile,
 };
 use kvm_input_capture::hub::InputHub;
 use kvm_input_capture::mock::MockInputCapture;
@@ -32,7 +31,7 @@ use kvm_ipc::{
     PendingPairingInfo, SetupStateSnapshot, Sharing,
 };
 use kvm_proto::{
-    ControlMessage, FocusOutcome, HybridConfig, HybridListener, HybridSession, IconCache,
+    ControlMessage, Decision, FocusOutcome, HybridConfig, HybridListener, HybridSession, IconCache,
     PeerAuthPolicy, StaticKeypair, TransportError, TransportSession, VideoStreamBroker,
 };
 use kvm_stream::{
@@ -47,13 +46,13 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs, UdpSocket};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
-use tokio::sync::{Notify, broadcast, mpsc, oneshot};
+use tokio::sync::{Notify, Semaphore, broadcast, mpsc, oneshot};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -1023,8 +1022,11 @@ enum SessionExitReason {
 
 #[derive(Clone)]
 struct PendingPairingState {
+    /// Tells apart the connection attempts.
+    attempt: u64,
     info: PendingPairingInfo,
-    decision_tx: Option<flume::Sender<bool>>,
+    /// `None` once the user has answered.
+    answer: Option<flume::Sender<bool>>,
 }
 
 type CachedRgba = (u32, u32, Vec<u8>);
@@ -1627,10 +1629,11 @@ fn spawn_local_ipc_server(
                                         if let Some(pending) = guard.pending_pairing.as_mut()
                                             && pending.info.peer_id == peer_id
                                         {
-                                            let tx = pending.decision_tx.take();
+                                            let tx = pending.answer.take();
+                                            pending.info.confirmed = approve;
                                             if approve {
                                                 guard.connection_status =
-                                                    "Pairing approved, finishing connection..."
+                                                    "Waiting for the other PC to confirm the code..."
                                                         .into();
                                             } else {
                                                 guard.connection_status =
@@ -2603,6 +2606,10 @@ async fn async_main(args: DaemonArgs, shutdown_flag: Arc<AtomicBool>, shutdown: 
                         {
                             let mut guard = disc_ipc.lock().expect("ipc snapshot mutex");
                             guard.discovered_peers.retain(|d| d.peer_id != ep.peer_id);
+                            // Anyone on the network can announce as many as they like.
+                            if guard.discovered_peers.len() >= MAX_DISCOVERED {
+                                continue;
+                            }
                             guard.discovered_peers.push(DiscoveredPeerItem {
                                 peer_id: ep.peer_id,
                                 display_name: ep.display_name,
@@ -2642,6 +2649,7 @@ async fn async_main(args: DaemonArgs, shutdown_flag: Arc<AtomicBool>, shutdown: 
         window_changes: WindowChanges::default(),
         shutdown_flag,
         shutdown,
+        paired_unasked: AtomicBool::new(false),
     });
 
     {
@@ -2685,6 +2693,8 @@ struct App {
     window_changes: WindowChanges,
     shutdown_flag: Arc<AtomicBool>,
     shutdown: Arc<Notify>,
+    /// `--pair` has let a new PC in.
+    paired_unasked: AtomicBool,
 }
 
 /// Tells every session when windows on this PC change. A process can only have one watcher, so it
@@ -2762,6 +2772,19 @@ struct Reconnect {
 
 const ANY_UDP_PORT: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
 const READY: &str = "Ready. Pick a PC or accept a connection.";
+const OLD_VERSION: &str = "the other PC has an older version of Yest KVM, update it to pair";
+/// Connections that may be in a handshake at once. A PC needs one, and one more per video.
+const MAX_HANDSHAKES: usize = 32;
+/// PCs offered in Settings.
+const MAX_DISCOVERED: usize = 64;
+/// Time for the users of both PCs to compare the codes.
+const PAIRING_LIMIT: Duration = Duration::from_secs(90);
+
+/// Numbers a connection attempt, for [`PendingPairingState`].
+fn next_attempt() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
 
 /// Why connecting to `addr` as well makes no sense.
 fn connect_refusal(state: &IpcSnapshotState, addr: SocketAddr) -> Option<String> {
@@ -2790,22 +2813,20 @@ impl App {
 
     /// `--connect`: one session with one PC, then the end.
     async fn connect_once(self: &Arc<Self>, target_addr: SocketAddr) {
-        let store = Arc::clone(&self.store);
-        let pair = self.args.pair;
-        let policy = PeerAuthPolicy::TofuPairing(Arc::new(move |local_pub, remote_pub| {
-            let code = TofuVerificationCode::derive(local_pub, remote_pub);
-            tracing::info!(tofu_code = %code, "TOFU verification code for peer");
-            if pair {
-                let mut guard = store.lock().expect("secret store mutex");
-                let _ = PinnedPeerStore::pin_peer(
-                    guard.as_mut(),
-                    PinnedPeer {
-                        peer_id: PeerId::from_bytes(*remote_pub),
-                        display_name: target_addr.to_string(),
-                    },
-                );
+        let app = Arc::clone(self);
+        let policy = PeerAuthPolicy::TofuPairing(Arc::new(move |remote_pub, code| {
+            if app.is_paired(PeerId::from_bytes(*remote_pub)) {
+                return Decision::Allow;
             }
-            pair
+            let Some(code) = code else {
+                return Decision::Refuse(OLD_VERSION);
+            };
+            tracing::info!(%code, "pairing code, compare it with the other PC");
+            if app.args.pair {
+                Decision::Allow
+            } else {
+                Decision::Refuse("that PC is not paired with this one, add --pair to do that")
+            }
         }));
         match self.dial(target_addr, policy).await {
             Ok(session) => {
@@ -3016,6 +3037,7 @@ impl App {
         listener: Arc<HybridListener>,
         events: mpsc::Sender<PeerEvent>,
     ) {
+        let handshakes = Arc::new(Semaphore::new(MAX_HANDSHAKES));
         loop {
             let (stream, addr) = match listener.accept_socket().await {
                 Ok(accepted) => accepted,
@@ -3025,13 +3047,19 @@ impl App {
                     continue;
                 }
             };
+            let Ok(handshake) = Arc::clone(&handshakes).try_acquire_owned() else {
+                tracing::warn!(%addr, "refused, too many connections are being set up");
+                continue;
+            };
             let (app, listener, events) = (Arc::clone(&self), listener.clone(), events.clone());
             tokio::spawn(async move {
-                let policy = app.incoming_policy();
-                // Longer than the user has to answer a pairing request.
-                let limit = Duration::from_secs(70);
+                let _handshake = handshake;
+                let attempt = next_attempt();
+                let policy = app.incoming_policy(attempt);
                 let answer = listener.answer(stream, addr, policy);
-                match tokio::time::timeout(limit, answer).await {
+                let answered = tokio::time::timeout(PAIRING_LIMIT, answer).await;
+                app.end_prompt(attempt);
+                match answered {
                     Ok(Ok(Some(session))) => {
                         let _ = events.send(PeerEvent::Connected((session, None))).await;
                     }
@@ -3051,80 +3079,90 @@ impl App {
     }
 
     /// Lets paired PCs in and asks the user about others.
-    fn incoming_policy(self: &Arc<Self>) -> PeerAuthPolicy {
+    fn incoming_policy(self: &Arc<Self>, attempt: u64) -> PeerAuthPolicy {
         let app = Arc::clone(self);
-        PeerAuthPolicy::TofuPairing(Arc::new(move |local_pub, remote_pub| {
-            let remote_id = PeerId::from_bytes(*remote_pub);
-            if app.is_paired(remote_id) {
-                return true;
+        PeerAuthPolicy::TofuPairing(Arc::new(move |remote_pub, code| {
+            let peer_id = PeerId::from_bytes(*remote_pub);
+            if app.is_paired(peer_id) {
+                return Decision::Allow;
             }
-            let code = TofuVerificationCode::derive(local_pub, remote_pub).to_string();
-            tracing::info!(tofu_code = %code, peer = %remote_id.short_hex(), "incoming TOFU pairing request");
-            if app.args.pair {
-                return true;
+            let Some(code) = code else {
+                return Decision::Refuse(OLD_VERSION);
+            };
+            tracing::info!(%code, peer = %peer_id.short_hex(), "a new PC wants to pair");
+            // Only the first one, or everybody on the network could get in while this runs.
+            if app.args.pair && !app.paired_unasked.swap(true, Ordering::AcqRel) {
+                return Decision::Allow;
             }
-            let (decision_tx, decision_rx) = flume::bounded::<bool>(1);
-            {
-                let mut guard = app.lock();
-                if guard.pending_pairing.is_some() {
-                    tracing::warn!("refused, another pairing request is waiting for an answer");
-                    return false;
-                }
-                guard.last_error = None;
-                guard.connection_status = format!("Incoming pairing approval needed ({code})");
-                guard.pending_pairing = Some(PendingPairingState {
-                    info: PendingPairingInfo {
-                        peer_id: remote_id,
-                        display_name: format!("PC {}", remote_id.short_hex()),
-                        tofu_code: code.clone(),
-                        incoming: true,
-                    },
-                    decision_tx: Some(decision_tx),
-                });
-            }
-            let approved = tokio::task::block_in_place(|| {
-                decision_rx
-                    .recv_timeout(Duration::from_secs(60))
-                    .unwrap_or(false)
-            });
-            let mut guard = app.lock();
-            guard.pending_pairing = None;
-            if !approved {
-                guard.last_error = Some("Incoming pairing rejected or timed out.".into());
-            }
-            approved
+            app.ask_user(
+                attempt,
+                PendingPairingInfo {
+                    peer_id,
+                    display_name: format!("PC {}", peer_id.short_hex()),
+                    tofu_code: code.to_string(),
+                    incoming: true,
+                    confirmed: false,
+                },
+            )
         }))
+    }
+
+    /// Shows the code in the settings window, which also has the buttons for the answer.
+    fn ask_user(&self, attempt: u64, info: PendingPairingInfo) -> Decision {
+        let mut guard = self.lock();
+        // The user's own attempt goes first, others have to wait.
+        if info.incoming && guard.pending_pairing.is_some() {
+            return Decision::Refuse("another pairing request is waiting for an answer");
+        }
+        guard.last_error = None;
+        guard.connection_status = format!("Compare the pairing code {}", info.tofu_code);
+        let (answer, answered) = flume::bounded(1);
+        guard.pending_pairing = Some(PendingPairingState {
+            attempt,
+            info,
+            answer: Some(answer),
+        });
+        Decision::Ask(answered)
+    }
+
+    fn end_prompt(&self, attempt: u64) {
+        let mut guard = self.lock();
+        if (guard.pending_pairing.as_ref()).is_some_and(|p| p.attempt == attempt) {
+            guard.pending_pairing = None;
+        }
     }
 
     /// The user picked a PC to connect to.
     async fn connect_for_user(self: &Arc<Self>, target_addr: SocketAddr) -> Option<HybridSession> {
         let app = Arc::clone(self);
-        let policy = PeerAuthPolicy::TofuPairing(Arc::new(move |local_pub, remote_pub| {
-            let remote_id = PeerId::from_bytes(*remote_pub);
-            let paired = app.is_paired(remote_id);
-            let code = TofuVerificationCode::derive(local_pub, remote_pub).to_string();
-            let mut guard = app.lock();
-            if paired {
-                guard.connection_status =
-                    format!("Reconnecting to pinned peer {}...", remote_id.short_hex());
-            } else {
-                guard.connection_status = format!("Verify code {code} on {target_addr}...");
-                guard.pending_pairing = Some(PendingPairingState {
-                    info: PendingPairingInfo {
-                        peer_id: remote_id,
-                        display_name: target_addr.to_string(),
-                        tofu_code: code,
-                        incoming: false,
-                    },
-                    decision_tx: None,
-                });
+        let attempt = next_attempt();
+        let policy = PeerAuthPolicy::TofuPairing(Arc::new(move |remote_pub, code| {
+            let peer_id = PeerId::from_bytes(*remote_pub);
+            if app.is_paired(peer_id) {
+                app.lock().connection_status = format!("Connecting to {target_addr}...");
+                return Decision::Allow;
             }
-            true
+            let Some(code) = code else {
+                return Decision::Refuse(OLD_VERSION);
+            };
+            if app.args.pair {
+                tracing::info!(%code, "pairing code, compare it with the other PC");
+                return Decision::Allow;
+            }
+            app.ask_user(
+                attempt,
+                PendingPairingInfo {
+                    peer_id,
+                    display_name: target_addr.to_string(),
+                    tofu_code: code.to_string(),
+                    incoming: false,
+                    confirmed: false,
+                },
+            )
         }));
-        let dialed =
-            tokio::time::timeout(Duration::from_secs(65), self.dial(target_addr, policy)).await;
+        let dialed = tokio::time::timeout(PAIRING_LIMIT, self.dial(target_addr, policy)).await;
+        self.end_prompt(attempt);
         let mut guard = self.lock();
-        guard.pending_pairing = None;
         let (error, status) = match dialed {
             Ok(Ok(session)) => return Some(session),
             Ok(Err(err)) => (
@@ -3187,9 +3225,7 @@ impl App {
             let (app, events) = (Arc::clone(self), events.clone());
             tokio::spawn(async move {
                 let paired = Arc::clone(&app);
-                let policy = PeerAuthPolicy::TofuPairing(Arc::new(move |_, remote_pub| {
-                    paired.is_paired(PeerId::from_bytes(*remote_pub))
-                }));
+                let policy = PeerAuthPolicy::PinnedOnly(Arc::new(move |id| paired.is_paired(*id)));
                 let session = tokio::time::timeout(Duration::from_secs(3), app.dial(addr, policy))
                     .await
                     .ok()
@@ -6205,7 +6241,7 @@ mod tests {
             .await
             .unwrap();
         let addr = listener.local_tcp_addr().unwrap();
-        let allow = PeerAuthPolicy::TofuPairing(Arc::new(|_, _| true));
+        let allow = PeerAuthPolicy::TofuPairing(Arc::new(|_, _| Decision::Allow));
         let (a, b) = tokio::join!(
             HybridSession::connect_pairing(
                 addr,
@@ -6439,6 +6475,10 @@ mod tests {
 
     impl TestPc {
         async fn start(name: &str) -> Self {
+            Self::start_with(name, true).await
+        }
+
+        async fn start_with(name: &str, pair: bool) -> Self {
             // Below the ports that Windows gives to others in the meantime.
             static NEXT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
             let first = 20_000 + (std::process::id() % 4_000) as u16;
@@ -6477,7 +6517,7 @@ mod tests {
                     display_name: name.into(),
                     listen_port: port,
                     udp_port: port,
-                    pair: true,
+                    pair,
                     ephemeral: true,
                     ..DaemonArgs::default()
                 },
@@ -6491,6 +6531,7 @@ mod tests {
                 window_changes: WindowChanges::default(),
                 shutdown_flag: Arc::default(),
                 shutdown: Arc::default(),
+                paired_unasked: AtomicBool::new(false),
             });
             let serving = Arc::clone(&app);
             let pc = Self {
@@ -6512,6 +6553,20 @@ mod tests {
                 .send(StandbyCommand::Connect(to.addr))
                 .await
                 .unwrap();
+        }
+
+        /// The pairing code on the screen, and whether the user here confirmed it.
+        fn prompt(&self) -> Option<(String, bool)> {
+            let state = self.app.lock();
+            let info = &state.pending_pairing.as_ref()?.info;
+            Some((info.tofu_code.clone(), info.confirmed))
+        }
+
+        fn answer(&self, yes: bool) {
+            let mut state = self.app.lock();
+            let prompt = state.pending_pairing.as_mut().unwrap();
+            prompt.info.confirmed = yes;
+            prompt.answer.take().unwrap().send(yes).unwrap();
         }
 
         /// Names of the connected PCs, the main one first.
@@ -6568,6 +6623,67 @@ mod tests {
                 .expect("stops in time")
                 .unwrap();
             assert!(self.app.lock().connected_peers().is_empty());
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pairing_needs_a_yes_on_both_pcs() {
+        let a = TestPc::start_with("A", false).await;
+        let b = TestPc::start_with("B", false).await;
+        let both_ask = async || {
+            a.connect(&b).await;
+            a.until(|a| a.prompt().is_some()).await;
+            b.until(|b| b.prompt().is_some()).await;
+            assert_eq!(a.prompt(), b.prompt(), "the same code on both screens");
+        };
+        let unpaired = || {
+            assert!(a.peers().is_empty() && b.peers().is_empty());
+            assert!(!a.app.is_paired(b.id()) && !b.app.is_paired(a.id()));
+        };
+
+        // Whoever says no, the question goes away on the other PC as well.
+        for (no, other) in [(&a, &b), (&b, &a)] {
+            both_ask().await;
+            no.answer(false);
+            no.until(|pc| pc.prompt().is_none()).await;
+            other.until(|pc| pc.prompt().is_none()).await;
+            unpaired();
+        }
+
+        // One yes is not enough, whichever side it comes from.
+        for (first, second) in [(&a, &b), (&b, &a)] {
+            both_ask().await;
+            first.answer(true);
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            unpaired();
+            second.answer(false);
+            first.until(|pc| pc.prompt().is_none()).await;
+            unpaired();
+        }
+
+        both_ask().await;
+        a.answer(true);
+        b.answer(true);
+        a.until(|a| a.peers() == ["B"]).await;
+        b.until(|b| b.peers() == ["A"]).await;
+        assert!(a.prompt().is_none() && b.prompt().is_none());
+        for pc in [a, b] {
+            pc.stop().await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pairing_without_asking_lets_only_the_first_pc_in() {
+        let a = TestPc::start("A").await;
+        let b = TestPc::start("B").await;
+        let c = TestPc::start("C").await;
+        b.connect(&a).await;
+        a.until(|a| a.peers() == ["B"]).await;
+        c.connect(&a).await;
+        a.until(|a| a.prompt().is_some()).await;
+        assert_eq!(a.peers(), ["B"]);
+        for pc in [a, b, c] {
+            pc.stop().await;
         }
     }
 

@@ -848,7 +848,7 @@ export component SettingsWindow inherits Window {
 
     in property <bool> has-connected-peer: false;
     in property <bool> has-pending-pairing: false;
-    in property <bool> pending-pairing-incoming: false;
+    in property <bool> pending-pairing-confirmed: false;
     in property <string> pending-pairing-title: "";
     in property <string> pending-tofu-code: "";
 
@@ -1167,9 +1167,12 @@ export component SettingsWindow inherits Window {
                                     font-weight: 600;
                                 }
                                 Text {
-                                    text: "Check that this 6-digit code matches on both screens:";
+                                    text: root.pending-pairing-confirmed
+                                        ? "Waiting for the answer on the other PC."
+                                        : "Only continue if the other PC shows the same code. A paired PC can control this one.";
                                     color: Theme.ink-secondary;
                                     font-size: 11px;
+                                    wrap: word-wrap;
                                 }
                             }
 
@@ -1182,17 +1185,18 @@ export component SettingsWindow inherits Window {
                                 vertical-alignment: center;
                             }
 
-                            if root.pending-pairing-incoming: HorizontalLayout {
+                            if !root.pending-pairing-confirmed: HorizontalLayout {
                                 spacing: 8px;
                                 WinButton {
                                     y: (parent.height - self.height) / 2;
-                                    label: "Approve";
+                                    min-width: 100px;
+                                    label: "Codes match";
                                     variant: "primary";
                                     clicked => { root.approve-pairing(true); }
                                 }
                                 WinButton {
                                     y: (parent.height - self.height) / 2;
-                                    label: "Reject";
+                                    label: "Cancel";
                                     variant: "danger";
                                     clicked => { root.approve-pairing(false); }
                                 }

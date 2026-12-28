@@ -176,6 +176,9 @@ pub struct PendingPairingInfo {
     pub display_name: String,
     pub tofu_code: String,
     pub incoming: bool,
+    /// The user here said that the codes match, and the other PC has not answered yet.
+    #[serde(default)]
+    pub confirmed: bool,
 }
 
 /// Live network, input, clipboard, and cache diagnostics reported to the Setup UI.
@@ -557,6 +560,7 @@ mod tests {
                 display_name: "LAPTOP-B".into(),
                 tofu_code: "123-456".into(),
                 incoming: true,
+                confirmed: false,
             }),
             discovered_peers: vec![DiscoveredPeerItem {
                 peer_id: PeerId::from_bytes([2u8; 32]),

@@ -17,7 +17,8 @@ use kvm_ipc::{
     IpcResponse, IpcServer, PeerMonitorItem, PendingPairingInfo, SetupStateSnapshot,
 };
 use kvm_proto::{
-    ControlMessage, HybridConfig, HybridListener, HybridSession, PeerAuthPolicy, TransportSession,
+    ControlMessage, Decision, HybridConfig, HybridListener, HybridSession, PeerAuthPolicy,
+    TransportSession,
 };
 use kvm_window_mgr::macos_logic::{
     MACOS_ELECTRON_MAX_ATTEMPTS, MacosAttemptResult, MacosElectronRetryPolicy, MacosFocusOutcome,
@@ -51,7 +52,7 @@ async fn make_paired_sessions() -> (PeerId, Arc<HybridSession>, PeerId, Arc<Hybr
     .unwrap();
     let addr = listener.local_tcp_addr().unwrap();
 
-    let allow = PeerAuthPolicy::TofuPairing(Arc::new(|_, _| true));
+    let allow = PeerAuthPolicy::TofuPairing(Arc::new(|_, _| Decision::Allow));
     let allow_srv = allow.clone();
     let accept_task = tokio::spawn(async move { listener.accept(allow_srv).await.unwrap() });
     let sess_a = Arc::new(
@@ -764,6 +765,7 @@ async fn setup_center_ipc_roundtrips_state_connect_pairing_and_disconnect() {
             display_name: "LAPTOP-B".into(),
             tofu_code: "482-910".into(),
             incoming: true,
+            confirmed: false,
         });
 
         for _ in 0..4 {

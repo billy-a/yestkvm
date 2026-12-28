@@ -13,6 +13,8 @@ pub enum TransportError {
     Io(#[from] std::io::Error),
     #[error("encryption error: {0}")]
     Encryption(String),
+    #[error("{0}")]
+    Refused(String),
 }
 
 /// OS- and protocol-agnostic session contract implemented by Hybrid Raw UDP+TCP (and optionally QUIC).

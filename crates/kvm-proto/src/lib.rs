@@ -2,6 +2,7 @@ pub mod crypto;
 pub mod hybrid;
 pub mod icon_cache;
 pub mod messages;
+pub mod pairing;
 pub mod transport;
 
 pub use crypto::{ENCRYPTED_DATAGRAM_LEN, StaticKeypair, UdpCipher};
@@ -15,6 +16,7 @@ pub use messages::{
     HANDSHAKE_MODE_VIDEO_STREAM, HANDSHAKE_MODE_XX_PAIRING, NOISE_PATTERN_PAIRING,
     NOISE_PATTERN_SESSION, PROTOCOL_VERSION, ProtoError, ReplayGuard,
 };
+pub use pairing::{Decision, PairingCode, PairingPolicy};
 pub use transport::{TransportError, TransportSession};
 
 #[cfg(test)]
