@@ -1,33 +1,43 @@
-# Privacy Policy (`yestkvm`)
+# Privacy
 
-`yestkvm` is a 100% free, open-source, local-first Software KVM built in Rust. It is designed from first principles to keep all keyboard input, mouse movements, window metadata, and clipboard contents strictly within your local network.
+Yest KVM works between your own PCs, over your own network. There is no account, no server and no telemetry. Nothing about you or how you use it is sent to the developer or to anybody else.
 
-## Core Privacy Commitments
+## What goes to a paired PC
 
-1. **100% Local LAN Operation — Zero Cloud / Relay Servers**
-   All discovery, pairing, input forwarding, window enumeration, and focus switching happen directly between your own devices over your local area network (LAN / Wi-Fi / direct Ethernet). `yestkvm` never connects to external servers, cloud relays, or analytics endpoints. The only downloads are drivers, and only when you click Install in Settings: the virtual display driver through Windows Package Manager (WinGet), VB-CABLE from vb-audio.com and ViGEmBus from github.com.
+Nothing below is sent to a PC until both sides have confirmed the pairing code. After that everything between them is encrypted.
 
-2. **Zero Telemetry**
-   `yestkvm` collects, records, and transmits **zero** telemetry, usage analytics, crash reports, or keystroke logs.
+- Mouse movement, clicks and keys, while you use that PC.
+- Text and images you copy, unless you turn the shared clipboard off or limit it in Settings. With several PCs connected, all of them get it. Text that a password manager marks as private is sent too, so that you can paste it there, but it stays out of that PC's clipboard history and is removed there when the password manager clears it.
+- Names of files you copy. The files are only read when they are pasted or dropped on the other PC.
+- Titles and icons of open windows and the layout of your screens. The shared Alt+Tab and the streaming list use them.
+- The picture of a window or screen, only while you stream it.
+- The sound of this PC, only while the user of the other PC has turned on hearing it.
+- Your microphone and gamepads, only after you turn them on at the PC they are plugged into. The microphone goes to every connected PC that has the driver.
 
-3. **Explicit 6-Digit TOFU Pairing Required Before Input Routing**
-   No keyboard event, mouse delta, window title, icon, or clipboard item is transmitted to or accepted from another machine until both sides complete an explicit **Trust On First Use (TOFU)** pairing handshake verified by an identical 6-digit confirmation code shown on both screens. All traffic is end-to-end encrypted using the Noise Protocol (`X25519 + ChaCha20-Poly1305`).
+Sound, video and the microphone are never stored.
 
-4. **System Input & Window API Disclosure**
-   Because `yestkvm` functions as a Software KVM with Unified Alt+Tab switching, it uses OS-level input and window management APIs strictly while running with user consent:
-   - **Windows**: `WH_KEYBOARD_LL` (to intercept `Alt+Tab` and forward keys when controlling a paired peer), Raw Input for mouse deltas (high-polling-rate support), `EnumWindows` / DWM attributes / `SendMessageTimeoutW` (to display active windows and icons in the local switcher), and `SendInput` / `SetForegroundWindow` on the active paired target.
-   - **macOS (Phase 2)**: `CGEventTap`, `CGEventPost`, and `AXUIElement` (Accessibility-first design without requiring Screen Recording permissions for core switching).
-   - No captured input or window metadata ever leaves your paired local peers.
+## What others on your network can see
 
-5. **Sound, Microphone, Gamepads and Files Only When You Ask**
-   Sound is recorded only while the user of a paired PC has turned on "Play the other PC's sound here", and it is never stored. The microphone and the gamepads are off until you turn them on in Settings on the PC they are plugged into. Then the microphone goes to every connected PC, and is never stored. Copied or dragged files are read only while they are pasted or dropped on the paired PC. With several PCs connected, text and images copied on one reach all of them. The addresses of the connected PCs are kept in the local settings file so Yest KVM can connect to them again.
+Yest KVM announces the name of the PC, its address and a device ID, so that your other PC can find it. Nobody can control the PC or read anything else with that.
 
-6. **Secure Credential Storage (No Plaintext Secrets)**
-   Device identity private keys and pinned peer public keys are stored in the operating system's encrypted credential vault (Windows Credential Manager; macOS Keychain in Phase 2), never in plaintext JSON configuration files.
+## What it downloads
 
-## Clean Uninstallation
+Only drivers, and only when you click Install: the virtual display driver through Windows Package Manager (WinGet), VB-CABLE from vb-audio.com and ViGEmBus from github.com. Those sites see your IP address, as with any download.
 
-`yestkvm` leaves no hidden background services or persistent telemetry state:
-1. Quit `yestkvm` from the system tray (or stop `yestkvm-daemon`).
-2. Uninstall via Windows Settings (`Apps -> Installed apps`), `winget uninstall`, `scoop uninstall`, or by deleting the portable folder.
-3. Any stored pairing keys can be removed from Windows Credential Manager (`yestkvm/*`) or via `yestkvm-cli` once pairing management commands land in Phase 1A.
+## What is stored on your PC
+
+- Settings, and the names and addresses of paired PCs, in `%LOCALAPPDATA%\yestkvm`.
+- The private key of this PC and the public keys of paired PCs, in Windows Credential Manager.
+
+Diagnostics shows recent events and counts. It never contains keys you typed or clipboard contents, and it is gone when you close Yest KVM.
+
+## Which Windows features it uses
+
+A program that shares a keyboard has to see every key, so it is fair to ask how. Yest KVM uses a low-level keyboard and mouse hook and Raw Input to notice your input, and `SendInput` to repeat it on the other PC. It reads window titles and icons with `EnumWindows`, and streams windows with Windows Graphics Capture. Input that stays on this PC is not stored or sent.
+
+## Removing it
+
+1. Remove the drivers you installed with it. Settings has an Uninstall button for each.
+2. Quit Yest KVM from the tray icon.
+3. Uninstall it in Windows Settings > Apps, or delete the folder of the portable version.
+4. Delete `%LOCALAPPDATA%\yestkvm`, and the entries that start with `yestkvm:` in Credential Manager > Windows Credentials.

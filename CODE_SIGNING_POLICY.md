@@ -11,7 +11,7 @@ This document describes the build provenance and code-signing policy for `yestkv
 ## Build Provenance & Reproducibility
 
 1. All official release binaries (`.exe`, `.msi`, portable `.zip`) are compiled exclusively on public **GitHub Actions** runners (`windows-latest` targeting `x86_64-pc-windows-msvc`) directly from tagged commits on `main`.
-2. Every release publishes a `SHA256SUMS.txt` checksum manifest alongside the build artifacts and links transparently to the public GitHub Actions workflow run.
+2. Every release publishes a `SHA256SUMS.txt` checksum manifest alongside the build artifacts and links to the public GitHub Actions workflow run. From 1.0.0 on, the workflow also creates a GitHub build attestation for every file (`gh attestation verify <file> -R billy-a/yestkvm`).
 3. Windows PE version resources embedded via `winresource` maintain consistent `ProductName` (`yestkvm`) and `ProductVersion` attributes matching the tagged crate version across all artifacts.
 
 ## Signing Workflow & Approver Policy

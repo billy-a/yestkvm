@@ -12,7 +12,7 @@ Mouse movement goes over UDP and everything else over TCP, so a slow clipboard t
 
 - UDP carries 40-byte datagrams with the summed `(dx, dy)` movement. Each is encrypted with ChaCha20-Poly1305 and numbered, and old or repeated ones are dropped.
 - TCP (`TCP_NODELAY`) sends by priority. Focus requests, keys, clicks and edge events go first, then window and monitor lists, then icons, 16 KiB clipboard chunks and 56 KiB pieces of copied files.
-- Pairing uses Noise `XX` and shows a 6-digit code to compare on both PCs. Later connections use Noise `IK`.
+- Pairing uses Noise `XX` and shows a 6-digit code to compare on both PCs. The code is a hash of both public keys and a random number from each PC. The caller commits to its number in the first message and reveals it in the last, so nobody in the middle can search for keys that give the same code. Both users have to confirm before the keys are stored ([`pairing.rs`](../crates/kvm-proto/src/pairing.rs)). Later connections use Noise `IK`.
 
 ## Several PCs
 
@@ -38,8 +38,8 @@ The macOS app is not signed. Its bundle files are [`Info.plist`](../packaging/ma
 | Crate | Responsibility |
 | :--- | :--- |
 | [`crates/kvm-core`](../crates/kvm-core) | OS-agnostic state machine, lock-free 8000Hz coalescer, `MonitorTopology`, `EdgeDetector`, `DpiDeltaScaler`, modifier anti-stuck-keys tracker, `nucleo-matcher` MRU Unified Alt+Tab aggregator |
-| [`crates/kvm-proto`](../crates/kvm-proto) | 40-byte ChaCha20-Poly1305 UDP fast datagrams + replay guard, Noise `XX`/`IK` `HybridSession`, priority-scheduled `TCP_NODELAY` control channel, SHA-256 icon cache |
-| [`crates/kvm-discovery`](../crates/kvm-discovery) | `mdns-sd` (`_yestkvm._tcp.local.`), manual IP fallback, 6-digit TOFU codes, Windows Credential Manager (`CredWriteW`) & `INetworkListManager` firewall detection, macOS `/usr/bin/security` Keychain backend |
+| [`crates/kvm-proto`](../crates/kvm-proto) | 40-byte ChaCha20-Poly1305 UDP fast datagrams + replay guard, Noise `XX`/`IK` `HybridSession`, 6-digit pairing codes, priority-scheduled `TCP_NODELAY` control channel, SHA-256 icon cache |
+| [`crates/kvm-discovery`](../crates/kvm-discovery) | `mdns-sd` (`_yestkvm._tcp.local.`), manual IP fallback, Windows Credential Manager (`CredWriteW`) & `INetworkListManager` firewall detection, macOS `/usr/bin/security` Keychain backend |
 | [`crates/kvm-input-capture`](../crates/kvm-input-capture) | `InputCapture` trait + Windows `GetMessageW` `WH_KEYBOARD_LL` / Raw Input mouse-only capture + Alt+Tab swallow + `InputHub` that shares one capture between sessions + macOS `CGEventTap` stub + `MockInputCapture` |
 | [`crates/kvm-input-emulation`](../crates/kvm-input-emulation) | `InputEmulation` trait + Windows `SendInput` (`dwExtraInfo` echo tag + `release_modifiers`) + macOS `CGEventPost` stub + `MockInputEmulation` |
 | [`crates/kvm-window-mgr`](../crates/kvm-window-mgr) | `WindowManager` trait + Windows 4-layer `EnumWindows`/`DWMWA_CLOAKED` filter, `SendMessageTimeoutW` icons, `EnumDisplayMonitors`/`GetDpiForMonitor`, `SetWinEventHook` watcher + macOS Accessibility-first / 3× Electron retry logic |

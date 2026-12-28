@@ -129,6 +129,7 @@ When remote streaming or Unified Alt+Tab is explicitly enabled:
 9. Support configurable synchronization direction.
 10. Handle large clipboard content safely.
 11. Never transfer clipboard content to untrusted or unpaired devices.
+12. Keep text that its program marked as private (password managers) out of the clipboard history and cloud clipboard of the other PC, and remove it there when that program clears it.
 
 ### 7. Drag & Drop Rules
 
@@ -223,13 +224,13 @@ All performance figures reported to the user or logs must be measured on real ha
 
 ### 13. Security Rules
 
-1. Require explicit Trust-On-First-Use (TOFU) 6-digit code verification before pinning a peer.
+1. Require explicit Trust-On-First-Use (TOFU) 6-digit code verification before pinning a peer. The user has to confirm on both PCs, and the code has to depend on random numbers of both that neither can choose after seeing the other's. `--pair` skips the question for the first new PC only.
 2. Encrypt transport sessions (Noise XX/IK + ChaCha20-Poly1305 + per-stream tokens).
 3. Authenticate every reconnecting peer against the local OS keystore.
 4. Reject unauthenticated TCP/UDP/video packets.
 5. Provide immediate disconnect and Cursor Lock controls.
 6. Store identities and pinned keys via the OS credential store (`SecretStore`), never plaintext secrets in UI logs.
-7. Validate IPC and stream preambles strictly.
+7. Validate IPC and stream preambles strictly. Whatever an unpaired PC sends (discovery records, handshakes, names) must be bounded in size, number and time.
 8. Respect Windows UIPI and Secure Desktop boundaries.
 9. Clearly surface active control/viewing state in tray, status bar, and viewer title bars.
 10. Allow users to unpair trusted devices anytime.

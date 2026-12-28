@@ -37,7 +37,7 @@ This matrix reflects the verified state of `yestkvm` as of this revision, follow
 | Capability | Status | Implementation & Notes |
 |---|---|---|
 | Automatic LAN discovery (mDNS `_yestkvm._tcp.local.`) | **Implemented** | `crates/kvm-discovery` + manual LAN IP connect/fallback (`add-peer`, `connect`). |
-| Explicit TOFU 6-digit pairing & Noise XX/IK authenticated sessions | **Implemented** | `crates/kvm-proto`, OS `SecretStore` keystore (`unpair` revokes pinned peers cleanly). |
+| Explicit TOFU 6-digit pairing & Noise XX/IK authenticated sessions | **Implemented** | `crates/kvm-proto`, OS `SecretStore` keystore (`unpair` revokes pinned peers cleanly). Since 1.0 both users confirm, and the code depends on random numbers of both PCs. Tested in one process over real encrypted sessions, including a no from either PC and an older version; not yet clicked through on two PCs. |
 | Encrypted TCP control + AEAD UDP fast input path + replay guard | **Implemented** | `ChaCha20-Poly1305`, `ReplayGuard`, strict input prioritization ahead of bulk transfers. |
 | Live telemetry (RTT, jitter, TX/RX/drops, clipboard & stream stats) | **Implemented** | Real measured counters surfaced in Diagnostics UI and `yestkvm diag`. |
 | Automatic reconnect after a drop, sleep or restart | **Partial** | Disconnect/timeout restores local input safely. Retries every 2 to 15 s, also after a restart, alternating between the last address and the one announced over mDNS. Every PC has its own retries. When two PCs dial each other at the same moment, both keep the same one of the two connections. The rules, a PC that drops out, and dialing at the same moment are tested in one process; sleep, restart and a changed address are not yet checked on two PCs. Disconnecting by hand on either PC turns it off until someone connects again; checked on two PCs before the restart part was added. |
@@ -49,7 +49,7 @@ This matrix reflects the verified state of `yestkvm` as of this revision, follow
 
 | Capability | Status | Implementation Integrity Notes |
 |---|---|---|
-| Bidirectional shared clipboard (UTF-8 text + PNG image, loop-safe) | **Implemented** | `crates/kvm-daemon/src/clipboard.rs` (16 KiB chunking, SHA-256 loop guard, toggleable). Direction (both, send, receive) and types (text, images, files) can be set on each PC; the filters are tested with two in-process engines, not yet on two PCs. |
+| Bidirectional shared clipboard (UTF-8 text + PNG image, loop-safe) | **Implemented** | `crates/kvm-daemon/src/clipboard.rs` (16 KiB chunking, SHA-256 loop guard, toggleable). Text marked as private by a password manager keeps that mark on the other PC; checked with the real clipboard of one PC. Direction (both, send, receive) and types (text, images, files) can be set on each PC; the filters are tested with two in-process engines, not yet on two PCs. |
 | Copy files and folders on one PC, paste on the other | **Experimental** | `clipboard_files.rs`, `clipboard_virtual.rs`. The list is sent on copy, contents are pulled while pasting; the sending PC only reads files it listed. Tests on one PC cover a paste of a folder tree through the Windows shell, the encrypted session between two in-process peers, and clearing the clipboard on disconnect. Not yet checked: Ctrl+V in Explorer between two PCs, and pasting while Yest KVM runs as administrator. Works only in apps that accept virtual files. A paste waits up to 60 s for a dropped connection and goes on from the same byte; tested in one process, not yet with a real drop. About 10 MB/s. |
 | Unified cross-PC `Alt+Tab` overlay switcher | **Experimental** | Off by default (`unified_alt_tab: false`). Can be enabled explicitly in Settings or Tray to search windows across both PCs. A streamed app is listed once, on the PC where it is shown. |
 | Per-window H.264 video streaming & drag-window-to-edge stream | **Experimental** | Off by default (`window_streaming_enabled: false`). Opens a streamed remote DXGI viewer (`Yest KVM Streamed Window`), not a native local window. An app can be sent by dragging or with Stream in the list, or fetched from the other PC with Open here; fetching is tested between two in-process peers with mock windows, not yet on two PCs. Quality (Lite, Balanced, Game or Custom resolution, fps and bitrate) is set on the PC that shows the stream and applies to open streams too; the live change is tested with the real encoder on one PC, not yet between two. Parts of the window that stay still are also sent without loss and drawn over the video while the viewer shows it at its own size, so text stays sharp; a test on one PC checks that still ClearType text arrives pixel for pixel next to a moving part, not yet checked between two PCs. |
@@ -70,8 +70,8 @@ This matrix reflects the verified state of `yestkvm` as of this revision, follow
 ### Automated Test Suites (`cargo test --workspace`)
 
 - `kvm-core`: 8000 Hz coalescer summation, packet reduction math, `ModifierState` + `MouseButtonState` drain behavior, `EdgeDetector` deadzones/hysteresis, `DpiDeltaScaler` sub-pixel remainders, proportional multi-DPI `MonitorTopology`, MRU window aggregator.
-- `kvm-proto`: Authenticated fast datagrams, spoofed UDP rejection, `ReplayGuard`, focus priority preemption, single/multi-chunk AEAD cipher roundtrips.
-- `kvm-discovery`: Symmetric TOFU code derivation, keystore persistence, pinned peer management.
+- `kvm-proto`: Pairing codes and what happens when a number or key is changed on the way, authenticated fast datagrams, spoofed UDP rejection, `ReplayGuard`, focus priority preemption, single/multi-chunk AEAD cipher roundtrips.
+- `kvm-discovery`: Broken discovery records, keystore persistence, pinned peer management.
 - `kvm-input-capture` & `kvm-input-emulation`: Sharing the capture between sessions, lock-free panic chord detection (`ScrollLock x2`, `Ctrl+Alt+Backspace`), raw mouse decoding, synthetic `SendInput` `YESTKVM_INJECT_TAG` builders.
 - `kvm-stream`: Annex-B H.264 parsing, encoder/decoder loopback (`MfH264Encoder`/`MfH264Decoder`), video cipher, `LatestFrameSlot`, local OS shortcut bypass logic in `win_viewer`. Virtual display classification and placement, INF lookup and WinGet result handling, decoder following a resolution change.
 - `kvm-daemon` integration tests (`phase1a_loopback`, `phase1b_unified_alttab`, `phase1c_polish_and_edge`, `phase3_window_stream`, `several_pcs`):
@@ -89,6 +89,7 @@ This matrix reflects the verified state of `yestkvm` as of this revision, follow
 
 Before releasing builds, verify on two real Windows PCs (`PC1` + `PC2`):
 
+0. **Pairing:** Unpair both PCs and connect. Confirm both show the same code and the settings window opens on both, that nothing works until Codes match is clicked on both, and that Cancel on either ends it on the other.
 1. **Disconnect / Kill Safety:** Force-close `yestkvm` on `PC2` while `PC1` holds `Shift` + Left Mouse Button -> verify `PC1` immediately regains local mouse/keyboard with no stuck keys/buttons.
 2. **Click-Safe Drag Near Edge:** Drag a scrollbar or highlight text up against the linked monitor edge -> verify control does NOT accidentally jump to `PC2` while mouse button is down.
 3. **Cursor Lock & Reclaim:** Toggle `Lock cursor to this PC` (Tray / Settings / `yestkvm lock`) and press `Ctrl+Alt+Backspace` while controlling `PC2` -> verify immediate local ownership recovery.

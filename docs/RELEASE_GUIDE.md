@@ -1,48 +1,44 @@
-# yestkvm Release & Distribution Guide (`$0` Public Pipeline)
+# Release guide
 
-`yestkvm` uses automated **GitHub Actions** ([`.github/workflows/release.yml`](../.github/workflows/release.yml)) on `$0` open-source infrastructure with zero self-hosted runners.
+[`release.yml`](../.github/workflows/release.yml) builds a tag on GitHub, tests it, and leaves a draft release. Publishing the draft is done by hand.
 
-## Cutting a Release
+## Making a release
 
-1. Ensure the workspace passes formatting, clippy (`-D warnings`), and all tests locally:
+1. Set the version in [`Cargo.toml`](../Cargo.toml) (`workspace.package.version`) and run `cargo check` so that `Cargo.lock` follows.
+2. Add a section for the version to [`CHANGELOG.md`](../CHANGELOG.md). It becomes the release notes. Preview them with `bash scripts/release-notes.sh 1.0.0`.
+3. Go through the two-PC checklist in [Feature status](FEATURE_STATUS.md) with a local build.
+4. Run what CI runs:
    ```powershell
    cargo fmt --all -- --check
-   cargo clippy --workspace --all-targets -- -D warnings
-   cargo test --workspace
-   cargo build --release --workspace
+   cargo clippy --workspace --all-targets --locked -- -D warnings
+   cargo test --workspace --locked
+   cargo audit
    ```
-2. Bump crate/package versions consistently across:
-   - [`Cargo.toml`](../Cargo.toml) (`workspace.package.version`)
-   - [`packaging/scoop/yestkvm.json`](../packaging/scoop/yestkvm.json)
-   - [`packaging/winget/yestkvm.yaml`](../packaging/winget/yestkvm.yaml), [`yestkvm.installer.yaml`](../packaging/winget/yestkvm.installer.yaml), [`yestkvm.locale.en-US.yaml`](../packaging/winget/yestkvm.locale.en-US.yaml)
-   - [`packaging/macos/Info.plist`](../packaging/macos/Info.plist) and [`packaging/homebrew/yestkvm.rb`](../packaging/homebrew/yestkvm.rb)
-3. Add a section for the version to [`CHANGELOG.md`](../CHANGELOG.md). It becomes the release notes; preview them with `bash scripts/release-notes.sh 0.1.0`.
-4. Tag and push to `main`:
+5. Push `main` and wait for CI. If it doesn't start by itself, run `gh workflow run ci.yml`.
+6. Tag that commit and push the tag:
    ```sh
-   git tag -a v0.1.0 -m "Release v0.1.0"
-   git push origin main --tags
+   git tag -a v1.0.0 -m "Yest KVM 1.0.0"
+   git push origin v1.0.0
    ```
-   A tag with a suffix, such as `v0.1.0-beta.1`, is published as a pre-release. Leave the package manifests on the last stable version.
-5. Once GitHub Actions finishes:
-   - Inspect generated `SHA256SUMS.txt` on the GitHub Release page.
-   - Replace `REPLACE_WITH_RELEASE_SHA256` placeholders in Scoop / WinGet / Homebrew manifests with the exact hashes from `SHA256SUMS.txt`.
+   If the release workflow doesn't start by itself, run `gh workflow run release.yml --ref v1.0.0`.
 
-## macOS builds
+The workflow stops if the tag, `Cargo.toml` and the changelog don't agree, if a test fails, if the exe needs the Visual C++ runtime, or if the installer doesn't install and uninstall.
 
-CI and releases only build Windows for now, because GitHub often has no free macOS runner and the whole release then fails. To build macOS again, set the repository variable: `gh variable set BUILD_MACOS --body true`.
+## Publishing the draft
 
-## User Verification (`Pre-SignPath` / `Pre-Notarization`)
+1. Download the files from the draft and compare them with `SHA256SUMS.txt`.
+2. Check where they were built: `gh attestation verify <file> -R billy-a/yestkvm`.
+3. Install the MSI on a PC and start it.
+4. Publish: `gh release edit v1.0.0 --draft=false --latest`. Leave out `--latest` for a version with a suffix such as `-beta.1`; the workflow marks those as a pre-release.
 
-### Windows
-- Verify `.zip` or per-user `.msi` checksum:
-  ```powershell
-  Get-FileHash yestkvm-0.1.0-windows-x86_64.msi -Algorithm SHA256
-  ```
-- SmartScreen may display *"Unknown publisher"* until SignPath Foundation EV Authenticode signing is enabled in Phase 1.5; confirm the hash matches `SHA256SUMS.txt` and inspect the linked GitHub Actions log before clicking **More info -> Run anyway**.
+With immutable releases turned on in the repository settings, the files and the tag can't be changed after this, and the name of a deleted tag can't be used again. A mistake is fixed with a new version.
 
-### macOS (Phase 2 Preview Bundle)
-- Install `yestkvm.app` (via Homebrew Cask or `.tar.gz`), then clear macOS Gatekeeper quarantine once:
-  ```sh
-  xattr -cr /Applications/yestkvm.app
-  ```
-- Grant **Accessibility** and **Input Monitoring** under *System Settings -> Privacy & Security*. Screen Recording permission is **not** required.
+## After publishing
+
+Run `bash scripts/update-packaging.sh 1.0.0` and commit the result. It writes the version and the checksums into the Scoop and WinGet manifests. Leave the manifests on the last stable version for a pre-release.
+
+For WinGet, test the manifest with `winget validate --manifest packaging/winget`, then send it to [microsoft/winget-pkgs](https://github.com/microsoft/winget-pkgs), one version per pull request.
+
+## macOS
+
+CI and releases only build Windows for now, because GitHub often has no free macOS runner and the whole release then fails. To build macOS again: `gh variable set BUILD_MACOS --body true`.

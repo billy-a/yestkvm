@@ -2,6 +2,41 @@
 
 Release notes are taken from the section that matches the tag, so add one before tagging.
 
+## [1.0.0]
+
+The first stable version. Use 1.0.0 on all PCs. A beta that is already paired still connects, but pairing needs 1.0.0
+on both.
+
+What it does:
+
+- One mouse and keyboard for up to five Windows PCs. Move the cursor past the edge of the screen and you are on the
+  next one.
+- Copy text, images and files on one PC and paste them on the other, or drag files across.
+- Hear the other PC on this one, and share your microphone and gamepads with it.
+- Use a window of one PC on the other, and switch between the windows of both with Alt+Tab. Both are off until you turn
+  them on.
+- Everything stays on your network and is encrypted. No account, no server, no telemetry.
+
+[Limitations](https://github.com/billy-a/yestkvm/blob/main/docs/LIMITATIONS.md) lists what it can't do.
+
+### Security
+- **Pairing asks on both PCs.** Before, only the PC that was connected to asked, so the one that clicked Connect could
+  end up paired with a wrong PC. Both now show the code and wait for Codes match.
+- The pairing code changes with every attempt. The old one came from two fixed keys, so someone on the same network
+  could have searched for a key that gives the same code.
+- Text that a password manager marks as private stays out of the clipboard history and cloud clipboard of the other PC,
+  and is removed there when the password manager clears it.
+- `--pair` accepts only the first new PC without asking, not every PC.
+- A broken announcement on the network could close Yest KVM. It is ignored now, and connections that never finish their
+  handshake are dropped after a few seconds.
+
+### Changed
+- The installer adds one "Yest KVM" entry with an icon to the Start menu instead of two entries.
+
+### Fixed
+- The exe starts on a new Windows without the Visual C++ runtime.
+- Copied files with names that end in a dot or space, which Windows can't handle, are refused.
+
 ## [0.1.0-beta.21]
 
 ### Changed
