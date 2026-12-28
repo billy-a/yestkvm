@@ -13,38 +13,45 @@
   <a href="https://github.com/billy-a/yestkvm/releases">Download</a> ·
   <a href="#setup">Setup</a> ·
   <a href="CHANGELOG.md">Changelog</a> ·
-  <a href="docs/FEATURE_STATUS.md">What works</a> ·
+  <a href="docs/LIMITATIONS.md">Limitations</a> ·
+  <a href="SECURITY.md">Security</a> ·
   <a href="PRIVACY.md">Privacy</a>
 </p>
 
 <p align="center">
   <a href="https://github.com/billy-a/yestkvm/actions/workflows/ci.yml"><img src="https://github.com/billy-a/yestkvm/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="https://github.com/billy-a/yestkvm/releases"><img src="https://img.shields.io/github/v/release/billy-a/yestkvm?include_prereleases" alt="Latest release"></a>
+  <a href="https://github.com/billy-a/yestkvm/releases"><img src="https://img.shields.io/github/v/release/billy-a/yestkvm" alt="Latest release"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0--or--later-blue" alt="GPL-3.0-or-later"></a>
   <a href="https://github.com/sponsors/billy-a"><img src="https://img.shields.io/badge/Sponsor-billy--a-EA4AAA?logo=githubsponsors&logoColor=white" alt="Sponsor on GitHub"></a>
 </p>
 
+<p align="center">
+  <img src="docs/media/yestkvm-demo.gif" width="860" alt="Animation: two PCs show the same pairing code, the cursor crosses from one screen to the other, text and a file are pasted on the second PC, and a window is used from there.">
+</p>
+
+<p align="center"><sub>An animation of how it works, with the real Yest KVM window. <a href="docs/media/yestkvm-demo.mp4">Sharper version (MP4)</a></sub></p>
+
 If you have two PCs on your desk, you do not need two keyboards. Yest KVM lets one mouse and keyboard control both, and up to four other PCs if you have more. It is free and open source, there is no account and no cloud server, and traffic between the PCs is encrypted.
 
-Copy text or an image on one PC and you can paste it on the other. Files and folders work too, in Explorer and in apps that accept files from the clipboard, or you can drag them past the edge of the screen. You can also hear the other PC on this one, and share your microphone and gamepad with it. Those two need a free driver on the other PC, VB-CABLE or ViGEmBus. Settings there has a button to install or remove each. Until then the switch to share stays off and says which PC is missing what. Files, sound, microphone, gamepads and using more than two PCs are new and still experimental.
+Copy text or an image on one PC and you can paste it on the other. Files and folders work too, in Explorer and in apps that accept files from the clipboard, or you can drag them past the edge of the screen. You can also hear the other PC on this one, and share your microphone and gamepad with it. Those two need a free driver on the other PC, VB-CABLE or ViGEmBus. Settings there has a button to install or remove each. Until then the switch to share stays off and says which PC is missing what.
 
-Two more things are in there, both still experimental and off by default. You can drag a window to the screen edge and use it on the other PC while it keeps running on the first, or pick an app of the other PC from a list and open it here. You can also have Alt+Tab list the windows of both PCs.
+Two more things are in there, both off by default. You can drag a window to the screen edge and use it on the other PC while it keeps running on the first, or pick an app of the other PC from a list and open it here. You can also have Alt+Tab list the windows of both PCs.
 
-> This is a beta, for Windows 10 and 11 only. There is no macOS version yet. [What works and what does not](docs/FEATURE_STATUS.md) has the full list.
+> For Windows 10 and 11 only. Read the [limitations](docs/LIMITATIONS.md) before you rely on it. [Feature status](docs/FEATURE_STATUS.md) says how each part was tested, and which parts have had little use so far.
 
 ## Setup
 
 You need Yest KVM on both PCs, in the same version. Get it from [Releases](https://github.com/billy-a/yestkvm/releases): either the installer, or the zip if you would rather just run `yestkvm.exe` from a folder. It is a single file and needs nothing next to it.
 
-1. Open Yest KVM on both PCs. A settings window opens and an icon appears in the tray. It also checks your LAN address and whether Windows Firewall is likely to get in the way.
+1. Open Yest KVM on both PCs. A settings window opens and an icon appears in the tray. If Windows asks about the network, allow it for private networks.
 2. On one PC, click Connect next to the other PC. If it is not listed, type its IP address.
-3. Both PCs show a 6-digit code. If the codes match, click Approve & Pair on the PC that received the request.
+3. Both PCs show a 6-digit code. If the codes are the same, click Codes match on both. A paired PC can control the other one, so only do this with PCs you trust.
 4. Pick the screen edge that faces the other PC: left, right, top or bottom.
 5. More PCs? Connect them the same way and give each its own edge.
 
 Now push the cursor past that edge. If it ever gets stuck on the wrong side, press `Ctrl+Alt+Backspace` or tap `Scroll Lock` twice and you have your mouse back.
 
-The files are not code-signed yet, so Windows SmartScreen will warn you the first time.
+The files are not code-signed yet, so Windows SmartScreen will warn you the first time. [Security](SECURITY.md#checking-a-download) shows how to check that a download was built from this repository.
 
 ## Command line
 
@@ -98,13 +105,17 @@ cargo test --workspace
 
 ## Releases
 
-GitHub Actions builds every release from this repository ([`release.yml`](.github/workflows/release.yml)). Each one has a zip and a per-user installer. There are also manifests for [Scoop](packaging/scoop/yestkvm.json) and [WinGet](packaging/winget/yestkvm.yaml).
+GitHub Actions builds every release from this repository ([`release.yml`](.github/workflows/release.yml)). Each one has a zip, an installer that needs no administrator rights, and their checksums. With [Scoop](https://scoop.sh/) you can install it from the manifest here:
+
+```powershell
+scoop install https://raw.githubusercontent.com/billy-a/yestkvm/main/packaging/scoop/yestkvm.json
+```
 
 Yest KVM does not update itself and does not run as a system service. Both stay off until the files are signed through SignPath Foundation. The plan is in the [code signing policy](CODE_SIGNING_POLICY.md) and the [SignPath checklist](docs/SIGNPATH_CHECKLIST.md), and the [release guide](docs/RELEASE_GUIDE.md) covers how a release is made.
 
 ## Contributors
 
-Made by [Billy](https://github.com/billy-a). Bug reports and pull requests are welcome. If something breaks between two PCs, please mention the version and Windows build on each.
+Made by [Billy](https://github.com/billy-a). Bug reports and pull requests are welcome. If something breaks between two PCs, please mention the version and Windows build on each. For security problems, see [Security](SECURITY.md).
 
 ## License
 
