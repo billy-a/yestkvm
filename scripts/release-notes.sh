@@ -8,6 +8,11 @@ if [ -z "${changes//[[:space:]]/}" ]; then
   echo "CHANGELOG.md has no section for $ver" >&2
   exit 1
 fi
+# GitHub shows every line break in release notes, so join the lines of a paragraph or list item.
+changes="$(awk '
+  /^[[:space:]]*$/ || /^#/ || /^[[:space:]]*- / { if (line != "") print line; line = ""; if (/^[[:space:]]*$/ || /^#/) { print; next } }
+  { text = $0; if (line != "") { sub(/^[[:space:]]+/, "", text); line = line " " text } else line = text }
+  END { if (line != "") print line }' <<< "$changes")"
 macos="there is no macOS build in this release."
 if compgen -G "release-files/*macos*" > /dev/null; then
   macos="the \`macos-arm64\` file is a preview for developers. It cannot share a keyboard or mouse yet."
