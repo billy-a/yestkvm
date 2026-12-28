@@ -1,0 +1,4 @@
+contact_links:
+  - name: Security problem
+    url: https://github.com/billy-a/yestkvm/security/advisories/new
+    about: Please report security problems privately.

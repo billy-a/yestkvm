@@ -1,0 +1,42 @@
+name: Something doesn't work
+description: Report a problem with Yest KVM
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What you did, what you expected and what you got instead. Please check the limitations in docs/LIMITATIONS.md first.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Yest KVM version on each PC
+      description: It is next to the name at the top of the window.
+      placeholder: 1.0.0 on both
+    validations:
+      required: true
+  - type: input
+    id: windows
+    attributes:
+      label: Windows version on each PC
+      description: Press Win+R and run winver.
+      placeholder: Windows 11 24H2 (26100.1234) and Windows 10 22H2
+    validations:
+      required: true
+  - type: dropdown
+    id: network
+    attributes:
+      label: How are the PCs connected?
+      options:
+        - Cable
+        - Wi-Fi
+        - One by cable and one by Wi-Fi
+        - Direct Wi-Fi
+    validations:
+      required: true
+  - type: textarea
+    id: more
+    attributes:
+      label: Anything else
+      description: The Diagnostics tab and a screenshot often help. Remove names or addresses you don't want to be public.
