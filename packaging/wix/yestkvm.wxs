@@ -1,19 +1,24 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!--
-  Per-user WiX v4 MSI installer for yestkvm (pre-SignPath $0 public release).
-  Deliberately installs in LocalAppData without System Service elevation or UIAccess
-  until SignPath Foundation EV code signing is active in Phase 1.5.
+  Installer for one user, without administrator rights. It copies the exe and adds one Start menu
+  entry. There is no service and nothing starts with Windows.
 -->
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
   <Package
-    Name="yestkvm"
-    Manufacturer="yestkvm contributors"
+    Name="Yest KVM"
+    Manufacturer="Yest KVM contributors"
     Version="$(var.Version)"
     UpgradeCode="8b7f4a21-3c90-4e52-91d6-7f2a8c4e1b03"
     Scope="perUser">
     <!-- Betas share the MSI version of the release they lead to. -->
-    <MajorUpgrade AllowSameVersionUpgrades="yes" DowngradeErrorMessage="A newer version of yestkvm is already installed." />
+    <MajorUpgrade AllowSameVersionUpgrades="yes" DowngradeErrorMessage="A newer version of Yest KVM is already installed." />
     <MediaTemplate EmbedCab="yes" />
+
+    <Icon Id="AppIcon.ico" SourceFile="$(var.RootDir)\crates\kvm-ui\assets\yest-kvm.ico" />
+    <Property Id="ARPPRODUCTICON" Value="AppIcon.ico" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/billy-a/yestkvm" />
+    <Property Id="ARPHELPLINK" Value="https://github.com/billy-a/yestkvm/issues" />
+    <Property Id="ARPNOMODIFY" Value="1" />
 
     <StandardDirectory Id="LocalAppDataFolder">
       <Directory Id="UserProgramsFolder" Name="Programs">
@@ -24,39 +29,28 @@
           <Component Id="DocsAndLicense" Guid="6a3e8f10-7c21-4d8a-9f12-2d9e41c7b202">
             <File Id="LicenseFile" Source="$(var.RootDir)\LICENSE" KeyPath="yes" />
             <File Id="PrivacyFile" Source="$(var.RootDir)\PRIVACY.md" />
-            <File Id="SigningPolicyFile" Source="$(var.RootDir)\CODE_SIGNING_POLICY.md" />
           </Component>
         </Directory>
       </Directory>
     </StandardDirectory>
 
     <StandardDirectory Id="ProgramMenuFolder">
-      <Directory Id="AppMenuFolder" Name="yestkvm">
-        <Component Id="MenuShortcuts" Guid="7d2a9f44-91b5-4f63-b240-3c47d9e8f303">
-          <Shortcut
-            Id="YestkvmSettingsShortcut"
-            Name="yestkvm Settings"
-            Description="Open yestkvm Unified Alt+Tab Control Center"
-            Target="[INSTALLFOLDER]yestkvm.exe"
-            Arguments="--settings"
-            WorkingDirectory="INSTALLFOLDER" />
-          <Shortcut
-            Id="YestkvmOverlayShortcut"
-            Name="yestkvm Tray &amp; Overlay"
-            Description="Start pre-warmed yestkvm tray &amp; Unified Alt+Tab overlay"
-            Target="[INSTALLFOLDER]yestkvm.exe"
-            Arguments="--tray"
-            WorkingDirectory="INSTALLFOLDER" />
-          <RemoveFolder Id="CleanAppMenuFolder" On="uninstall" />
-          <RegistryValue Root="HKCU" Key="Software\yestkvm" Name="installed" Type="integer" Value="1" KeyPath="yes" />
-        </Component>
-      </Directory>
+      <Component Id="MenuShortcut" Guid="b1f6d1c8-52a7-4b0e-9f0d-6c1f7e2a9a04">
+        <Shortcut
+          Id="YestkvmShortcut"
+          Name="Yest KVM"
+          Description="One mouse and keyboard for the PCs on your desk"
+          Target="[INSTALLFOLDER]yestkvm.exe"
+          Icon="AppIcon.ico"
+          WorkingDirectory="INSTALLFOLDER" />
+        <RegistryValue Root="HKCU" Key="Software\yestkvm" Name="installed" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
     </StandardDirectory>
 
-    <Feature Id="MainFeature" Title="yestkvm (Per-User Open-Source Software KVM)" Level="1">
+    <Feature Id="MainFeature" Title="Yest KVM" Level="1">
       <ComponentRef Id="CoreBinaries" />
       <ComponentRef Id="DocsAndLicense" />
-      <ComponentRef Id="MenuShortcuts" />
+      <ComponentRef Id="MenuShortcut" />
     </Feature>
   </Package>
 </Wix>

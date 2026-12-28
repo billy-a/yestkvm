@@ -1,29 +1,22 @@
 {
-  "version": "0.1.0",
-  "description": "100% Free, Open-Source, Local-First Rust Software KVM with Cross-PC Unified Alt+Tab (<16 ms)",
+  "version": "1.0.0",
+  "description": "One mouse and keyboard for the Windows PCs on your desk",
   "homepage": "https://github.com/billy-a/yestkvm",
   "license": "GPL-3.0-or-later",
   "architecture": {
     "64bit": {
-      "url": "https://github.com/billy-a/yestkvm/releases/download/v0.1.0/yestkvm-0.1.0-windows-x86_64.zip",
+      "url": "https://github.com/billy-a/yestkvm/releases/download/v1.0.0/yestkvm-1.0.0-windows-x86_64.zip",
       "hash": "REPLACE_WITH_RELEASE_SHA256"
     }
   },
-  "bin": [
-    "yestkvm.exe"
-  ],
+  "bin": "yestkvm.exe",
   "shortcuts": [
     [
       "yestkvm.exe",
-      "yestkvm",
-      "--settings"
+      "Yest KVM"
     ]
   ],
-  "notes": [
-    "Pre-SignPath releases are built cleanly on GitHub Actions from open source and are not EV Authenticode signed yet.",
-    "Run `yestkvm --check` to verify local self-checks and inspect firewall network profile guidance.",
-    "All paired keys and pinned peers are stored inside Windows Credential Manager (never plaintext JSON)."
-  ],
+  "notes": "Quit Yest KVM from the tray icon before updating.",
   "checkver": "github",
   "autoupdate": {
     "architecture": {

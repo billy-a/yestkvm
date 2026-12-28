@@ -19,5 +19,5 @@ cat <<NOTES
 $changes
 
 ---
-Check a download with \`Get-FileHash <file>\` against \`SHA256SUMS.txt\`. Everything here is built from this repository by [GitHub Actions](https://github.com/billy-a/yestkvm/actions/workflows/release.yml).
+Check a download with \`Get-FileHash <file>\` against \`SHA256SUMS.txt\`, or with \`gh attestation verify <file> -R billy-a/yestkvm\`. Everything here is built from this repository by [GitHub Actions](https://github.com/billy-a/yestkvm/actions/workflows/release.yml).
 NOTES

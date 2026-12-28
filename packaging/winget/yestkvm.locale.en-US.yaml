@@ -1,27 +1,26 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.6.0.schema.json
-PackageIdentifier: yestkvm.yestkvm
-PackageVersion: 0.1.0
+PackageIdentifier: billy-a.YestKVM
+PackageVersion: 1.0.0
 PackageLocale: en-US
-Publisher: yestkvm contributors
+Publisher: Yest KVM contributors
 PublisherUrl: https://github.com/billy-a/yestkvm
-PackageName: yestkvm
+PublisherSupportUrl: https://github.com/billy-a/yestkvm/issues
+PrivacyUrl: https://github.com/billy-a/yestkvm/blob/main/PRIVACY.md
+PackageName: Yest KVM
 PackageUrl: https://github.com/billy-a/yestkvm
 License: GPL-3.0-or-later
 LicenseUrl: https://github.com/billy-a/yestkvm/blob/main/LICENSE
-Copyright: GPL-3.0-or-later
-ShortDescription: Local-first open-source Rust Software KVM with Cross-PC Unified Alt+Tab (<16 ms).
+ShortDescription: One mouse and keyboard for the Windows PCs on your desk.
 Description: >-
-  yestkvm shares one keyboard, mouse, and clipboard across paired PCs over an encrypted hybrid
-  Raw UDP + Noise TCP LAN channel while unifying windows into a pre-warmed Slint Alt+Tab overlay.
+  Move the cursor past the edge of the screen and you are on the other PC. Yest KVM shares the
+  mouse, keyboard, clipboard and files between PCs on the same network, over an encrypted
+  connection and without an account or server.
 Tags:
+  - clipboard
+  - keyboard
   - kvm
+  - mouse
   - software-kvm
-  - input-sharing
-  - alt-tab
-  - rust
-  - open-source
-InstallationNotes: >-
-  Pre-SignPath releases are per-user installs built cleanly on GitHub Actions without telemetry.
-  Verify SHA256SUMS.txt if Windows Defender SmartScreen prompts before SignPath EV signing is active.
+ReleaseNotesUrl: https://github.com/billy-a/yestkvm/releases/tag/v1.0.0
 ManifestType: defaultLocale
 ManifestVersion: 1.6.0
