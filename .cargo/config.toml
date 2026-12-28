@@ -1,0 +1,4 @@
+# Links the C runtime into yestkvm.exe. Without this it needs VCRUNTIME140.dll, which a new Windows
+# does not have.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
