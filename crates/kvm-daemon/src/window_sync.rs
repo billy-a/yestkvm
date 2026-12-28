@@ -441,7 +441,7 @@ impl UnifiedSwitcherEngine {
             self.requested_icons.remove(&hash);
             return None;
         }
-        if (offset as usize).saturating_add(data.len()) > total_usize {
+        if data.is_empty() || (offset as usize).saturating_add(data.len()) > total_usize {
             return None;
         }
 

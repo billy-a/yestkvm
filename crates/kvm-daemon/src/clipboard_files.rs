@@ -102,7 +102,8 @@ fn check_relative_path(path: &str) -> Result<(), String> {
         return Err(format!("path is too long: {path}"));
     }
     for part in path.split('/') {
-        if part.is_empty() || part == "." || part == ".." {
+        // Windows drops dots and spaces at the end of a name, which could turn it into "..".
+        if part.is_empty() || part.ends_with(['.', ' ']) {
             return Err(format!("bad path: {path:?}"));
         }
         if part
@@ -919,6 +920,9 @@ pub(crate) mod tests {
             "a\\b",
             "./a",
             "a/\u{1}",
+            ".. /x",
+            "a/...",
+            "a.",
         ] {
             let manifest = FileManifest {
                 transfer_id: 1,
