@@ -2,8 +2,9 @@
 //!
 //! The code comes from both keys and from a random number of each PC. The PC that connects sends a
 //! hash of its key and number first, and shows the number only after it got the other one. So
-//! nobody between the two PCs can try out keys or numbers until the codes on both screens are the
-//! same: one try has a chance of one in a million, and the user sees it fail.
+//! nobody between the two PCs can look for keys or numbers that give the same code on both
+//! screens. One try has a chance of one in a million, and the listener allows one per second while
+//! a question stays open for 90 seconds at most.
 
 use crate::crypto::random_bytes_32;
 use crate::transport::TransportError;

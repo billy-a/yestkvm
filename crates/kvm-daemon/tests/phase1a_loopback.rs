@@ -140,6 +140,68 @@ async fn an_older_version_gets_no_code() {
     assert_eq!(code_rx.recv().unwrap(), None);
 }
 
+/// Whoever connects knows the code first, and could leave and try again until it fits.
+#[tokio::test]
+async fn trying_out_codes_is_slow() {
+    use kvm_proto::crypto::{read_handshake_frame, write_handshake_frame};
+    use tokio::io::AsyncWriteExt;
+
+    let id = DeviceIdentity::load_or_create(&mut InMemorySecretStore::new()).unwrap();
+    let guesser = DeviceIdentity::load_or_create(&mut InMemorySecretStore::new()).unwrap();
+    let listener = HybridListener::bind(
+        loopback_addr(0),
+        loopback_addr(0),
+        id.keypair,
+        "Target",
+        HybridConfig::default(),
+    )
+    .await
+    .unwrap();
+    let addr = listener.local_tcp_addr().unwrap();
+    let listener = Arc::new(listener);
+    tokio::spawn(async move {
+        loop {
+            let (stream, from) = listener.accept_socket().await.unwrap();
+            let listener = Arc::clone(&listener);
+            tokio::spawn(async move {
+                let ask = PeerAuthPolicy::TofuPairing(Arc::new(|_, _| Decision::Refuse("no")));
+                let _ = listener.answer(stream, from, ask).await;
+            });
+        }
+    });
+
+    let start = std::time::Instant::now();
+    let guesses = (0..3).map(|_| async {
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let preamble = [
+            kvm_proto::PROTOCOL_VERSION,
+            kvm_proto::HANDSHAKE_MODE_XX_PAIRING,
+        ];
+        stream.write_all(&preamble).await.unwrap();
+        let mut noise = snow::Builder::new(kvm_proto::NOISE_PATTERN_PAIRING.parse().unwrap())
+            .local_private_key(&guesser.keypair.private)
+            .unwrap()
+            .build_initiator()
+            .unwrap();
+        let mut buf = vec![0u8; 1024];
+        let len = noise.write_message(&[7; 32], &mut buf).unwrap();
+        write_handshake_frame(&mut stream, &buf[..len])
+            .await
+            .unwrap();
+        let answer = read_handshake_frame(&mut stream).await.unwrap();
+        assert_eq!(noise.read_message(&answer, &mut buf).unwrap(), 32);
+    });
+    // At the same time, so that more connections don't help either.
+    let mut guesses = guesses.collect::<Vec<_>>().into_iter();
+    let (a, b, c) = (
+        guesses.next().unwrap(),
+        guesses.next().unwrap(),
+        guesses.next().unwrap(),
+    );
+    tokio::join!(a, b, c);
+    assert!(start.elapsed() >= Duration::from_secs(2));
+}
+
 #[tokio::test]
 async fn pinned_ik_reconnect_succeeds_and_rejects_untrusted_peer() {
     let mut store_a = InMemorySecretStore::new();

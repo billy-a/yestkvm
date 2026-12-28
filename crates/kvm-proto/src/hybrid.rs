@@ -153,6 +153,9 @@ async fn dispatch_video_stream(mut stream: TcpStream, broker: VideoStreamBroker)
     }
 }
 
+/// The least time between two pairing codes.
+const PAIRING_INTERVAL: Duration = Duration::from_secs(1);
+
 /// Listener accepting incoming encrypted KVM connections (`Noise_XX` pairing & `Noise_IK` pinned)
 /// as well as multiplexed video-stream channels on the same `listen_port`.
 pub struct HybridListener {
@@ -162,6 +165,7 @@ pub struct HybridListener {
     display_name: String,
     config: HybridConfig,
     video_broker: VideoStreamBroker,
+    last_pairing: tokio::sync::Mutex<Option<tokio::time::Instant>>,
 }
 
 impl HybridListener {
@@ -180,7 +184,18 @@ impl HybridListener {
             display_name: display_name.into(),
             config,
             video_broker: VideoStreamBroker::default(),
+            last_pairing: tokio::sync::Mutex::new(None),
         })
+    }
+
+    /// The PC that connects knows the code as soon as it has our number, and can leave before the
+    /// user here sees anything. This keeps it from trying until the code fits.
+    async fn wait_for_pairing_turn(&self) {
+        let mut last = self.last_pairing.lock().await;
+        if let Some(last) = *last {
+            tokio::time::sleep_until(last + PAIRING_INTERVAL).await;
+        }
+        *last = Some(tokio::time::Instant::now());
     }
 
     pub fn local_tcp_addr(&self) -> Result<SocketAddr, TransportError> {
@@ -286,6 +301,7 @@ impl HybridListener {
                 ));
             }
         } else if let Some(commitment) = pairing::part(&scratch[..len]) {
+            self.wait_for_pairing_turn().await;
             pairing = Some(pairing::Callee::new(commitment)?);
         }
 
