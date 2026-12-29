@@ -1,6 +1,6 @@
 //! Windows Media Foundation H.264 low-latency encoder/decoder & D3D11VideoProcessor color converter.
 
-use crate::{StreamCapabilities, contains_annexb_idr, extract_annexb_sps_pps};
+use crate::{StreamCapabilities, VideoCodec};
 use std::collections::VecDeque;
 use std::ptr::null_mut;
 use std::time::{Duration, Instant};
@@ -36,14 +36,15 @@ use windows::Win32::Media::MediaFoundation::{
     MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT,
     MFT_FRIENDLY_NAME_Attribute, MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
     MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
-    MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoArea, MFVideoFormat_H264, MFVideoFormat_NV12,
-    MFVideoInterlace_Progressive, eAVEncCommonRateControlMode_CBR, eAVEncH264VProfile_Main,
+    MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoArea, MFVideoFormat_H264, MFVideoFormat_HEVC,
+    MFVideoFormat_NV12, MFVideoInterlace_Progressive, eAVEncCommonRateControlMode_CBR,
+    eAVEncH264VProfile_Main, eAVEncH265VProfile_Main_420_8,
 };
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::Variant::{
     VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_BOOL, VT_UI4,
 };
-use windows::core::{Interface, PWSTR};
+use windows::core::{GUID, Interface, PWSTR};
 
 const _KEEP_VPOV_IMPORT: fn() = || {
     let _ = std::mem::size_of::<_VPOV>();
@@ -845,6 +846,22 @@ fn nv12_to_bgra_cpu(
     out
 }
 
+impl VideoCodec {
+    const fn subtype(self) -> GUID {
+        match self {
+            Self::H264 => MFVideoFormat_H264,
+            Self::Hevc => MFVideoFormat_HEVC,
+        }
+    }
+
+    const fn profile(self) -> u32 {
+        match self {
+            Self::H264 => eAVEncH264VProfile_Main.0 as u32,
+            Self::Hevc => eAVEncH265VProfile_Main_420_8.0 as u32,
+        }
+    }
+}
+
 fn friendly_name_from_activate(act: &IMFActivate) -> String {
     let mut pwstr = PWSTR::null();
     let mut len = 0u32;
@@ -862,13 +879,13 @@ fn friendly_name_from_activate(act: &IMFActivate) -> String {
             }
         }
     }
-    "Media Foundation H.264".into()
+    "Media Foundation".into()
 }
 
-fn enum_h264_encoder_activates(hardware_first: bool) -> Vec<(bool, IMFActivate)> {
+fn enum_encoders(codec: VideoCodec, hardware_first: bool) -> Vec<(bool, IMFActivate)> {
     let out_info = MFT_REGISTER_TYPE_INFO {
         guidMajorType: MFMediaType_Video,
-        guidSubtype: MFVideoFormat_H264,
+        guidSubtype: codec.subtype(),
     };
     let mut results = Vec::new();
     let pass_flags = if hardware_first {
@@ -918,7 +935,7 @@ fn enum_h264_encoder_activates(hardware_first: bool) -> Vec<(bool, IMFActivate)>
 /// Probes available H.264 Media Foundation encoders cleanly without spinning up capture/GPU state.
 pub fn probe_local_stream_capabilities() -> StreamCapabilities {
     let _mf = MfGuard::startup();
-    let candidates = enum_h264_encoder_activates(true);
+    let candidates = enum_encoders(VideoCodec::H264, true);
     if let Some((is_hw, first)) = candidates.first() {
         let name = friendly_name_from_activate(first);
         let summary = if *is_hw {
@@ -949,9 +966,10 @@ fn bitrate_bps(kbps: u32) -> u32 {
     kbps.saturating_mul(1000).max(500_000)
 }
 
-/// Media Foundation H.264 low-latency encoder wrapping both Hardware Async MFTs and Sync SW MFT.
-pub struct MfH264Encoder {
+/// Media Foundation low-latency encoder wrapping both Hardware Async MFTs and Sync SW MFT.
+pub struct MfVideoEncoder {
     _mf: MfGuard,
+    codec: VideoCodec,
     transform: IMFTransform,
     event_gen: Option<IMFMediaEventGenerator>,
     codec_api: Option<ICodecAPI>,
@@ -967,13 +985,14 @@ pub struct MfH264Encoder {
     in_encoder: usize,
     /// Frames in a row that were not out in time.
     late_outputs: u32,
-    cached_sps_pps: Option<Vec<u8>>,
+    cached_headers: Option<Vec<u8>>,
     out_buf_size: u32,
     out_provides_samples: bool,
 }
 
-impl MfH264Encoder {
+impl MfVideoEncoder {
     pub fn new(
+        codec: VideoCodec,
         width: u32,
         height: u32,
         fps: u32,
@@ -982,8 +1001,8 @@ impl MfH264Encoder {
         allow_hardware: bool,
     ) -> Result<Self, String> {
         let mf = MfGuard::startup()?;
-        let candidates = enum_h264_encoder_activates(allow_hardware);
-        let mut last_err = "no H.264 encoder candidates found".to_string();
+        let candidates = enum_encoders(codec, allow_hardware);
+        let mut last_err = format!("no {} encoder candidates found", codec.name());
 
         for (is_hw, activate) in candidates {
             let name = friendly_name_from_activate(&activate);
@@ -991,6 +1010,7 @@ impl MfH264Encoder {
                 &activate,
                 is_hw,
                 name.clone(),
+                codec,
                 width,
                 height,
                 fps,
@@ -1002,7 +1022,7 @@ impl MfH264Encoder {
                     return Ok(enc);
                 }
                 Err(err) => {
-                    tracing::debug!(encoder = %name, %err, "H.264 encoder candidate skipped");
+                    tracing::debug!(encoder = %name, %err, "encoder candidate skipped");
                     last_err = format!("{name}: {err}");
                 }
             }
@@ -1015,6 +1035,7 @@ impl MfH264Encoder {
         activate: &IMFActivate,
         is_hardware: bool,
         encoder_name: String,
+        codec: VideoCodec,
         width: u32,
         height: u32,
         fps: u32,
@@ -1077,21 +1098,19 @@ impl MfH264Encoder {
         unsafe {
             out_type
                 .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
-                .and_then(|_| out_type.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264))
+                .and_then(|_| out_type.SetGUID(&MF_MT_SUBTYPE, &codec.subtype()))
                 .and_then(|_| out_type.SetUINT32(&MF_MT_AVG_BITRATE, bitrate_bps))
                 .and_then(|_| out_type.SetUINT64(&MF_MT_FRAME_SIZE, pack_u64(width, height)))
                 .and_then(|_| out_type.SetUINT64(&MF_MT_FRAME_RATE, pack_u64(fps, 1)))
                 .and_then(|_| {
                     out_type.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)
                 })
-                .and_then(|_| {
-                    out_type.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Main.0 as u32)
-                })
+                .and_then(|_| out_type.SetUINT32(&MF_MT_MPEG2_PROFILE, codec.profile()))
         }
-        .map_err(|e| format!("configure H.264 output media type: {e}"))?;
+        .map_err(|e| format!("configure output media type: {e}"))?;
 
         unsafe { transform.SetOutputType(0, &out_type, 0) }
-            .map_err(|e| format!("SetOutputType(H264): {e}"))?;
+            .map_err(|e| format!("SetOutputType: {e}"))?;
 
         let in_type: IMFMediaType =
             unsafe { MFCreateMediaType() }.map_err(|e| format!("MFCreateMediaType in: {e}"))?;
@@ -1125,6 +1144,7 @@ impl MfH264Encoder {
 
         Ok(Self {
             _mf: MfGuard(false),
+            codec,
             transform,
             event_gen,
             codec_api,
@@ -1138,7 +1158,7 @@ impl MfH264Encoder {
             need_input_credits: 0,
             in_encoder: 0,
             late_outputs: 0,
-            cached_sps_pps: None,
+            cached_headers: None,
             out_buf_size: stream_info.cbSize.max(512 * 1024),
             out_provides_samples,
         })
@@ -1331,7 +1351,7 @@ impl MfH264Encoder {
         match res {
             Ok(()) => {}
             Err(err) if err.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(None),
-            Err(err) => return Err(format!("ProcessOutput(H264 enc): {err}")),
+            Err(err) => return Err(format!("ProcessOutput(enc): {err}")),
         }
 
         let Some(sample) = taken_sample else {
@@ -1344,7 +1364,7 @@ impl MfH264Encoder {
         // SAFETY: Reads encoded Annex-B bytes cleanly.
         let raw_au = unsafe {
             buf.Lock(&raw mut ptr, None, Some(&raw mut cur_len))
-                .map_err(|e| format!("Lock output H.264 buffer: {e}"))?;
+                .map_err(|e| format!("Lock output buffer: {e}"))?;
             let slice = std::slice::from_raw_parts(ptr, cur_len as usize).to_vec();
             let _ = buf.Unlock();
             slice
@@ -1353,20 +1373,15 @@ impl MfH264Encoder {
             return Ok(None);
         }
 
-        if let Some(sps_pps) = extract_annexb_sps_pps(&raw_au) {
-            self.cached_sps_pps = Some(sps_pps);
-        }
-        let is_idr = contains_annexb_idr(&raw_au);
-        if is_idr
-            && extract_annexb_sps_pps(&raw_au).is_none()
-            && let Some(ref headers) = self.cached_sps_pps
+        let mut packet = self.codec.read_packet(&raw_au);
+        if packet.headers.is_some() {
+            self.cached_headers = packet.headers;
+        } else if packet.keyframe
+            && let Some(headers) = &self.cached_headers
         {
-            let mut prefixed = Vec::with_capacity(headers.len() + raw_au.len());
-            prefixed.extend_from_slice(headers);
-            prefixed.extend_from_slice(&raw_au);
-            return Ok(Some((prefixed, true)));
+            packet.data.splice(..0, headers.iter().copied());
         }
-        Ok(Some((raw_au, is_idr)))
+        Ok(Some((packet.data, packet.keyframe)))
     }
 }
 
@@ -1387,8 +1402,8 @@ pub enum DecodedVideoFrame {
     },
 }
 
-/// Low-latency Microsoft H.264 Media Foundation Video Decoder (`NV12` / DXVA GPU acceleration).
-pub struct MfH264Decoder {
+/// Low-latency Microsoft Media Foundation Video Decoder (`NV12` / DXVA GPU acceleration).
+pub struct MfVideoDecoder {
     _mf: MfGuard,
     transform: IMFTransform,
     uses_d3d_output: bool,
@@ -1400,8 +1415,9 @@ pub struct MfH264Decoder {
     pending_frames: VecDeque<DecodedVideoFrame>,
 }
 
-impl MfH264Decoder {
+impl MfVideoDecoder {
     pub fn new(
+        codec: VideoCodec,
         width: u32,
         height: u32,
         d3d_manager: Option<&IMFDXGIDeviceManager>,
@@ -1409,11 +1425,11 @@ impl MfH264Decoder {
         let mf = MfGuard::startup()?;
         let in_info = MFT_REGISTER_TYPE_INFO {
             guidMajorType: MFMediaType_Video,
-            guidSubtype: MFVideoFormat_H264,
+            guidSubtype: codec.subtype(),
         };
         let mut ptr: *mut Option<IMFActivate> = null_mut();
         let mut count = 0u32;
-        // SAFETY: Enumerates registered H.264 decoder MFTs (sync Microsoft decoder preferred).
+        // SAFETY: Enumerates registered decoder MFTs (sync Microsoft decoder preferred).
         unsafe {
             MFTEnumEx(
                 MFT_CATEGORY_VIDEO_DECODER,
@@ -1424,7 +1440,7 @@ impl MfH264Decoder {
                 &raw mut count,
             )
         }
-        .map_err(|e| format!("MFTEnumEx(H264 decoder): {e}"))?;
+        .map_err(|e| format!("MFTEnumEx(decoder): {e}"))?;
 
         let mut acts = Vec::new();
         if !ptr.is_null() {
@@ -1443,9 +1459,9 @@ impl MfH264Decoder {
         let activate = acts
             .into_iter()
             .next()
-            .ok_or_else(|| "no Media Foundation H.264 decoder found".to_string())?;
+            .ok_or_else(|| format!("no Media Foundation {} decoder found", codec.name()))?;
         let transform: IMFTransform =
-            unsafe { activate.ActivateObject() }.map_err(|e| format!("Activate H264 dec: {e}"))?;
+            unsafe { activate.ActivateObject() }.map_err(|e| format!("Activate dec: {e}"))?;
 
         let mut uses_d3d_output = false;
         if let Ok(attrs) = unsafe { transform.GetAttributes() } {
@@ -1474,15 +1490,15 @@ impl MfH264Decoder {
         unsafe {
             in_type
                 .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
-                .and_then(|_| in_type.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264))
+                .and_then(|_| in_type.SetGUID(&MF_MT_SUBTYPE, &codec.subtype()))
                 .and_then(|_| in_type.SetUINT64(&MF_MT_FRAME_SIZE, pack_u64(width, height)))
                 .and_then(|_| {
                     in_type.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)
                 })
         }
-        .map_err(|e| format!("configure H264 decoder input type: {e}"))?;
+        .map_err(|e| format!("configure decoder input type: {e}"))?;
         unsafe { transform.SetInputType(0, &in_type, 0) }
-            .map_err(|e| format!("H264 decoder SetInputType: {e}"))?;
+            .map_err(|e| format!("decoder SetInputType: {e}"))?;
 
         let mut dec = Self {
             _mf: mf,
@@ -1517,7 +1533,7 @@ impl MfH264Decoder {
             };
             if unsafe { avail.GetGUID(&MF_MT_SUBTYPE) }.ok() == Some(MFVideoFormat_NV12) {
                 unsafe { self.transform.SetOutputType(0, &avail, 0) }
-                    .map_err(|e| format!("H264 decoder SetOutputType(NV12): {e}"))?;
+                    .map_err(|e| format!("decoder SetOutputType(NV12): {e}"))?;
                 self.refresh_output_geometry(&avail);
                 let info = unsafe { self.transform.GetOutputStreamInfo(0) }
                     .map_err(|e| format!("dec GetOutputStreamInfo: {e}"))?;
@@ -1528,7 +1544,7 @@ impl MfH264Decoder {
                 return Ok(());
             }
         }
-        Err("H.264 decoder did not offer NV12 output subtype".into())
+        Err("the decoder did not offer NV12 output".into())
     }
 
     fn refresh_output_geometry(&mut self, mt: &IMFMediaType) {
@@ -1601,7 +1617,7 @@ impl MfH264Decoder {
         }
 
         unsafe { self.transform.ProcessInput(0, &sample, 0) }
-            .map_err(|e| format!("H264 dec ProcessInput: {e}"))?;
+            .map_err(|e| format!("dec ProcessInput: {e}"))?;
 
         let mut out = Vec::new();
         loop {
@@ -1637,7 +1653,7 @@ impl MfH264Decoder {
                     self.select_nv12_output_type()?;
                 }
                 Err(err) if err.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => break,
-                Err(err) => return Err(format!("H264 dec ProcessOutput: {err}")),
+                Err(err) => return Err(format!("dec ProcessOutput: {err}")),
             }
         }
         Ok(out)
@@ -1704,9 +1720,10 @@ mod tests {
     fn mf_h264_software_encode_decode_nv12_roundtrips() {
         let w = 256u32;
         let h = 144u32;
-        let mut enc = MfH264Encoder::new(w, h, 30, 1500, None, false)
+        let mut enc = MfVideoEncoder::new(VideoCodec::H264, w, h, 30, 1500, None, false)
             .expect("Microsoft Software H.264 encoder initializes");
-        let mut dec = MfH264Decoder::new(w, h, None).expect("Microsoft H.264 decoder initializes");
+        let mut dec = MfVideoDecoder::new(VideoCodec::H264, w, h, None)
+            .expect("Microsoft H.264 decoder initializes");
 
         let mut nv12 = vec![0u8; (w * h * 3 / 2) as usize];
         for y in 0..h {
@@ -1745,12 +1762,17 @@ mod tests {
     fn encoder_report() {
         let _mf = MfGuard::startup().unwrap();
         let (w, h) = (1280u32, 720u32);
-        for (is_hw, activate) in enum_h264_encoder_activates(true) {
+        let codec = match std::env::var("CODEC").as_deref() {
+            Ok("hevc") => VideoCodec::Hevc,
+            _ => VideoCodec::H264,
+        };
+        for (is_hw, activate) in enum_encoders(codec, true) {
             let name = friendly_name_from_activate(&activate);
-            let mut enc = match MfH264Encoder::init_one(
+            let mut enc = match MfVideoEncoder::init_one(
                 &activate,
                 is_hw,
                 name.clone(),
+                codec,
                 w,
                 h,
                 60,
@@ -1806,12 +1828,189 @@ mod tests {
         }
     }
 
+    /// Scrolls through a picture and shows what is left of it after both codecs:
+    /// `PNG=<file> cargo test -p kvm-stream --release -- --ignored --nocapture codecs_compared`
+    #[test]
+    #[ignore = "prints a comparison of the codecs of this PC"]
+    fn codecs_compared() {
+        let _mf = MfGuard::startup().unwrap();
+        let file = std::env::var("PNG").expect("PNG=<file>");
+        let mut reader =
+            png::Decoder::new(std::io::BufReader::new(std::fs::File::open(file).unwrap()))
+                .read_info()
+                .unwrap();
+        let mut pixels = vec![0; reader.output_buffer_size().unwrap()];
+        let info = reader.next_frame(&mut pixels).unwrap();
+        let channels = info.color_type.samples();
+        let (pw, ph) = (info.width as usize, info.height as usize);
+        let (w, h) = (2560usize, 1440usize);
+        let frame = |i: usize| {
+            let mut bgra = vec![255u8; w * h * 4];
+            for y in 0..h {
+                for x in 0..w {
+                    // Columns side by side that scroll at different speeds.
+                    let (column, x_in) = (x / pw, x % pw);
+                    let at = ((y + i * (4 + column * 7)) % ph * pw + x_in) * channels;
+                    let to = (y * w + x) * 4;
+                    for c in 0..3 {
+                        bgra[to + c] = pixels[at + 2 - c];
+                    }
+                }
+            }
+            bgra_to_nv12_cpu(&bgra, w * 4, w as u32, h as u32, w as u32, h as u32)
+        };
+        let frames: Vec<Vec<u8>> = (0..60).map(frame).collect();
+        for kbps in [3_000, 6_000, 12_000, 25_000] {
+            for codec in [VideoCodec::H264, VideoCodec::Hevc] {
+                let (w32, h32) = (w as u32, h as u32);
+                let mut enc = match MfVideoEncoder::new(codec, w32, h32, 60, kbps, None, true) {
+                    Ok(enc) => enc,
+                    Err(err) => {
+                        eprintln!("{}: {err}", codec.name());
+                        continue;
+                    }
+                };
+                let mut dec = MfVideoDecoder::new(codec, w32, h32, None).unwrap();
+                let (mut bytes, mut shown, mut error, mut held) = (0usize, 0u64, 0f64, 0);
+                let (mut enc_time, mut dec_time, mut late) = (Duration::ZERO, Duration::ZERO, 0);
+                let start = Instant::now();
+                const COUNT: usize = 240;
+                for i in 0..COUNT {
+                    let due = start + Duration::from_micros(16_667 * i as u64);
+                    std::thread::sleep(due.saturating_duration_since(Instant::now()));
+                    let source = &frames[i % frames.len()];
+                    let begun = Instant::now();
+                    let packets = enc.encode(None, Some(source), i as i64 * 166_667).unwrap();
+                    enc_time += begun.elapsed();
+                    late += usize::from(packets.is_empty());
+                    for (packet, _) in packets {
+                        bytes += packet.len();
+                        let begun = Instant::now();
+                        let decoded = dec.decode(&packet, i as i64 * 166_667).unwrap();
+                        dec_time += begun.elapsed();
+                        for picture in decoded {
+                            let DecodedVideoFrame::CpuNv12 { width, data, .. } = picture else {
+                                panic!("decoded on the GPU");
+                            };
+                            if i % 10 != 9 {
+                                continue;
+                            }
+                            // Encoders and decoders may hold pictures back.
+                            let squares = |source: &[u8]| -> f64 {
+                                (0..h)
+                                    .step_by(4)
+                                    .flat_map(|y| (0..w).map(move |x| (y, x)))
+                                    .map(|(y, x)| {
+                                        let was = f64::from(source[y * w + x]);
+                                        (was - f64::from(data[y * width as usize + x])).powi(2)
+                                    })
+                                    .sum()
+                            };
+                            let (behind, least) = (0..6)
+                                .map(|n| (n, squares(&frames[(i - n) % frames.len()])))
+                                .min_by(|a, b| a.1.total_cmp(&b.1))
+                                .unwrap();
+                            shown += 1;
+                            held += behind;
+                            error += least / (w * h / 4) as f64;
+                        }
+                    }
+                }
+                let psnr = 10.0 * (255.0f64.powi(2) / (error / shown.max(1) as f64)).log10();
+                eprintln!(
+                    "{:5} {kbps:6} kbps: got {:6}, PSNR {psnr:.1} dB, {:.1} pictures behind, encode {:.1} ms, decode {:.1} ms, {late} late, {}",
+                    codec.name(),
+                    bytes * 8 * 60 / COUNT / 1000,
+                    held as f64 / shown.max(1) as f64,
+                    enc_time.as_secs_f64() * 1000.0 / COUNT as f64,
+                    dec_time.as_secs_f64() * 1000.0 / COUNT as f64,
+                    enc.encoder_name(),
+                );
+            }
+        }
+    }
+
+    /// How many pictures come out for each one that goes in, with and without the GPU:
+    /// `cargo test -p kvm-stream --release -- --ignored --nocapture pictures_held_back`
+    #[test]
+    #[ignore = "prints what the codecs of this PC hold back"]
+    fn pictures_held_back() {
+        let _mf = MfGuard::startup().unwrap();
+        let (device, _) = crate::win_capture::create_d3d11_device().unwrap();
+        let manager = create_dxgi_device_manager(&device).unwrap();
+        let (w, h) = (1280u32, 720u32);
+        for codec in [VideoCodec::H264, VideoCodec::Hevc] {
+            for (hw_enc, gpu) in [(true, true), (true, false), (false, true), (false, false)] {
+                let manager = gpu.then_some(&manager);
+                let Ok(mut enc) = MfVideoEncoder::new(codec, w, h, 60, 8_000, None, hw_enc) else {
+                    continue;
+                };
+                let mut dec = MfVideoDecoder::new(codec, w, h, manager).unwrap();
+                let mut counts = Vec::new();
+                for i in 0..40u32 {
+                    let mut nv12 = vec![128u8; (w * h * 3 / 2) as usize];
+                    nv12[..(w * h) as usize].fill(20 + 5 * i as u8);
+                    let pts = i64::from(i) * 166_667;
+                    let packets = enc.encode(None, Some(&nv12), pts).unwrap();
+                    // The brightness tells which picture it is.
+                    let mut seen = Vec::new();
+                    for (packet, _) in &packets {
+                        for picture in dec.decode(packet, pts).unwrap() {
+                            seen.push(match picture {
+                                DecodedVideoFrame::CpuNv12 { data, .. } => {
+                                    let light = u32::from(data[w as usize * 300 + 500]);
+                                    (light.saturating_sub(18) / 5).to_string()
+                                }
+                                DecodedVideoFrame::GpuTexture { .. } => "gpu".into(),
+                            });
+                        }
+                    }
+                    counts.push(format!("{i}:{}>{}", packets.len(), seen.join("+")));
+                    std::thread::sleep(Duration::from_millis(16));
+                }
+                eprintln!(
+                    "{} {} GPU {gpu}/{}: picture in, packets > pictures out {}",
+                    codec.name(),
+                    enc.encoder_name(),
+                    dec.uses_d3d_output,
+                    counts.join(" ")
+                );
+            }
+        }
+    }
+
+    /// The encoder of AMD fills packets up to the bitrate. The decoder takes that for more of the
+    /// picture and shows it only when the next one comes, which on a still screen is much later.
+    #[test]
+    fn a_picture_shows_up_without_waiting_for_the_next_one() {
+        let (w, h) = (256u32, 144u32);
+        let codec = VideoCodec::H264;
+        let nv12 = vec![128u8; (w * h * 3 / 2) as usize];
+        for filled in [false, true] {
+            let mut enc = MfVideoEncoder::new(codec, w, h, 30, 1500, None, false).unwrap();
+            let mut dec = MfVideoDecoder::new(codec, w, h, None).unwrap();
+            for i in 0..5 {
+                let packets = enc.encode(None, Some(&nv12), i * 333_333).unwrap();
+                assert_eq!(packets.len(), 1);
+                let mut packet = packets[0].0.clone();
+                if filled {
+                    packet.extend_from_slice(&[0, 0, 0, 1, 0x0C]);
+                    packet.extend_from_slice(&[0xFF; 900]);
+                    packet.push(0x80);
+                    packet = codec.read_packet(&packet).data;
+                }
+                assert_eq!(dec.decode(&packet, i * 333_333).unwrap().len(), 1);
+            }
+        }
+    }
+
     #[test]
     fn mf_h264_decoder_follows_a_resolution_change() {
-        let mut dec = MfH264Decoder::new(256, 144, None).expect("Microsoft H.264 decoder");
+        let mut dec =
+            MfVideoDecoder::new(VideoCodec::H264, 256, 144, None).expect("Microsoft H.264 decoder");
         let mut pts = 0i64;
         for (w, h) in [(256u32, 144u32), (640, 480)] {
-            let mut enc = MfH264Encoder::new(w, h, 30, 1500, None, false)
+            let mut enc = MfVideoEncoder::new(VideoCodec::H264, w, h, 30, 1500, None, false)
                 .expect("Microsoft Software H.264 encoder");
             enc.force_keyframe();
             let mut nv12 = vec![96u8; (w * h * 3 / 2) as usize];

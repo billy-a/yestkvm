@@ -188,6 +188,7 @@ pub enum StreamCodec {
     RawRgbaTest,
     /// Exact pixels of tiles that stopped changing, see [`refine`].
     LosslessTiles,
+    HevcAnnexB,
 }
 
 impl StreamCodec {
@@ -196,6 +197,7 @@ impl StreamCodec {
             Self::H264AnnexB => 1,
             Self::RawRgbaTest => 2,
             Self::LosslessTiles => 3,
+            Self::HevcAnnexB => 4,
         }
     }
 
@@ -204,6 +206,7 @@ impl StreamCodec {
             Self::H264AnnexB => "H.264",
             Self::RawRgbaTest => "RGBA",
             Self::LosslessTiles => "PNG",
+            Self::HevcAnnexB => "HEVC",
         }
     }
 }
@@ -576,7 +579,83 @@ pub fn derive_stream_auth_token(stream_key: &[u8; 32], stream_id: u64) -> [u8; 3
     hasher.finalize().into()
 }
 
-fn find_annexb_nals(data: &[u8]) -> Vec<(usize, usize, u8)> {
+/// How the video of a stream is compressed.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub enum VideoCodec {
+    #[default]
+    H264,
+    Hevc,
+}
+
+impl VideoCodec {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::H264 => "H.264",
+            Self::Hevc => "HEVC",
+        }
+    }
+
+    pub const fn stream_codec(self) -> StreamCodec {
+        match self {
+            Self::H264 => StreamCodec::H264AnnexB,
+            Self::Hevc => StreamCodec::HevcAnnexB,
+        }
+    }
+
+    const fn unit_type(self, first_byte: u8) -> u8 {
+        match self {
+            Self::H264 => first_byte & 0x1F,
+            Self::Hevc => first_byte >> 1 & 0x3F,
+        }
+    }
+
+    /// Looks through a packet of an encoder, in Annex-B form, and takes out what only fills it up.
+    pub fn read_packet(self, data: &[u8]) -> VideoPacket {
+        // SPS and PPS, for HEVC after a VPS.
+        let (needed, filler, keyframes): (&[u8], u8, _) = match self {
+            Self::H264 => (&[7, 8], 12, 5..=5),
+            Self::Hevc => (&[32, 33, 34], 38, 16..=21),
+        };
+        let mut packet = VideoPacket::default();
+        let mut headers = Vec::new();
+        let mut found = Vec::new();
+        for unit in annexb_units(data) {
+            let bytes = &data[unit.start..unit.end];
+            let kind = self.unit_type(data[unit.body]);
+            if kind == filler {
+                continue;
+            }
+            packet.data.extend_from_slice(bytes);
+            packet.keyframe |= keyframes.contains(&kind);
+            if needed.contains(&kind) {
+                headers.extend_from_slice(bytes);
+                found.push(kind);
+            }
+        }
+        let complete = needed.iter().all(|kind| found.contains(kind));
+        packet.headers = complete.then_some(headers);
+        packet
+    }
+}
+
+/// See [`VideoCodec::read_packet`].
+#[derive(Debug, Default)]
+pub struct VideoPacket {
+    pub data: Vec<u8>,
+    /// The parameter sets, if all of them are there. A decoder can't start without.
+    pub headers: Option<Vec<u8>>,
+    /// It has a picture that needs no other one.
+    pub keyframe: bool,
+}
+
+struct AnnexBUnit {
+    /// Where its start code begins.
+    start: usize,
+    body: usize,
+    end: usize,
+}
+
+fn annexb_units(data: &[u8]) -> Vec<AnnexBUnit> {
     let mut starts = Vec::new();
     let mut i = 0usize;
     while i + 3 <= data.len() {
@@ -590,40 +669,16 @@ fn find_annexb_nals(data: &[u8]) -> Vec<(usize, usize, u8)> {
             i += 1;
         }
     }
-    let mut out = Vec::with_capacity(starts.len());
-    for idx in 0..starts.len() {
-        let (sc_off, sc_len) = starts[idx];
-        let next = starts.get(idx + 1).map_or(data.len(), |s| s.0);
-        if sc_off + sc_len < next {
-            let nal_type = data[sc_off + sc_len] & 0x1F;
-            out.push((sc_off, next, nal_type));
-        }
-    }
-    out
-}
-
-/// Extracts concatenated Annex-B SPS (NAL type 7) + PPS (NAL type 8) parameter sets if present.
-pub fn extract_annexb_sps_pps(data: &[u8]) -> Option<Vec<u8>> {
-    let mut sps_pps = Vec::new();
-    let mut has_sps = false;
-    let mut has_pps = false;
-    for (start, end, nal_type) in find_annexb_nals(data) {
-        if nal_type == 7 {
-            has_sps = true;
-            sps_pps.extend_from_slice(&data[start..end]);
-        } else if nal_type == 8 {
-            has_pps = true;
-            sps_pps.extend_from_slice(&data[start..end]);
-        }
-    }
-    (has_sps && has_pps).then_some(sps_pps)
-}
-
-/// Returns `true` when `data` contains an Annex-B IDR slice (NAL type 5).
-pub fn contains_annexb_idr(data: &[u8]) -> bool {
-    find_annexb_nals(data)
-        .into_iter()
-        .any(|(_, _, nal_type)| nal_type == 5)
+    let ends = starts.iter().skip(1).map(|s| s.0).chain([data.len()]);
+    let units = starts
+        .iter()
+        .zip(ends)
+        .map(|(&(start, code), end)| AnnexBUnit {
+            start,
+            body: start + code,
+            end,
+        });
+    units.filter(|u| u.body < u.end).collect()
 }
 
 #[cfg(test)]
@@ -715,15 +770,37 @@ mod tests {
     }
 
     #[test]
-    fn annexb_parser_finds_sps_pps_and_idr() {
+    fn headers_keyframes_and_filling_are_found_in_both_codecs() {
         let au = [
             0, 0, 0, 1, 0x67, 0x42, 0xE0, 0x1E, // SPS (7)
             0, 0, 0, 1, 0x68, 0xCE, 0x3C, 0x80, // PPS (8)
             0, 0, 1, 0x65, 0x88, 0x84, 0x21, // IDR (5)
         ];
-        assert!(contains_annexb_idr(&au));
-        let headers = extract_annexb_sps_pps(&au).expect("SPS+PPS found");
-        assert_eq!(headers, &au[..16]);
+        let packet = VideoCodec::H264.read_packet(&au);
+        assert!(packet.keyframe);
+        assert_eq!(packet.headers.as_deref(), Some(&au[..16]));
+        assert_eq!(packet.data, au);
+        let mut filled = au.to_vec();
+        filled.extend_from_slice(&[0, 0, 0, 1, 0x0C, 0xFF, 0xFF, 0x80]);
+        assert_eq!(VideoCodec::H264.read_packet(&filled).data, au);
+
+        let hevc = [
+            0, 0, 0, 1, 0x40, 0x01, 0x0C, // VPS (32)
+            0, 0, 0, 1, 0x42, 0x01, 0x01, // SPS (33)
+            0, 0, 0, 1, 0x44, 0x01, 0xC1, // PPS (34)
+            0, 0, 1, 0x26, 0x01, 0xAF, // IDR (19)
+        ];
+        let packet = VideoCodec::Hevc.read_packet(&hevc);
+        assert!(packet.keyframe);
+        assert_eq!(packet.headers.as_deref(), Some(&hevc[..21]));
+        assert_eq!(packet.data, hevc);
+        assert_eq!(VideoCodec::Hevc.read_packet(&hevc[7..]).headers, None);
+        let filled = [0, 0, 1, 0x02, 0x01, 0xD0, 0, 0, 1, 0x4C, 0x01, 0xFF, 0x80];
+        let packet = VideoCodec::Hevc.read_packet(&filled);
+        assert_eq!(
+            (packet.data.as_slice(), packet.keyframe),
+            (&filled[..6], false)
+        );
     }
 
     #[test]

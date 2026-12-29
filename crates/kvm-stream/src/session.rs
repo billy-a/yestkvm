@@ -11,8 +11,8 @@ use tokio::net::TcpStream;
 
 #[cfg(target_os = "windows")]
 use crate::{
-    DisplayOutputInfo, EncodedVideoFrame, FRAME_FLAG_KEYFRAME, StreamCodec, VideoFrameCipher,
-    align_and_clamp_dimensions,
+    DisplayOutputInfo, EncodedVideoFrame, FRAME_FLAG_KEYFRAME, StreamCodec, VideoCodec,
+    VideoFrameCipher, align_and_clamp_dimensions,
     rate::{RateControl, send_buffer_bytes},
     read_encrypted_video_frame,
     transport::{limit_send_buffer, write_from_slot},
@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 use crate::win_capture::{WgcWindowCapture, probe_display_outputs as win_probe_display_outputs};
 #[cfg(target_os = "windows")]
 use crate::win_codec::{
-    D3D11VideoColorConverter, MfH264Decoder, MfH264Encoder, create_dxgi_device_manager,
+    D3D11VideoColorConverter, MfVideoDecoder, MfVideoEncoder, create_dxgi_device_manager,
 };
 #[cfg(target_os = "windows")]
 use crate::win_viewer::{
@@ -327,7 +327,8 @@ fn run_windows_capture_encode_loop(
     let mut conv =
         D3D11VideoColorConverter::new(cap.d3d11_device().clone(), cap.d3d11_context().clone());
     let d3d_mgr = create_dxgi_device_manager(cap.d3d11_device()).ok();
-    let mut encoder = match MfH264Encoder::new(
+    let mut encoder = match MfVideoEncoder::new(
+        VideoCodec::H264,
         enc_w,
         enc_h,
         target_fps,
@@ -423,7 +424,8 @@ fn run_windows_capture_encode_loop(
             interval = frame_interval(target_fps);
             (enc_w, enc_h) = align_and_clamp_dimensions(src_w, src_h, max_dims.0, max_dims.1);
             resize_pending = None;
-            encoder = MfH264Encoder::new(
+            encoder = MfVideoEncoder::new(
+                VideoCodec::H264,
                 enc_w,
                 enc_h,
                 target_fps,
@@ -450,7 +452,8 @@ fn run_windows_capture_encode_loop(
                 {
                     (enc_w, enc_h) = wanted;
                     resize_pending = None;
-                    encoder = MfH264Encoder::new(
+                    encoder = MfVideoEncoder::new(
+                        VideoCodec::H264,
                         enc_w,
                         enc_h,
                         target_fps,
@@ -547,7 +550,15 @@ fn run_windows_capture_encode_loop(
             Ok(p) => p,
             Err(err) if encoder.is_hardware() => {
                 tracing::warn!(%err, "Hardware H.264 encode error; failing over to built-in SW MFT");
-                encoder = MfH264Encoder::new(enc_w, enc_h, target_fps, rate.kbps(), None, false)?;
+                encoder = MfVideoEncoder::new(
+                    VideoCodec::H264,
+                    enc_w,
+                    enc_h,
+                    target_fps,
+                    rate.kbps(),
+                    None,
+                    false,
+                )?;
                 encoder.force_keyframe();
                 if let Ok(mut g) = stats.codec_name.lock() {
                     *g = "H.264 SW (fallback)".to_string();
@@ -734,8 +745,13 @@ impl WindowStreamReceiverHandle {
             let decode_thread = std::thread::Builder::new()
                 .name(format!("yestkvm-stream-dec-{stream_id}"))
                 .spawn(move || {
-                    let mut dec = match MfH264Decoder::new(width, height, Some(d3d_mgr.as_ref()))
-                        .or_else(|_| MfH264Decoder::new(width, height, None))
+                    let mut dec = match MfVideoDecoder::new(
+                        VideoCodec::H264,
+                        width,
+                        height,
+                        Some(d3d_mgr.as_ref()),
+                    )
+                    .or_else(|_| MfVideoDecoder::new(VideoCodec::H264, width, height, None))
                     {
                         Ok(d) => {
                             let _ = dec_init_tx.send(Ok(()));

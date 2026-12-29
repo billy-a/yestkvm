@@ -54,6 +54,9 @@ What it does:
   copy and paste does the same job.
 
 ### Fixed
+- Apps streamed from a PC with an AMD graphics card showed every change one picture late, so the last letter you typed
+  could take a quarter of a second to appear. They also used up the whole bitrate on a still screen. Both came from
+  padding that AMD's encoder adds, which is no longer sent.
 - The cursor crosses to the other PC in the corners of the screen as well.
 - The cursor no longer disappears for a moment when it crosses quickly from a window that shows an app of the other PC.
   That window still sent its last mouse position, which took the cursor to the hidden monitor where the app is.
