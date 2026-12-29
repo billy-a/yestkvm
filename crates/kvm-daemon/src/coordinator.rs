@@ -6,7 +6,7 @@ use kvm_core::{
     ModifierState, MonitorLink, MonitorRect, MonitorTopology, MouseButtonState, NetworkQuality,
     Options, PeerId, ScreenEdge, StreamCursor, StreamInputEvent, StreamTarget, WindowId,
 };
-use kvm_input_capture::hub::{CursorHome, Seat};
+use kvm_input_capture::hub::{Seat, SharedCursor};
 use kvm_input_capture::logic::vk_to_modifier;
 use kvm_input_capture::{CaptureConfig, CapturedInputEvent, InputCapture};
 use kvm_input_emulation::{EmulatedInputEvent, InputEmulation};
@@ -53,8 +53,7 @@ pub struct SessionCoordinator {
     options: Options,
     /// Corner where the cursor waits while the other PC has the mouse.
     parked: Option<(i32, i32)>,
-    /// Where the cursor was before it was parked.
-    cursor_home: CursorHome,
+    cursor: SharedCursor,
     displays_changed: Option<Instant>,
     topology: MonitorTopology,
     edge_detector: EdgeDetector,
@@ -103,6 +102,11 @@ pub struct SessionCoordinator {
     last_viewer_mouse: Option<Instant>,
     /// Last input the peer sent to one of the apps streamed from here.
     last_stream_input: Option<Instant>,
+}
+
+/// Whether two cursor places are the same but for a pixel or two of rounding.
+const fn near(a: (i32, i32), b: (i32, i32)) -> bool {
+    (a.0 - b.0).abs() <= 2 && (a.1 - b.1).abs() <= 2
 }
 
 impl SessionCoordinator {
@@ -163,7 +167,7 @@ impl SessionCoordinator {
     ) -> Result<Self, String> {
         let seat = capture.seat();
         let coalescer = seat.as_ref().map(Seat::coalescer).unwrap_or_default();
-        let cursor_home = seat.as_ref().map(Seat::cursor_home).unwrap_or_default();
+        let cursor = seat.as_ref().map(Seat::cursor).unwrap_or_default();
         let capture_rx = capture
             .start(CaptureConfig::default(), Arc::clone(&coalescer))
             .map_err(|e| format!("start input capture: {e}"))?;
@@ -196,7 +200,7 @@ impl SessionCoordinator {
             file_fetcher: None,
             options: Options::default(),
             parked: None,
-            cursor_home,
+            cursor,
             displays_changed: None,
             topology: MonitorTopology::new(),
             edge_detector: EdgeDetector::default(),
@@ -515,7 +519,7 @@ impl SessionCoordinator {
         if self.parked.is_none() {
             // With another PC in between it is still parked from before.
             if !self.away_with_another() {
-                *self.cursor_home.lock().expect("cursor home poisoned") = self
+                self.cursor.lock().expect("cursor poisoned").home = self
                     .switcher
                     .cursor_pos()
                     .filter(|(x, y)| !self.on_virtual_monitor(*x, *y));
@@ -524,6 +528,7 @@ impl SessionCoordinator {
         self.parked = self
             .topology
             .primary_park_corner(self.switcher.local_peer_id());
+        self.cursor.lock().expect("cursor poisoned").waits_at = self.parked;
         if let Some((px, py)) = self.parked {
             let _ = self
                 .emulation
@@ -541,23 +546,21 @@ impl SessionCoordinator {
     /// looks like a second cursor that is stuck.
     pub fn keep_cursor_parked(&mut self) {
         const SETTLE: Duration = Duration::from_secs(3);
-        const NEAR: i32 = 2;
         let Some((px, py)) = self.parked else { return };
         let Some((x, y)) = self.switcher.cursor_pos() else {
             return;
         };
-        let near = |(ax, ay): (i32, i32)| (x - ax).abs() <= NEAR && (y - ay).abs() <= NEAR;
         // A viewer on the other PC moves this cursor to use a streamed app.
         let viewer_uses_it = self
             .pointed_stream
             .is_some_and(|id| self.outbound_streams.contains_key(&id));
-        if near((px, py)) || viewer_uses_it {
+        if near((px, py), (x, y)) || viewer_uses_it {
             return;
         }
         let centred = self
             .topology
             .primary_center(self.switcher.local_peer_id())
-            .is_some_and(near);
+            .is_some_and(|centre| near(centre, (x, y)));
         let displays_changed = self
             .displays_changed
             .is_some_and(|at| at.elapsed() < SETTLE);
@@ -608,11 +611,7 @@ impl SessionCoordinator {
     /// Puts the cursor where it was before the other PC got the mouse.
     fn restore_cursor(&mut self) {
         let local = self.switcher.local_peer_id();
-        let home = self
-            .cursor_home
-            .lock()
-            .expect("cursor home poisoned")
-            .take();
+        let home = self.cursor.lock().expect("cursor poisoned").home.take();
         if let Some((x, y)) = home.or_else(|| self.topology.primary_center(local)) {
             let _ = self
                 .emulation
@@ -1046,6 +1045,22 @@ impl SessionCoordinator {
             return None;
         }
         self.last_hidden_cursor = None;
+        // The corner where the cursor waits can lead to another PC. It only goes there when
+        // someone pushes it. At the start it may still wait there from the last connection.
+        let mut waits_at = self.cursor.lock().expect("cursor poisoned").waits_at;
+        if self.last_visible_cursor.is_none() {
+            waits_at = waits_at.or_else(|| {
+                self.topology
+                    .primary_park_corner(self.switcher.local_peer_id())
+            });
+        }
+        if let Some(at) = waits_at {
+            if near(at, (cursor_x, cursor_y)) {
+                self.edge_detector.mark_returned();
+            } else {
+                self.cursor.lock().expect("cursor poisoned").waits_at = None;
+            }
+        }
         self.last_visible_cursor = Some((cursor_x, cursor_y));
         if self.forwarding_active || self.extended_display_active || self.cursor_locked {
             self.drag_edge_since = None;

@@ -1558,6 +1558,43 @@ async fn the_switch_hotkey_moves_control_over_and_back_without_moving_the_cursor
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cursor_waiting_in_a_linked_corner_stays_there() {
+    // PC-2 is to the right of PC-1, whose cursor waits at the bottom right.
+    let (mut coord_a, wm_a, mut coord_b, wm_b) = linked_pair().await;
+    let corner = (1919, 1079);
+
+    // Left there by the last connection.
+    wm_a.set_cursor_pos(Some(corner));
+    step_for(&mut coord_a, &wm_a, 2).await;
+    assert!(!coord_a.is_forwarding_active(), "on connect");
+
+    wm_b.set_cursor_pos(Some((700, 800)));
+    coord_b.switch_pc();
+    step_for(&mut coord_a, &wm_a, 4).await;
+    coord_b.switch_pc();
+    step_for(&mut coord_a, &wm_a, 4).await;
+    assert_eq!(wm_a.cursor_pos(), Some(corner));
+    assert!(!coord_a.is_forwarding_active(), "after PC-2 went home");
+
+    // The virtual monitor goes away and Windows moves the cursor for a moment.
+    wm_a.set_cursor_pos(Some((960, 540)));
+    step_for(&mut coord_a, &wm_a, 2).await;
+    coord_a.note_display_change();
+    coord_a.keep_cursor_parked();
+    assert_eq!(wm_a.cursor_pos(), Some(corner));
+    step_for(&mut coord_a, &wm_a, 2).await;
+    assert!(!coord_a.is_forwarding_active(), "after a display change");
+
+    // Someone takes the mouse of PC-1 and pushes it into that corner.
+    wm_a.set_cursor_pos(Some((1500, 1000)));
+    coord_a.keep_cursor_parked();
+    step_for(&mut coord_a, &wm_a, 2).await;
+    let (x, y) = corner;
+    assert!(coord_a.process_local_cursor_pos(x, y).is_some());
+    assert!(coord_a.is_forwarding_active());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_waiting_cursor_that_windows_moved_goes_back_to_its_corner() {
     let (mut coord_a, wm_a, mut coord_b, wm_b) = linked_pair().await;
     let corner = Some((1919, 1079));

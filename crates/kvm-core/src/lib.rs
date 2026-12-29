@@ -351,7 +351,7 @@ mod tests {
     }
 
     #[test]
-    fn edge_detector_respects_corner_deadzone_and_rearm() {
+    fn edge_detector_crosses_in_corners_and_rearms() {
         let p1 = peer(1);
         let p2 = peer(2);
         let mut topo = MonitorTopology::new();
@@ -386,9 +386,19 @@ mod tests {
         });
 
         let mut detector = EdgeDetector::default();
-        // Top-right corner [X] inside deadzone does not accidentally trigger transition.
-        assert!(detector.check_cursor(&topo, p1, 1919, 2).is_none());
-        assert!(detector.is_armed());
+        // The corners of the linked edge cross like the rest of it, also when the cursor came
+        // along the top or bottom of the screen after returning. The other corners do not.
+        for (y, target_y) in [(0, 0), (1079, 1438)] {
+            assert!(detector.check_cursor(&topo, p1, 0, y).is_none());
+            assert!(detector.is_armed());
+            let (edge, transition) = detector
+                .check_cursor(&topo, p1, 1919, y)
+                .expect("corner crosses");
+            assert_eq!((edge, transition.y), (ScreenEdge::Right, target_y));
+            assert!(detector.check_cursor(&topo, p1, 1910, y).is_none());
+            assert!(!detector.is_armed());
+            assert!(detector.check_cursor(&topo, p1, 1500, y).is_none());
+        }
 
         // Middle of linked right edge triggers transition and disarms detector.
         let (edge, transition) = detector
@@ -456,12 +466,20 @@ mod tests {
                 .check_return_edge(&topo, p2, p1, 0, 720, 5, 0)
                 .is_none()
         );
-        // Corner deadzone must NOT trigger return.
-        assert!(
-            detector
-                .check_return_edge(&topo, p2, p1, 0, 2, -5, 0)
-                .is_none()
-        );
+        // Corners go back too, but only when pushed towards the linked edge.
+        for y in [0, 1439] {
+            assert!(
+                detector
+                    .check_return_edge(&topo, p2, p1, 0, y, -5, 0)
+                    .is_some()
+            );
+            let along = if y == 0 { -5 } else { 5 };
+            assert!(
+                detector
+                    .check_return_edge(&topo, p2, p1, 0, y, 0, along)
+                    .is_none()
+            );
+        }
         // Pushing outward (-dx) along left edge returns to p1 6px inside right edge.
         let (edge, transition) = detector
             .check_return_edge(&topo, p2, p1, 1, 720, -4, 0)

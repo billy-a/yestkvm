@@ -279,7 +279,7 @@ A UI toggle or control never counts as an implemented feature on its own.
 
 1. Supports mixed screen dimensions and aspect ratios via normalized `[0.0, 1.0]` span mapping.
 2. Supports mixed Windows DPI scaling (`DpiDeltaScaler` with sub-pixel remainder accumulation).
-3. Corner deadzones (8 px) and re-arm hysteresis (16 px) prevent bounce loops.
+3. The whole edge crosses, corners included. Re-arm hysteresis (16 px from the linked edge) prevents bounce loops, and a cursor that waits in its corner does not cross until someone moves it.
 4. Partial-edge transitions map proportionally across matching monitor edges.
 5. Edge switching is suppressed whenever any mouse button (`Left`, `Right`, `Middle`, `X1`, `X2`) is held, except for drag-to-stream (opt-in).
 6. Inbound return-edge switching is suppressed while remote mouse buttons are held down.

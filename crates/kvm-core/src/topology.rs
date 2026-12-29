@@ -150,10 +150,24 @@ impl MonitorTopology {
         threshold_px: i32,
     ) -> Option<(ScreenEdge, EdgeTransition)> {
         let mon = self.find_monitor_at(source_peer, cursor_x, cursor_y)?;
-        let edge = monitor_edge_hit(mon, cursor_x, cursor_y, threshold_px.max(1), 0)?;
-        let transition =
-            self.resolve_edge_crossing(source_peer, &mon.id, edge, cursor_x, cursor_y)?;
-        Some((edge, transition))
+        touched_edges(mon, cursor_x, cursor_y, threshold_px.max(1)).find_map(|edge| {
+            let transition =
+                self.resolve_edge_crossing(source_peer, &mon.id, edge, cursor_x, cursor_y)?;
+            Some((edge, transition))
+        })
+    }
+
+    /// Whether the cursor is within `reach_px` of an edge that leads to another PC.
+    fn near_linked_edge(&self, peer_id: PeerId, x: i32, y: i32, reach_px: i32) -> bool {
+        self.find_monitor_at(peer_id, x, y).is_some_and(|mon| {
+            touched_edges(mon, x, y, reach_px).any(|edge| {
+                self.links.iter().any(|l| {
+                    l.source_peer == peer_id
+                        && l.source_monitor_id == mon.id
+                        && l.source_edge == edge
+                })
+            })
+        })
     }
 
     /// Resolves a screen-edge crossing into proportional target monitor coordinates.
@@ -277,33 +291,23 @@ fn map_axis_proportional(
     dst_origin + (ratio * safe_dst_len).round() as i32
 }
 
-fn monitor_edge_hit(
+/// The edges of `mon` within `reach_px` of the cursor, which are two in a corner.
+fn touched_edges(
     mon: &MonitorRect,
     x: i32,
     y: i32,
-    threshold_px: i32,
-    corner_deadzone_px: i32,
-) -> Option<ScreenEdge> {
-    let min_x = mon.x;
+    reach_px: i32,
+) -> impl Iterator<Item = ScreenEdge> + use<> {
     let max_x = mon.x + mon.width.max(1) - 1;
-    let min_y = mon.y;
     let max_y = mon.y + mon.height.max(1) - 1;
-    let dz = corner_deadzone_px.max(0);
-
-    let in_vertical_span = mon.height <= dz * 2 || (y >= min_y + dz && y <= max_y - dz);
-    let in_horizontal_span = mon.width <= dz * 2 || (x >= min_x + dz && x <= max_x - dz);
-
-    if x < min_x + threshold_px && in_vertical_span {
-        Some(ScreenEdge::Left)
-    } else if x > max_x - threshold_px && in_vertical_span {
-        Some(ScreenEdge::Right)
-    } else if y < min_y + threshold_px && in_horizontal_span {
-        Some(ScreenEdge::Top)
-    } else if y > max_y - threshold_px && in_horizontal_span {
-        Some(ScreenEdge::Bottom)
-    } else {
-        None
-    }
+    [
+        (x < mon.x + reach_px, ScreenEdge::Left),
+        (x > max_x - reach_px, ScreenEdge::Right),
+        (y < mon.y + reach_px, ScreenEdge::Top),
+        (y > max_y - reach_px, ScreenEdge::Bottom),
+    ]
+    .into_iter()
+    .filter_map(|(touched, edge)| touched.then_some(edge))
 }
 
 /// Scales raw relative mouse deltas across mixed-DPI displays while preserving
@@ -403,26 +407,24 @@ impl DpiDeltaScaler {
     }
 }
 
-/// Stateful screen-edge crossing detector with corner deadzones and return hysteresis.
+/// Stateful screen-edge crossing detector with return hysteresis.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EdgeDetector {
     threshold_px: i32,
-    corner_deadzone_px: i32,
     rearm_distance_px: i32,
     armed: bool,
 }
 
 impl Default for EdgeDetector {
     fn default() -> Self {
-        Self::new(1, 8, 16)
+        Self::new(1, 16)
     }
 }
 
 impl EdgeDetector {
-    pub fn new(threshold_px: i32, corner_deadzone_px: i32, rearm_distance_px: i32) -> Self {
+    pub fn new(threshold_px: i32, rearm_distance_px: i32) -> Self {
         Self {
             threshold_px: threshold_px.max(1),
-            corner_deadzone_px: corner_deadzone_px.max(0),
             rearm_distance_px: rearm_distance_px.max(1),
             armed: true,
         }
@@ -442,7 +444,7 @@ impl EdgeDetector {
     }
 
     /// Evaluates cursor position against local monitor links; returns `Some` when armed
-    /// and a linked edge outside the corner deadzone is touched.
+    /// and a linked edge is touched.
     pub fn check_cursor(
         &mut self,
         topology: &MonitorTopology,
@@ -450,29 +452,25 @@ impl EdgeDetector {
         cursor_x: i32,
         cursor_y: i32,
     ) -> Option<(ScreenEdge, EdgeTransition)> {
-        let mon = topology.find_monitor_at(local_peer, cursor_x, cursor_y)?;
-
         if !self.armed {
-            // Re-arm once cursor moves away from any linked monitor edge by `rearm_distance_px`.
-            let near_any_edge =
-                monitor_edge_hit(mon, cursor_x, cursor_y, self.rearm_distance_px, 0).is_some();
-            if !near_any_edge {
-                self.armed = true;
-            }
+            // Edges without a PC behind them don't count, or a cursor that follows the top of
+            // the screen would never cross again.
+            self.armed = topology
+                .find_monitor_at(local_peer, cursor_x, cursor_y)
+                .is_some()
+                && !topology.near_linked_edge(
+                    local_peer,
+                    cursor_x,
+                    cursor_y,
+                    self.rearm_distance_px,
+                );
             return None;
         }
 
-        let edge = monitor_edge_hit(
-            mon,
-            cursor_x,
-            cursor_y,
-            self.threshold_px,
-            self.corner_deadzone_px,
-        )?;
-        let transition =
-            topology.resolve_edge_crossing(local_peer, &mon.id, edge, cursor_x, cursor_y)?;
+        let hit =
+            topology.detect_edge_crossing_at(local_peer, cursor_x, cursor_y, self.threshold_px)?;
         self.armed = false;
-        Some((edge, transition))
+        Some(hit)
     }
 
     /// Evaluates whether a remotely controlled cursor on `local_peer` has pushed outward
@@ -489,21 +487,18 @@ impl EdgeDetector {
         dy: i32,
     ) -> Option<(ScreenEdge, EdgeTransition)> {
         let mon = topology.find_monitor_at(local_peer, cursor_x, cursor_y)?;
-        let edge = monitor_edge_hit(mon, cursor_x, cursor_y, 2, self.corner_deadzone_px)?;
-        let pushing_outward = match edge {
-            ScreenEdge::Left => dx < 0,
-            ScreenEdge::Right => dx > 0,
-            ScreenEdge::Top => dy < 0,
-            ScreenEdge::Bottom => dy > 0,
-        };
-        if !pushing_outward {
-            return None;
-        }
-        let transition = topology
-            .resolve_edge_crossing_inset(local_peer, &mon.id, edge, cursor_x, cursor_y, 6)?;
-        if transition.target_peer != target_peer {
-            return None;
-        }
-        Some((edge, transition))
+        touched_edges(mon, cursor_x, cursor_y, 2)
+            .filter(|edge| match edge {
+                ScreenEdge::Left => dx < 0,
+                ScreenEdge::Right => dx > 0,
+                ScreenEdge::Top => dy < 0,
+                ScreenEdge::Bottom => dy > 0,
+            })
+            .find_map(|edge| {
+                let transition = topology.resolve_edge_crossing_inset(
+                    local_peer, &mon.id, edge, cursor_x, cursor_y, 6,
+                )?;
+                (transition.target_peer == target_peer).then_some((edge, transition))
+            })
     }
 }

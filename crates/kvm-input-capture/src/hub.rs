@@ -15,12 +15,20 @@ pub struct InputHub(Arc<Shared>);
 struct Shared {
     make: MakeCapture,
     coalescer: Arc<LockFreeDeltaCoalescer>,
-    /// Where the cursor was before it was parked for one of the other PCs.
-    cursor_home: CursorHome,
+    cursor: SharedCursor,
     state: Mutex<State>,
 }
 
-pub type CursorHome = Arc<Mutex<Option<(i32, i32)>>>;
+/// What every session has to know about the cursor of this PC.
+#[derive(Debug, Default)]
+pub struct CursorPlaces {
+    /// Where it was before it was parked for one of the other PCs.
+    pub home: Option<(i32, i32)>,
+    /// The corner where it was parked, until it is seen elsewhere.
+    pub waits_at: Option<(i32, i32)>,
+}
+
+pub type SharedCursor = Arc<Mutex<CursorPlaces>>;
 
 #[derive(Default)]
 struct State {
@@ -55,7 +63,7 @@ impl InputHub {
         Self(Arc::new(Shared {
             make: Box::new(make),
             coalescer: Arc::default(),
-            cursor_home: CursorHome::default(),
+            cursor: SharedCursor::default(),
             state: Mutex::default(),
         }))
     }
@@ -160,8 +168,8 @@ impl Seat {
         Arc::clone(&self.hub.coalescer)
     }
 
-    pub fn cursor_home(&self) -> CursorHome {
-        Arc::clone(&self.hub.cursor_home)
+    pub fn cursor(&self) -> SharedCursor {
+        Arc::clone(&self.hub.cursor)
     }
 
     fn with_capture(&self, only_main: bool, change: impl FnOnce(&mut dyn InputCapture)) {
