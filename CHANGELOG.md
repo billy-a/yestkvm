@@ -38,6 +38,8 @@ What it does:
   an Allow button. It asks for an administrator once and opens private networks only. `yestkvm diag` shows it too.
 - The mouse stays off a PC where it would be stuck: one that is locked, shows an administrator prompt or has not
   answered for two seconds. It comes back by itself when that happens while it is there, and the window says why.
+- **Wake a PC.** A paired PC that is asleep has a Wake button on the first page, and there is `yestkvm wake <PC>`. That
+  PC needs a cable and has to allow its network adapter to wake it. Connect to it once with this version first.
 - **Keep the other PCs awake** (Settings, off until you turn it on). Connected PCs don't go to sleep while you use this
   one. A PC whose window you have open here, and your own PC while its mouse is on another one, stay awake without it.
 

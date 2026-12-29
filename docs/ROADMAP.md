@@ -15,7 +15,7 @@ These need trust in the file first, so they stay off until releases are signed.
 
 - An updater that checks the signature.
 - `uiAccess="true"`, so that administrator windows work without running everything as administrator.
-- An optional service for the lock screen and administrator prompts.
+- An optional service for the lock screen and administrator prompts. Windows only lets a service with system rights type there, so a mistake in it gives any program on the PC those rights (Deskflow had one, CVE-2026-41477). It has to be small, separate from the rest, and only take orders from a signed Yest KVM. Until then the mouse goes back to its own PC when a lock screen or prompt shows up.
 
 ## Later
 

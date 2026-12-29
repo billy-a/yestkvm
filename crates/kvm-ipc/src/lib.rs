@@ -364,6 +364,10 @@ pub enum IpcRequest {
     UnpairPeer {
         peer_id: PeerId,
     },
+    /// Start a paired PC that is asleep.
+    WakePeer {
+        peer_id: PeerId,
+    },
     GetIcon {
         hash: [u8; 32],
     },
@@ -376,6 +380,9 @@ pub struct PeerSummary {
     pub peer_id: PeerId,
     pub display_name: String,
     pub connected: bool,
+    /// Whether it can be woken over the network. `None` when it never said how.
+    #[serde(default)]
+    pub can_wake: Option<bool>,
 }
 
 /// A PC with a running session.

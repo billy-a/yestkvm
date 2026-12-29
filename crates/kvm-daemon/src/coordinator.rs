@@ -1924,6 +1924,7 @@ impl SessionCoordinator {
             | ControlMessage::DirectLinkOffer { .. }
             | ControlMessage::DirectLinkAnswer { .. }
             | ControlMessage::DirectLinkTeardown
+            | ControlMessage::WakeAdapters { .. }
             | ControlMessage::SessionEnd) => {
                 self.ended_by_peer |= msg == ControlMessage::SessionEnd;
                 if let Some(tx) = &self.p2p_ev_tx {

@@ -27,6 +27,13 @@ export struct PairedPeerRow {
     connected: bool,
 }
 
+// A paired PC that is not connected or found, and can perhaps be woken.
+export struct SleepingPeerRow {
+    name: string,
+    peer-hex: string,
+    detail: string,
+}
+
 // One thing that sharing a device depends on.
 export struct CheckRow {
     text: string,
@@ -862,6 +869,7 @@ export component SettingsWindow inherits Window {
 
     in property <[DiscoveredPeerRow]> discovered-peers: [];
     in property <[PairedPeerRow]> paired-peers: [];
+    in property <[SleepingPeerRow]> sleeping-peers: [];
     in property <[string]> monitors: [];
     in property <[ConnectedPeerRow]> connected-peers: [];
     // One for each edge of the screen.
@@ -913,6 +921,7 @@ export component SettingsWindow inherits Window {
     callback disconnect-peer(/* peer-hex */ string);
     callback approve-pairing(bool);
     callback unpair-peer(string);
+    callback wake-peer(string);
     callback set-quick-edge(/* peer-hex, empty for the last one */ string, /* edge */ string);
     callback copy-local-address();
     callback open-network-settings();
@@ -1572,7 +1581,57 @@ export component SettingsWindow inherits Window {
                                 }
                             }
 
-                            if root.discovered-peers.length == 0 && !root.has-connected-peer: Rectangle {
+                            for row[idx] in root.sleeping-peers: VerticalLayout {
+                                if idx > 0 || root.has-connected-peer || root.discovered-peers.length > 0: Rectangle {
+                                    height: 1px;
+                                    background: Theme.border-subtle;
+                                }
+
+                                Rectangle {
+                                    height: 46px;
+                                    HorizontalLayout {
+                                        padding-left: 14px;
+                                        padding-right: 14px;
+                                        spacing: 10px;
+
+                                        Rectangle {
+                                            width: 8px;
+                                            height: 8px;
+                                            y: (parent.height - self.height) / 2;
+                                            border-radius: 4px;
+                                            background: Theme.ink-muted;
+                                        }
+
+                                        VerticalLayout {
+                                            alignment: center;
+                                            horizontal-stretch: 1;
+                                            spacing: 1px;
+                                            Text {
+                                                text: row.name;
+                                                color: Theme.ink-primary;
+                                                font-size: 13px;
+                                                font-weight: 500;
+                                                overflow: elide;
+                                            }
+                                            Text {
+                                                text: row.detail;
+                                                color: Theme.ink-secondary;
+                                                font-size: 11px;
+                                                overflow: elide;
+                                            }
+                                        }
+
+                                        WinButton {
+                                            y: (parent.height - self.height) / 2;
+                                            label: "Wake";
+                                            variant: "secondary";
+                                            clicked => { root.wake-peer(row.peer-hex); }
+                                        }
+                                    }
+                                }
+                            }
+
+                            if root.discovered-peers.length == 0 && root.sleeping-peers.length == 0 && !root.has-connected-peer: Rectangle {
                                 height: 46px;
                                 HorizontalLayout {
                                     padding-left: 14px;

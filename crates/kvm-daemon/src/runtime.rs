@@ -1342,12 +1342,17 @@ fn persist_state_prefs(state_ref: &SharedState) {
 fn collect_peer_summaries(state: &IpcSnapshotState, store: &dyn SecretStore) -> Vec<PeerSummary> {
     let connected = state.connected_peers();
     let pinned = PinnedPeerStore::load_all(store).unwrap_or_default();
+    let can_wake = |peer| {
+        let adapters = state.peers.wake_adapters(peer);
+        (!adapters.is_empty()).then(|| adapters.iter().any(|a| a.ready))
+    };
     let mut peers: Vec<PeerSummary> = connected
         .iter()
         .map(|p| PeerSummary {
             peer_id: p.peer_id,
             display_name: p.display_name.clone(),
             connected: true,
+            can_wake: can_wake(p.peer_id),
         })
         .collect();
     peers.extend(
@@ -1355,12 +1360,42 @@ fn collect_peer_summaries(state: &IpcSnapshotState, store: &dyn SecretStore) -> 
             .into_iter()
             .filter(|p| !connected.iter().any(|c| c.peer_id == p.peer_id))
             .map(|p| PeerSummary {
+                can_wake: can_wake(p.peer_id),
                 peer_id: p.peer_id,
                 display_name: p.display_name,
                 connected: false,
             }),
     );
     peers
+}
+
+/// Asks a paired PC to wake up. Returns what to tell the user.
+async fn wake_peer(state: &SharedState, peer: PeerId) -> Result<String, String> {
+    let (adapters, own) = {
+        let guard = state.lock().expect("ipc snapshot mutex");
+        let own: Vec<Ipv4Addr> = guard
+            .local_addresses
+            .iter()
+            .filter_map(|address| address.parse().ok())
+            .collect();
+        (guard.peers.wake_adapters(peer).to_vec(), own)
+    };
+    if adapters.is_empty() {
+        return Err("Connect to that PC once with this version first.".into());
+    }
+    // A sleeping adapter can miss one.
+    for _ in 0..3 {
+        kvm_discovery::wake::wake(&adapters, &own)
+            .map_err(|err| format!("Could not send the wake signal: {err}"))?;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    Ok(if adapters.iter().any(|a| a.ready) {
+        "Wake signal sent. The PC may need a minute.".into()
+    } else {
+        "Wake signal sent, but that PC was last seen without a network adapter that may wake it. \
+         It needs a cable, and \"Allow this device to wake the computer\" in Device Manager."
+            .into()
+    })
 }
 
 /// Sends a change of the settings to every session, and returns the settings after it.
@@ -1381,11 +1416,10 @@ async fn tell_sessions(
 fn build_setup_state(state: &IpcSnapshotState, store: &dyn SecretStore) -> SetupStateSnapshot {
     let paired_peers = collect_peer_summaries(state, store);
     let connected_peers = state.connected_peers();
-    let connected_peer = connected_peers.first().map(|p| PeerSummary {
-        peer_id: p.peer_id,
-        display_name: p.display_name.clone(),
-        connected: true,
-    });
+    let connected_peer = connected_peers.first();
+    let connected_peer = connected_peer
+        .and_then(|c| paired_peers.iter().find(|p| p.peer_id == c.peer_id))
+        .cloned();
     let connection_status = match connected_peers.as_slice() {
         [] => state.connection_status.clone(),
         [only] if state.config.p2p_active => {
@@ -2395,6 +2429,7 @@ fn spawn_local_ipc_server(
                                             let mut guard =
                                                 state_ref.lock().expect("ipc snapshot mutex");
                                             guard.peers.forget(peer_id);
+                                            guard.peers.set_wake_adapters(peer_id, Vec::new());
                                             IpcResponse::Ok {
                                                 message: format!(
                                                     "unpaired peer {}",
@@ -2409,6 +2444,13 @@ fn spawn_local_ipc_server(
                                         Err(e) => IpcResponse::Error(format!("unpair failed: {e}")),
                                     };
                                     persist_state_prefs(&state_ref);
+                                    let _ = conn.send(&resp).await;
+                                }
+                                Ok(IpcRequest::WakePeer { peer_id }) => {
+                                    let resp = match wake_peer(&state_ref, peer_id).await {
+                                        Ok(message) => IpcResponse::Ok { message },
+                                        Err(err) => IpcResponse::Error(err),
+                                    };
                                     let _ = conn.send(&resp).await;
                                 }
                                 Ok(IpcRequest::GetIcon { hash }) => {
@@ -5178,6 +5220,7 @@ async fn run_active_session(
     persist_state_prefs(&app.state);
 
     let session = Arc::new(session);
+    let for_wake = Arc::clone(&session);
     // File copy messages come from worker threads and are sent from the session loop.
     let (file_out_tx, file_out_rx) = flume::unbounded::<ControlMessage>();
     let file_link = file_links.connect(remote_peer_id, file_out_tx);
@@ -5245,6 +5288,10 @@ async fn run_active_session(
     }
 
     let _ = coordinator.send_control_message(direct_link_sync(&local_p2p_cap));
+    tokio::task::spawn_blocking(move || {
+        let adapters = kvm_discovery::wake::own_adapters();
+        let _ = for_wake.send_control(ControlMessage::WakeAdapters { adapters });
+    });
 
     for link in saved_links {
         coordinator.add_monitor_link(link);
@@ -5411,6 +5458,10 @@ async fn run_active_session(
             }
             Ok(p2p_msg) = p2p_ev_rx.recv_async() => {
                 match p2p_msg {
+                    ControlMessage::WakeAdapters { adapters } => {
+                        app.lock().peers.set_wake_adapters(remote_peer_id, adapters);
+                        persist_state_prefs(&app.state);
+                    }
                     ControlMessage::DirectLinkCapabilitySync {
                         supported,
                         adapter_name,
@@ -6804,6 +6855,15 @@ mod tests {
         assert_eq!(status.connection_status, "Connected to B, C");
         assert_eq!(status.connected_peer.map(|p| p.peer_id), Some(b.id()));
         assert_eq!(status.links.len(), 4, "there and back for both");
+
+        // Both told how to wake them.
+        let own = kvm_discovery::wake::own_adapters();
+        for pc in [&b, &c] {
+            a.until(|a| a.app.lock().peers.wake_adapters(pc.id()) == own)
+                .await;
+        }
+        let nobody = PeerId::from_bytes([7; 32]);
+        assert!(wake_peer(&a.app.state, nobody).await.is_err());
 
         // A setting reaches every session.
         tell_sessions(&a.app.state, |reply| DaemonCommand::SetCursorLocked {

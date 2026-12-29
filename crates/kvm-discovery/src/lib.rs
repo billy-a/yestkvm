@@ -1,5 +1,6 @@
 pub mod identity;
 pub mod mdns;
+pub mod wake;
 
 #[cfg(target_os = "windows")]
 pub mod windows_cred;

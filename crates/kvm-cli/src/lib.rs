@@ -20,6 +20,7 @@ pub fn is_cli_subcommand(arg: &str) -> bool {
             | "connect"
             | "disconnect"
             | "unpair"
+            | "wake"
             | "p2p"
             | "stream"
             | "drivers"
@@ -54,6 +55,7 @@ pub fn print_help() {
     println!("    connect <ip[:port]> Initiate Noise pairing/connection via running daemon");
     println!("    disconnect [PC]     Disconnect from one PC, by name or hex-id, or from all");
     println!("    unpair <hex-id>     Remove a pinned peer from OS keystore");
+    println!("    wake <PC>           Wake a paired PC over the network, by name or hex-id");
     println!("    p2p <scan|on|off>   Scan or toggle Direct Wi-Fi P2P (\"net-merge\") transport");
     println!(
         "    drivers [...]       List, install or uninstall drivers (microphone, gamepad, monitor)"
@@ -415,6 +417,45 @@ where
                 Err(msg) => {
                     println!("daemon: offline ({msg})");
                     0
+                }
+            }
+        }
+        Some("wake") => {
+            let Some(wanted) = args.next() else {
+                eprintln!("Usage: yestkvm wake <PC>");
+                return 2;
+            };
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("build CLI runtime");
+            let answer = rt.block_on(async {
+                let peers = match query_daemon(IpcRequest::ListPeers).await? {
+                    IpcResponse::Peers(peers) => peers,
+                    other => return Err(format!("unexpected answer: {other:?}")),
+                };
+                let found = peers.iter().find(|p| {
+                    p.display_name.eq_ignore_ascii_case(&wanted)
+                        || p.peer_id.short_hex() == wanted
+                        || p.peer_id.to_string() == wanted
+                });
+                let peer_id = found
+                    .ok_or_else(|| format!("No paired PC is called {wanted}."))?
+                    .peer_id;
+                match query_daemon(IpcRequest::WakePeer { peer_id }).await? {
+                    IpcResponse::Ok { message } => Ok(message),
+                    IpcResponse::Error(err) => Err(err),
+                    other => Err(format!("unexpected answer: {other:?}")),
+                }
+            });
+            match answer {
+                Ok(message) => {
+                    println!("{message}");
+                    0
+                }
+                Err(err) => {
+                    eprintln!("{err}");
+                    1
                 }
             }
         }

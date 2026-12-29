@@ -5,7 +5,8 @@ What Yest KVM 1.0 can't do, or only does under conditions. [Feature status](FEAT
 ## Windows itself
 
 - Ctrl+Alt+Del, the lock screen and administrator (UAC) prompts can't be controlled from the other PC. The mouse comes back when one shows up. Use that PC's own keyboard, then cross over again.
-- A PC that is asleep can't be reached. Settings > Keep the other PCs awake prevents that while you use one of them. It doesn't stop a screen saver.
+- A PC that is asleep can't be reached until you wake it. Settings > Keep the other PCs awake prevents that while you use one of them. It doesn't stop a screen saver.
+- Wake works for a PC on a cable whose network adapter may wake it (Device Manager > the adapter > Power Management). Waking one that is shut down depends on its BIOS or UEFI settings, and Fast Startup often prevents it. Yest KVM can only connect once someone has signed in there and it is running.
 - Windows of programs that run as administrator, such as Task Manager, ignore the other PC's mouse and keyboard until you turn on Settings > Run as administrator on the PC where they run.
 - Windows 10 and 11, 64-bit Intel and AMD only. On the N editions, install Microsoft's Media Feature Pack first.
 - There is no macOS or Linux version.

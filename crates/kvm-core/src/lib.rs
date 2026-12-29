@@ -26,6 +26,14 @@ pub struct DeviceDrivers {
     pub gamepad: bool,
 }
 
+/// A network adapter that can start its PC when another one asks.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct WakeAdapter {
+    pub address: [u8; 6],
+    /// It has a network, and Windows allows it to wake the PC.
+    pub ready: bool,
+}
+
 /// Why the mouse and keyboard can't go to a connected PC right now.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum PeerProblem {

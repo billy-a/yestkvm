@@ -1,6 +1,6 @@
 use kvm_core::{
     DeviceDrivers, MonitorLink, MonitorRect, PadState, PeerId, ScreenEdge, StreamCursor,
-    StreamInputEvent, StreamSpawnMode, StreamTarget, WindowId, WindowInfo,
+    StreamInputEvent, StreamSpawnMode, StreamTarget, WakeAdapter, WindowId, WindowInfo,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -358,6 +358,10 @@ pub enum ControlMessage {
     /// Someone uses the sender and wants the receiver to stay awake too. Sent about twice a
     /// minute.
     StayAwake,
+    /// How the receiver can wake the sender later. Sent once per session.
+    WakeAdapters {
+        adapters: Vec<WakeAdapter>,
+    },
 }
 
 impl ControlMessage {
@@ -408,7 +412,8 @@ impl ControlMessage {
             | Self::GamepadError { .. }
             | Self::DriverStatus { .. }
             | Self::FileError { .. }
-            | Self::StayAwake => ControlPriority::Normal,
+            | Self::StayAwake
+            | Self::WakeAdapters { .. } => ControlPriority::Normal,
             Self::IconChunk { .. }
             | Self::ClipboardOffer { .. }
             | Self::ClipboardChunk { .. }

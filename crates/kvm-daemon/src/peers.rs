@@ -1,6 +1,6 @@
 //! Which PCs to connect to, and at which edge each one is.
 
-use kvm_core::{PeerId, ScreenEdge};
+use kvm_core::{PeerId, ScreenEdge, WakeAdapter};
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -29,6 +29,8 @@ pub struct PeerBook {
     pub known: Vec<LastPeer>,
     #[serde(default)]
     edges: Vec<(PeerId, ScreenEdge)>,
+    #[serde(default)]
+    wake: Vec<(PeerId, Vec<WakeAdapter>)>,
 }
 
 impl PeerBook {
@@ -61,6 +63,20 @@ impl PeerBook {
     pub fn edge(&self, peer_id: PeerId) -> Option<ScreenEdge> {
         let (_, edge) = self.edges.iter().find(|(id, _)| *id == peer_id)?;
         Some(*edge)
+    }
+
+    /// How to wake a paired PC. Nothing for one that never said it.
+    pub fn wake_adapters(&self, peer_id: PeerId) -> &[WakeAdapter] {
+        let found = self.wake.iter().find(|(id, _)| *id == peer_id);
+        found.map_or(&[], |(_, adapters)| adapters)
+    }
+
+    pub fn set_wake_adapters(&mut self, peer_id: PeerId, mut adapters: Vec<WakeAdapter>) {
+        adapters.truncate(8);
+        self.wake.retain(|(id, _)| *id != peer_id);
+        if !adapters.is_empty() {
+            self.wake.push((peer_id, adapters));
+        }
     }
 
     pub fn set_edge(&mut self, peer_id: PeerId, edge: ScreenEdge) {
@@ -115,6 +131,33 @@ mod tests {
         assert_eq!(book.edge(HIGH), Some(ScreenEdge::Left));
         assert_eq!(free_edge(&[ScreenEdge::Right]), Some(ScreenEdge::Left));
         assert_eq!(free_edge(&EDGES), None);
+    }
+
+    #[test]
+    fn a_pc_can_be_woken_until_it_is_unpaired() {
+        let adapter = WakeAdapter {
+            address: [2, 0, 0, 0, 0, 1],
+            ready: true,
+        };
+        let mut book = PeerBook::default();
+        book.set_wake_adapters(LOW, vec![adapter; 100]);
+        book.set_wake_adapters(HIGH, vec![adapter]);
+        assert_eq!(
+            book.wake_adapters(LOW).len(),
+            8,
+            "a peer can't fill the settings file"
+        );
+        book.forget(HIGH);
+        assert_eq!(
+            book.wake_adapters(HIGH),
+            [adapter],
+            "a disconnect does not matter"
+        );
+        book.set_wake_adapters(HIGH, Vec::new());
+        assert_eq!(book.wake_adapters(HIGH), []);
+
+        let text = serde_json::to_string(&book).unwrap();
+        assert_eq!(serde_json::from_str::<PeerBook>(&text).unwrap(), book);
     }
 
     #[test]

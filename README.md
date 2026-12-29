@@ -74,6 +74,7 @@ yestkvm disconnect
 yestkvm clipboard on
 yestkvm set             # list the options you can change, such as shortcuts and sound
 yestkvm windows code    # search open windows for "code"
+yestkvm wake OFFICE     # wake a paired PC over the network
 yestkvm unpair <peer-hex-prefix>
 
 # Without the settings window

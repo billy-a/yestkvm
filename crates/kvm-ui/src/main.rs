@@ -65,6 +65,8 @@ enum UiCommand {
         approve: bool,
     },
     UnpairPeer(String),
+    /// Short id of the PC.
+    WakePeer(String),
     /// Edge for a connected PC, given by its short id.
     SetQuickEdge(String, ScreenEdge),
     FocusWindow {
@@ -285,6 +287,20 @@ fn render_filtered_peer_lists(
         .collect();
     s.set_discovered_peers(ModelRc::from(Rc::new(VecModel::from(discovered))));
 
+    let sleeping: Vec<SleepingPeerRow> = paired_src
+        .iter()
+        .filter(|p| !p.connected && !discovered_src.iter().any(|d| d.peer_id == p.peer_id))
+        .filter(|p| matches_device_filter(filter, &[&p.display_name]))
+        .filter_map(|p| {
+            Some(SleepingPeerRow {
+                name: p.display_name.as_str().into(),
+                peer_hex: p.peer_id.short_hex().into(),
+                detail: wake_detail(p.can_wake?).into(),
+            })
+        })
+        .collect();
+    s.set_sleeping_peers(ModelRc::from(Rc::new(VecModel::from(sleeping))));
+
     let paired: Vec<PairedPeerRow> = paired_src
         .iter()
         .filter(|p| {
@@ -311,6 +327,14 @@ fn edge_label(edge: ScreenEdge) -> &'static str {
         ScreenEdge::Right => "Right",
         ScreenEdge::Top => "Top",
         ScreenEdge::Bottom => "Bottom",
+    }
+}
+
+fn wake_detail(ready: bool) -> &'static str {
+    if ready {
+        "Not connected. Asleep, off, or Yest KVM is not running"
+    } else {
+        "Not connected. Its network adapter was not set to wake it, or had no cable"
     }
 }
 
@@ -1268,6 +1292,13 @@ fn connected_peer(cache: &Mutex<UiCache>, short_id: &str) -> Option<PeerId> {
     Some(peer.peer_id)
 }
 
+fn paired_peer(cache: &Mutex<UiCache>, id: &str) -> Option<PeerId> {
+    let guard = cache.lock().expect("ui cache mutex");
+    let peers = &guard.latest_setup.as_ref()?.paired_peers;
+    let is_it = |p: &&PeerSummary| p.peer_id.short_hex() == id || p.peer_id.to_string() == id;
+    Some(peers.iter().find(is_it)?.peer_id)
+}
+
 /// Apps to list for streaming: those on this PC, then those on the connected PC.
 fn streamable_windows(
     local_peer: PeerId,
@@ -1815,19 +1846,24 @@ async fn send_ipc_command(
                 }
             }
         }
-        UiCommand::UnpairPeer(prefix) => {
-            let full_id = {
-                let guard = cache.lock().expect("ui cache mutex");
-                guard.latest_setup.as_ref().and_then(|snap| {
-                    snap.paired_peers
-                        .iter()
-                        .find(|p| {
-                            p.peer_id.short_hex() == prefix || p.peer_id.to_string() == prefix
-                        })
-                        .map(|p| p.peer_id)
-                })
+        UiCommand::WakePeer(short_id) => {
+            let Some(peer_id) = paired_peer(cache, &short_id) else {
+                return;
             };
-            let Some(peer_id) = full_id else {
+            if let Ok(mut client) = IpcClient::connect(DEFAULT_IPC_ENDPOINT).await {
+                match client.request(&IpcRequest::WakePeer { peer_id }).await {
+                    Ok(IpcResponse::Ok { message }) => {
+                        set_settings_banner(weak_settings, cache, message, false);
+                    }
+                    Ok(IpcResponse::Error(err)) => {
+                        set_settings_banner(weak_settings, cache, err, true);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        UiCommand::UnpairPeer(prefix) => {
+            let Some(peer_id) = paired_peer(cache, &prefix) else {
                 set_settings_banner(
                     weak_settings,
                     cache,
@@ -2851,6 +2887,13 @@ fn main() {
         }
     });
 
+    settings.on_wake_peer({
+        let tx = cmd_tx.clone();
+        move |peer_hex| {
+            let _ = tx.send(UiCommand::WakePeer(peer_hex.to_string()));
+        }
+    });
+
     settings.on_set_quick_edge({
         let tx = cmd_tx.clone();
         move |short_id, edge_name| {
@@ -3368,6 +3411,13 @@ mod tests {
                 endpoint: "192.168.1.20:24800".into(),
             },
         ]))));
+        let sleeping = |name: &str, ready| SleepingPeerRow {
+            name: name.into(),
+            peer_hex: "3f9a01c2".into(),
+            detail: wake_detail(ready).into(),
+        };
+        let asleep = vec![sleeping("SERVER", true), sleeping("NOTEBOOK", false)];
+        ui.set_sleeping_peers(ModelRc::from(Rc::new(VecModel::from(asleep))));
         show(Vec::new(), "connections-none");
         show(vec![row("DESKTOP", "Right", true)], "connections-one");
         show(
