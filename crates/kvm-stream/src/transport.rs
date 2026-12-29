@@ -1,9 +1,11 @@
 use crate::EncodedVideoFrame;
+use crate::rate::LinkUse;
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
 use std::collections::VecDeque;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -57,6 +59,27 @@ pub fn decode_video_preamble(buf: &[u8; VIDEO_PREAMBLE_LEN]) -> Option<(u64, [u8
 /// Best-effort low-latency TCP socket tuning for video frames.
 pub fn tune_video_tcp_stream(stream: &TcpStream) {
     let _ = stream.set_nodelay(true);
+}
+
+/// Limits how much video Windows may queue for the network.
+pub fn limit_send_buffer(stream: &TcpStream, bytes: u32) {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::io::AsRawSocket;
+        use windows::Win32::Networking::WinSock::{SO_SNDBUF, SOCKET, SOL_SOCKET, setsockopt};
+        let size = (bytes as i32).to_ne_bytes();
+        // SAFETY: Sets an integer option of an open socket.
+        unsafe {
+            setsockopt(
+                SOCKET(stream.as_raw_socket() as usize),
+                SOL_SOCKET,
+                SO_SNDBUF,
+                Some(&size),
+            );
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = (stream, bytes);
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -190,13 +213,37 @@ pub async fn write_encrypted_video_frame(
     cipher: &VideoFrameCipher,
     frame: &EncodedVideoFrame,
 ) -> Result<(), StreamTransportError> {
+    stream.write_all(&wire_frame(cipher, frame)?).await?;
+    Ok(())
+}
+
+fn wire_frame(
+    cipher: &VideoFrameCipher,
+    frame: &EncodedVideoFrame,
+) -> Result<Vec<u8>, StreamTransportError> {
     let encoded = cipher.encrypt_frame(frame)?;
     if encoded.len() > MAX_VIDEO_FRAME_BYTES {
         return Err(StreamTransportError::FrameTooLarge(encoded.len()));
     }
-    let len_bytes = (encoded.len() as u32).to_be_bytes();
-    stream.write_all(&len_bytes).await?;
-    stream.write_all(&encoded).await?;
+    let mut wire = Vec::with_capacity(4 + encoded.len());
+    wire.extend_from_slice(&(encoded.len() as u32).to_be_bytes());
+    wire.extend_from_slice(&encoded);
+    Ok(wire)
+}
+
+/// Like [`write_encrypted_video_frame`], and tells `slot` how the network takes it.
+pub(crate) async fn write_from_slot(
+    stream: &mut (impl AsyncWriteExt + Unpin),
+    cipher: &VideoFrameCipher,
+    frame: &EncodedVideoFrame,
+    slot: &LatestFrameSlot,
+) -> Result<(), StreamTransportError> {
+    let wire = wire_frame(cipher, frame)?;
+    let mut pieces = wire.chunks(16 * 1024).peekable();
+    while let Some(piece) = pieces.next() {
+        stream.write_all(piece).await?;
+        slot.written(piece.len(), pieces.peek().is_none());
+    }
     Ok(())
 }
 
@@ -220,12 +267,24 @@ pub async fn read_encrypted_video_frame(
     cipher.decrypt_frame(&wire).map(Some)
 }
 
-/// Bounded depth-1 latest-frame slot so congested links drop stale frames cleanly rather than
-/// buffering seconds of video lag. When an intermediate P-frame is dropped, callers trigger IDR.
-pub struct LatestFrameSlot {
-    queue: Mutex<VecDeque<EncodedVideoFrame>>,
+/// Frames an encoder may hand over at once. Hardware ones work on more than one at a time.
+const MOST_WAITING: usize = 4;
+
+#[derive(Default)]
+struct Queue {
+    video: VecDeque<EncodedVideoFrame>,
     /// One lossless frame, sent only when no video frame is waiting.
-    lossless: Mutex<Option<EncodedVideoFrame>>,
+    lossless: Option<EncodedVideoFrame>,
+    /// Since when the sender waits for the network to take something.
+    writing: Option<Instant>,
+    used: LinkUse,
+}
+
+/// Hands frames from the encoder to the sender. The encoder asks [`Self::ready`] before it encodes,
+/// so on a slow network frames are left out before they are encoded. Later ones build on every
+/// encoded frame, so leaving one of those out would take a whole new picture.
+pub struct LatestFrameSlot {
+    queue: Mutex<Queue>,
     notify: Notify,
     closed: AtomicBool,
 }
@@ -233,44 +292,54 @@ pub struct LatestFrameSlot {
 impl LatestFrameSlot {
     pub fn new() -> Self {
         Self {
-            queue: Mutex::new(VecDeque::with_capacity(2)),
-            lossless: Mutex::new(None),
+            queue: Mutex::new(Queue::default()),
             notify: Notify::new(),
             closed: AtomicBool::new(false),
         }
     }
 
-    /// Pushes `frame`, evicting an unconsumed older frame if present (`true` if a frame was dropped).
-    /// The tiles a dropped frame changed move on to `frame`, so the viewer still hears of them.
+    fn queue(&self) -> std::sync::MutexGuard<'_, Queue> {
+        self.queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Whether everything before was handed to the network, so a frame encoded now leaves at once.
+    pub fn ready(&self) -> bool {
+        let queue = self.queue();
+        queue.video.is_empty() && queue.writing.is_none()
+    }
+
+    /// Queues `frame`. When far too many wait, they are dropped and it returns `true`: the next
+    /// frame has to be a whole picture. The tiles they changed move on to `frame`.
     pub fn push(&self, mut frame: EncodedVideoFrame) -> bool {
-        let mut dropped = false;
-        if let Ok(mut guard) = self.queue.lock() {
-            for old in guard.drain(..) {
+        let mut queue = self.queue();
+        let dropped = queue.video.len() >= MOST_WAITING;
+        if dropped {
+            for old in queue.video.drain(..) {
                 crate::refine::merge_stamps(&mut frame.changed, &old.changed);
-                dropped = true;
             }
-            guard.push_back(frame);
         }
+        queue.video.push_back(frame);
+        drop(queue);
         self.notify.notify_one();
         dropped
     }
 
     /// Queues a lossless frame unless one is still waiting, in which case it is handed back.
     pub fn push_lossless(&self, frame: EncodedVideoFrame) -> Result<(), EncodedVideoFrame> {
-        let Ok(mut guard) = self.lossless.lock() else {
-            return Err(frame);
-        };
-        if guard.is_some() {
+        let mut queue = self.queue();
+        if queue.lossless.is_some() {
             return Err(frame);
         }
-        *guard = Some(frame);
-        drop(guard);
+        queue.lossless = Some(frame);
+        drop(queue);
         self.notify.notify_one();
         Ok(())
     }
 
     pub fn lossless_waiting(&self) -> bool {
-        self.lossless.lock().map_or(true, |g| g.is_some())
+        self.queue().lossless.is_some()
     }
 
     pub fn is_closed(&self) -> bool {
@@ -283,24 +352,46 @@ impl LatestFrameSlot {
         self.notify.notify_waiters();
     }
 
-    /// Waits for the next latest frame (`None` once closed and empty).
+    /// Waits for the next frame (`None` once closed and empty). It counts as being written until
+    /// [`Self::written`].
     pub async fn pop_async(&self) -> Option<EncodedVideoFrame> {
         loop {
-            if let Ok(mut guard) = self.queue.lock()
-                && let Some(frame) = guard.pop_front()
             {
-                return Some(frame);
-            }
-            if let Ok(mut guard) = self.lossless.lock()
-                && let Some(frame) = guard.take()
-            {
-                return Some(frame);
+                let mut queue = self.queue();
+                if let Some(frame) = queue.video.pop_front().or_else(|| queue.lossless.take()) {
+                    queue.writing = Some(Instant::now());
+                    return Some(frame);
+                }
             }
             if self.closed.load(Ordering::Acquire) {
                 return None;
             }
             self.notify.notified().await;
         }
+    }
+
+    /// The network took `bytes` of the frame. `done` with the last of them.
+    pub fn written(&self, bytes: usize, done: bool) {
+        let mut queue = self.queue();
+        let now = Instant::now();
+        queue.used.bytes += bytes as u64;
+        if let Some(since) = queue.writing.replace(now) {
+            queue.used.waited += now - since;
+        }
+        if done {
+            queue.writing = None;
+        }
+    }
+
+    /// What was sent since the last call, with the write that is still going on.
+    pub fn take_use(&self) -> LinkUse {
+        let mut queue = self.queue();
+        let now = Instant::now();
+        if let Some(since) = queue.writing {
+            queue.used.waited += now - since;
+            queue.writing = Some(now);
+        }
+        std::mem::take(&mut queue.used)
     }
 }
 
@@ -345,8 +436,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn latest_frame_slot_drops_stale_frame_without_blocking() {
+    async fn frames_wait_for_the_network_and_only_a_heap_of_them_is_dropped() {
         let slot = LatestFrameSlot::new();
+        assert!(slot.ready());
         let f1 = EncodedVideoFrame {
             seq: 1,
             pts_us: 10,
@@ -368,14 +460,29 @@ mod tests {
             }],
             ..f1.clone()
         };
-        assert!(!slot.push(f1));
+        // Both outputs of an encoder that works on two frames are sent.
+        assert!(!slot.push(f1.clone()));
+        assert!(!slot.push(f2.clone()));
+        assert_eq!(slot.pop_async().await.unwrap().seq, 1);
+        assert_eq!(slot.pop_async().await.unwrap().seq, 2);
+        assert!(!slot.ready(), "the second one is still being written");
+        slot.written(10, false);
+        assert!(!slot.ready());
+        slot.written(5, true);
+        assert!(slot.ready());
+        assert_eq!(slot.take_use().bytes, 15);
+        assert_eq!(slot.take_use(), LinkUse::default());
+
+        for _ in 0..MOST_WAITING {
+            assert!(!slot.push(f1.clone()));
+        }
         assert!(slot.push(f2));
         let popped = slot.pop_async().await.unwrap();
         assert_eq!(popped.seq, 2);
         assert_eq!(
             popped.changed.len(),
             2,
-            "the dropped frame's tiles carry over"
+            "the dropped frames' tiles carry over"
         );
     }
 

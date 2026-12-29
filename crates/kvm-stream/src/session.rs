@@ -12,8 +12,11 @@ use tokio::net::TcpStream;
 #[cfg(target_os = "windows")]
 use crate::{
     DisplayOutputInfo, EncodedVideoFrame, FRAME_FLAG_KEYFRAME, StreamCodec, VideoFrameCipher,
-    align_and_clamp_dimensions, read_encrypted_video_frame, tune_video_tcp_stream,
-    write_encrypted_video_frame,
+    align_and_clamp_dimensions,
+    rate::{RateControl, send_buffer_bytes},
+    read_encrypted_video_frame,
+    transport::{limit_send_buffer, write_from_slot},
+    tune_video_tcp_stream,
 };
 #[cfg(target_os = "windows")]
 use std::time::{Duration, Instant};
@@ -174,17 +177,23 @@ impl WindowStreamSenderHandle {
 
             let stop_net = Arc::clone(&stop);
             let slot_net = Arc::clone(&slot);
+            let bitrate_net = Arc::clone(&bitrate_shared);
             let ended_net = on_ended;
             let net_task = tokio::spawn(async move {
                 let cipher = VideoFrameCipher::new(&stream_key, stream_id, 1);
                 let mut stream = tcp_stream;
                 let mut reason = "stream finished".to_string();
+                let mut buffer = 0;
                 while !stop_net.load(Ordering::Acquire) {
                     let Some(frame) = slot_net.pop_async().await else {
                         break;
                     };
-                    if let Err(err) =
-                        write_encrypted_video_frame(&mut stream, &cipher, &frame).await
+                    let wanted = send_buffer_bytes(bitrate_net.load(Ordering::Acquire));
+                    if wanted != buffer {
+                        buffer = wanted;
+                        limit_send_buffer(&stream, buffer);
+                    }
+                    if let Err(err) = write_from_slot(&mut stream, &cipher, &frame, &slot_net).await
                     {
                         reason = format!("video transport closed: {err}");
                         break;
@@ -279,6 +288,14 @@ struct LiveQuality {
 #[cfg(target_os = "windows")]
 const LOOK_BUDGET: Duration = Duration::from_millis(6);
 
+/// The most time between two frames as far as the encoder knows.
+#[cfg(target_os = "windows")]
+const LONGEST_STEP: Duration = Duration::from_millis(33);
+
+/// How often to look whether the network is ready for a picture that waits.
+#[cfg(target_os = "windows")]
+const HELD_BACK_POLL: Duration = Duration::from_millis(2);
+
 #[cfg(target_os = "windows")]
 #[allow(clippy::too_many_arguments)]
 fn run_windows_capture_encode_loop(
@@ -334,7 +351,7 @@ fn run_windows_capture_encode_loop(
     }
     let _ = init_tx.send(Ok(()));
 
-    let (mut max_dims, mut target_fps, mut bitrate_kbps) = (max_dims, target_fps, bitrate_kbps);
+    let (mut max_dims, mut target_fps) = (max_dims, target_fps);
     let frame_interval = |fps: u32| Duration::from_micros(1_000_000 / u64::from(fps.max(1)));
     let mut interval = frame_interval(target_fps);
     let (mut enc_w, mut enc_h) = (enc_w, enc_h);
@@ -344,7 +361,11 @@ fn run_windows_capture_encode_loop(
     let mut fps_window_start = Instant::now();
     let mut fps_frames = 0u32;
     let mut last_frame = None;
+    // A newer picture than the last one sent is waiting for the network.
+    let mut held_back = false;
+    let mut rate = RateControl::new(bitrate_kbps, Instant::now());
     let mut last_encode_at = Instant::now();
+    let (mut encoder_time, mut last_encoded) = (Duration::ZERO, Instant::now());
     let mut frames_encoded = 0u64;
     // Lossless refinement: still tiles are read back and sent as PNG next to the video.
     let mut tracker: Option<crate::refine::TileTracker> = None;
@@ -357,8 +378,9 @@ fn run_windows_capture_encode_loop(
 
     while !stop.load(Ordering::Acquire) {
         let iter_start = Instant::now();
-        let acquired = cap.wait_and_acquire_frame(interval)?;
-        let fresh = acquired.is_some();
+        let wait = if held_back { HELD_BACK_POLL } else { interval };
+        let acquired = cap.wait_and_acquire_frame(wait)?;
+        let fresh = acquired.is_some() || held_back;
         let (bgra_tex, src_w, src_h) = if let Some(frame) = acquired {
             last_frame = Some(frame.clone());
             frame
@@ -368,7 +390,8 @@ fn run_windows_capture_encode_loop(
             }
             // Keep static windows responsive on connect (prime decoder DPB + low-rate keepalive).
             let should_repeat = last_frame.is_some()
-                && ((frames_encoded < 4 && last_encode_at.elapsed() >= interval)
+                && (held_back
+                    || (frames_encoded < 4 && last_encode_at.elapsed() >= interval)
                     || last_encode_at.elapsed() >= Duration::from_millis(250));
             if should_repeat && let Some(prev) = last_frame.clone() {
                 prev
@@ -376,13 +399,27 @@ fn run_windows_capture_encode_loop(
                 continue;
             }
         };
-        last_encode_at = Instant::now();
+
+        let now = Instant::now();
+        if rate.due(now)
+            && let Some(kbps) = rate.update(now, slot.take_use())
+        {
+            tracing::debug!(kbps, "bitrate follows the network");
+            encoder.set_bitrate(kbps);
+            live.bitrate_kbps.store(kbps, Ordering::Release);
+        }
+        if !slot.ready() {
+            held_back |= fresh;
+            continue;
+        }
+        held_back = false;
+        last_encode_at = now;
 
         let changed = live.next.lock().ok().and_then(|mut next| next.take());
         if let Some(quality) = changed {
             max_dims = quality.max_dimensions();
             target_fps = u32::from(quality.max_fps());
-            bitrate_kbps = quality.bitrate_kbps();
+            rate.set_most(quality.bitrate_kbps());
             interval = frame_interval(target_fps);
             (enc_w, enc_h) = align_and_clamp_dimensions(src_w, src_h, max_dims.0, max_dims.1);
             resize_pending = None;
@@ -390,12 +427,12 @@ fn run_windows_capture_encode_loop(
                 enc_w,
                 enc_h,
                 target_fps,
-                bitrate_kbps,
+                rate.kbps(),
                 d3d_mgr.as_ref(),
                 true,
             )?;
             encoder.force_keyframe();
-            live.bitrate_kbps.store(bitrate_kbps, Ordering::Release);
+            live.bitrate_kbps.store(rate.kbps(), Ordering::Release);
             stats.width.store(enc_w, Ordering::Release);
             stats.height.store(enc_h, Ordering::Release);
             tracing::info!(%quality, enc_w, enc_h, "stream quality changed");
@@ -417,7 +454,7 @@ fn run_windows_capture_encode_loop(
                         enc_w,
                         enc_h,
                         target_fps,
-                        bitrate_kbps,
+                        rate.kbps(),
                         d3d_mgr.as_ref(),
                         true,
                     )?;
@@ -498,13 +535,19 @@ fn run_windows_capture_encode_loop(
             encoder.force_keyframe();
         }
         let elapsed_us = start.elapsed().as_micros() as u64;
-        let pts_hns = (elapsed_us as i64).saturating_mul(10);
+        // Encoders give a frame as many bytes as fit in the time since the last one. After a pause
+        // that is a huge frame, which on a slow network makes the next pause just as long.
+        encoder_time += now
+            .duration_since(last_encoded)
+            .clamp(interval / 2, LONGEST_STEP.max(interval));
+        last_encoded = now;
+        let pts_hns = (encoder_time.as_micros() as i64).saturating_mul(10);
 
         let packets = match encoder.encode(Some(&nv12_tex), nv12_cpu.as_deref(), pts_hns) {
             Ok(p) => p,
             Err(err) if encoder.is_hardware() => {
                 tracing::warn!(%err, "Hardware H.264 encode error; failing over to built-in SW MFT");
-                encoder = MfH264Encoder::new(enc_w, enc_h, target_fps, bitrate_kbps, None, false)?;
+                encoder = MfH264Encoder::new(enc_w, enc_h, target_fps, rate.kbps(), None, false)?;
                 encoder.force_keyframe();
                 if let Ok(mut g) = stats.codec_name.lock() {
                     *g = "H.264 SW (fallback)".to_string();
@@ -544,6 +587,7 @@ fn run_windows_capture_encode_loop(
                 refiner.submit(crate::refine::TileJob {
                     width: enc_w,
                     height: enc_h,
+                    frame_budget: crate::refine::frame_budget(rate.kbps()),
                     tiles: due,
                 });
             }

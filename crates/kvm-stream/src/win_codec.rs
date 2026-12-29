@@ -3,6 +3,7 @@
 use crate::{StreamCapabilities, contains_annexb_idr, extract_annexb_sps_pps};
 use std::collections::VecDeque;
 use std::ptr::null_mut;
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{RECT, VARIANT_BOOL};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_RENDER_TARGET, D3D11_BIND_VIDEO_ENCODER, D3D11_BOX, D3D11_CPU_ACCESS_READ,
@@ -941,6 +942,13 @@ pub fn probe_local_stream_capabilities() -> StreamCapabilities {
     }
 }
 
+/// After this many frames in a row that came out late, the encoder is not waited for any more.
+const MOST_LATE_OUTPUTS: u32 = 8;
+
+fn bitrate_bps(kbps: u32) -> u32 {
+    kbps.saturating_mul(1000).max(500_000)
+}
+
 /// Media Foundation H.264 low-latency encoder wrapping both Hardware Async MFTs and Sync SW MFT.
 pub struct MfH264Encoder {
     _mf: MfGuard,
@@ -955,6 +963,10 @@ pub struct MfH264Encoder {
     fps: u32,
     frame_duration_hns: i64,
     need_input_credits: usize,
+    /// Frames that went in and are not out yet.
+    in_encoder: usize,
+    /// Frames in a row that were not out in time.
+    late_outputs: u32,
     cached_sps_pps: Option<Vec<u8>>,
     out_buf_size: u32,
     out_provides_samples: bool,
@@ -1025,14 +1037,16 @@ impl MfH264Encoder {
             d3d_aware = unsafe { a.GetUINT32(&MF_SA_D3D11_AWARE) }.unwrap_or(0) != 0;
         }
 
-        let bitrate_bps = bitrate_kbps.saturating_mul(1000).max(500_000);
+        let bitrate_bps = bitrate_bps(bitrate_kbps);
         let codec_api = transform.cast::<ICodecAPI>().ok();
         if let Some(ref api) = codec_api {
             let v_low = variant_bool(true);
             let v_rc = variant_u32(eAVEncCommonRateControlMode_CBR.0 as u32);
             let v_br = variant_u32(bitrate_bps);
             let v_b = variant_u32(0);
-            let v_gop = variant_u32(fps.saturating_mul(2).max(15));
+            // The connection loses nothing, so a picture never has to be sent whole again just in
+            // case. The viewer asks for one when it needs it.
+            let v_gop = variant_u32(fps.saturating_mul(600));
             // SAFETY: Low-latency & B-frame count must be set BEFORE media types on MF MFTs.
             unsafe {
                 let _ = api.SetValue(&CODECAPI_AVLowLatencyMode, &raw const v_low);
@@ -1122,6 +1136,8 @@ impl MfH264Encoder {
             fps: fps.max(1),
             frame_duration_hns: 10_000_000 / i64::from(fps.max(1)),
             need_input_credits: 0,
+            in_encoder: 0,
+            late_outputs: 0,
             cached_sps_pps: None,
             out_buf_size: stream_info.cbSize.max(512 * 1024),
             out_provides_samples,
@@ -1146,6 +1162,19 @@ impl MfH264Encoder {
             // SAFETY: Triggers immediate IDR on next encoded frame.
             unsafe {
                 let _ = api.SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &raw const v);
+            }
+        }
+    }
+
+    /// Changes the bitrate from the next frame on.
+    pub fn set_bitrate(&self, kbps: u32) {
+        if let Some(ref api) = self.codec_api {
+            let v = variant_u32(bitrate_bps(kbps));
+            // SAFETY: Sets an integer property of the encoder.
+            if let Err(err) =
+                unsafe { api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &raw const v) }
+            {
+                tracing::debug!(%err, encoder = %self.encoder_name, "bitrate not changed");
             }
         }
     }
@@ -1181,8 +1210,17 @@ impl MfH264Encoder {
             unsafe { self.transform.ProcessInput(0, &sample, 0) }
                 .map_err(|e| format!("Async MFT ProcessInput: {e}"))?;
 
-            // Drain any immediately available outputs (`NO_WAIT = 1`) or await output for low-latency.
-            for _ in 0..8 {
+            // Some encoders ask for the next frame before this one is out. Without waiting for it,
+            // the last change on the screen would only be sent together with the next one. Encoders
+            // that always keep a frame are not waited for.
+            let expected = self.in_encoder + 1;
+            let patience = if self.late_outputs < MOST_LATE_OUTPUTS {
+                Duration::from_secs(1) / self.fps.max(1)
+            } else {
+                Duration::ZERO
+            };
+            let give_up = Instant::now() + patience;
+            loop {
                 match unsafe { ev_gen.GetEvent(MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS(1)) } {
                     Ok(ev) => {
                         let ty = unsafe { ev.GetType() }.unwrap_or(0);
@@ -1194,24 +1232,17 @@ impl MfH264Encoder {
                             produced.push(au);
                         }
                     }
+                    Err(_) if produced.len() < expected && Instant::now() < give_up => {
+                        std::thread::sleep(Duration::from_micros(500));
+                    }
                     Err(_) => break,
                 }
             }
-            if produced.is_empty() {
-                for _ in 0..4 {
-                    let ev = unsafe { ev_gen.GetEvent(MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS(0)) }
-                        .map_err(|e| format!("Async MFT GetEvent wait output: {e}"))?;
-                    let ty = unsafe { ev.GetType() }.unwrap_or(0);
-                    if ty == METransformNeedInput.0 as u32 {
-                        self.need_input_credits += 1;
-                        break;
-                    } else if ty == METransformHaveOutput.0 as u32
-                        && let Some(au) = self.pull_one_output()?
-                    {
-                        produced.push(au);
-                        break;
-                    }
-                }
+            self.in_encoder = expected.saturating_sub(produced.len());
+            if self.in_encoder == 0 {
+                self.late_outputs = 0;
+            } else {
+                self.late_outputs = self.late_outputs.saturating_add(1);
             }
             return Ok(produced);
         }
@@ -1267,7 +1298,7 @@ impl MfH264Encoder {
             let _ = sample.SetSampleTime(pts_hns);
             let _ = sample.SetSampleDuration(self.frame_duration_hns);
         }
-        let _ = (self.width, self.height, self.fps);
+        let _ = (self.width, self.height);
         Ok(sample)
     }
 
@@ -1706,6 +1737,73 @@ mod tests {
             "expected encoded/decoded frames from MF H.264 loopback (enc='{}', aus={total_aus}, decoded={total_decoded})",
             enc.encoder_name()
         );
+    }
+
+    /// Shows what each encoder of this PC does with the settings the stream depends on.
+    #[test]
+    #[ignore = "prints a report about the encoders of this PC"]
+    fn encoder_report() {
+        let _mf = MfGuard::startup().unwrap();
+        let (w, h) = (1280u32, 720u32);
+        for (is_hw, activate) in enum_h264_encoder_activates(true) {
+            let name = friendly_name_from_activate(&activate);
+            let mut enc = match MfH264Encoder::init_one(
+                &activate,
+                is_hw,
+                name.clone(),
+                w,
+                h,
+                60,
+                std::env::var("KBPS").map_or(12_000, |v| v.parse().unwrap()),
+                None,
+            ) {
+                Ok(enc) => enc,
+                Err(err) => {
+                    eprintln!("{name}: {err}");
+                    continue;
+                }
+            };
+            let api = enc.codec_api.clone().unwrap();
+            let mut noise = 1u32;
+            let mut nv12 = vec![128u8; (w * h * 3 / 2) as usize];
+            let (mut sizes, mut keys, mut lag) = (Vec::new(), Vec::new(), Vec::new());
+            let started = std::time::Instant::now();
+            for i in 0..360i64 {
+                for (j, block) in nv12[..(w * h) as usize].chunks_mut(16).enumerate() {
+                    if (j + i as usize).is_multiple_of(5) {
+                        noise = noise.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                        block.fill((noise >> 24) as u8);
+                    }
+                }
+                if i == 180 {
+                    let v = variant_u32(3_000_000);
+                    let _ = unsafe { api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &raw const v) };
+                    if std::env::var_os("KEY").is_some() {
+                        enc.force_keyframe();
+                    }
+                }
+                let outs = enc.encode(None, Some(&nv12), i * 166_667).unwrap();
+                lag.push(outs.len());
+                for (au, key) in outs {
+                    sizes.push(au.len());
+                    if key {
+                        keys.push(i);
+                    }
+                }
+            }
+            let rate = |s: &[usize]| s.iter().sum::<usize>() * 8 * 60 / s.len().max(1) / 1000;
+            let half = sizes.len() / 2;
+            eprintln!(
+                "{name}: out {} of 360, first {:?}, kbps {} then {} (last second {}), biggest {:?}, keys {keys:?}, {} ms",
+                sizes.len(),
+                &lag[..6],
+                rate(&sizes[60..half]),
+                rate(&sizes[half..]),
+                rate(&sizes[sizes.len() - 60..]),
+                sizes.iter().max(),
+                started.elapsed().as_millis() / 360,
+            );
+        }
     }
 
     #[test]

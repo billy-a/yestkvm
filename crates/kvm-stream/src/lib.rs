@@ -1,8 +1,11 @@
 //! Hardware-accelerated per-window video streaming (`WGC + Media Foundation H.264 + DXGI`),
 //! encrypted dedicated TCP media transport (`ChaCha20-Poly1305`), and viewer input capture.
 
+mod rate;
 pub mod refine;
 pub mod session;
+#[cfg(all(test, target_os = "windows"))]
+mod slow_network_tests;
 pub mod transport;
 
 #[cfg(target_os = "windows")]

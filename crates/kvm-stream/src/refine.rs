@@ -17,8 +17,13 @@ use std::time::{Duration, Instant};
 pub const TILE: u32 = 128;
 /// How long a tile has to stay the same before its exact pixels are sent.
 pub const STILL_FOR: Duration = Duration::from_millis(150);
-/// Lossless frames are cut at about this size so video never waits long behind one.
-pub const LOSSLESS_FRAME_BUDGET: usize = 256 * 1024;
+/// Lossless frames are never cut larger than this, so video never waits long behind one.
+const LOSSLESS_FRAME_BUDGET: usize = 256 * 1024;
+
+/// PNG bytes per frame on a network that takes `kbps`: 50 ms of it, as video waits meanwhile.
+pub fn frame_budget(kbps: u32) -> usize {
+    (kbps as usize / 8 * 50).clamp(16 * 1024, LOSSLESS_FRAME_BUDGET)
+}
 /// Lossless frames number their own frames with this bit set, so they never share a nonce with
 /// video frames.
 pub const LOSSLESS_SEQ_BIT: u64 = 1 << 63;
@@ -420,6 +425,8 @@ pub struct TileJob {
     /// Size of the whole picture.
     pub width: u32,
     pub height: u32,
+    /// PNG bytes to put in one frame, see [`frame_budget`].
+    pub frame_budget: usize,
     pub tiles: Vec<(TileStamp, Vec<u8>)>,
 }
 
@@ -501,7 +508,7 @@ fn run_job(job: TileJob, slot: &LatestFrameSlot, stop: &AtomicBool, seq: &mut u6
             generation: stamp.generation,
             png,
         });
-        if batch_bytes >= LOSSLESS_FRAME_BUDGET {
+        if batch_bytes >= job.frame_budget {
             batch_bytes = 0;
             let tiles = std::mem::take(&mut batch);
             if !send_tiles(job.width, job.height, tiles, slot, stop, seq) {
