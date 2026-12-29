@@ -32,12 +32,17 @@ What it does:
 
 ### Changed
 - The installer adds one "Yest KVM" entry with an icon to the Start menu instead of two entries.
+- Streaming keeps up on a slow network. The bitrate you pick is the most it uses: it goes down when the network can't
+  take it and up again when it can, and old frames are skipped instead of queued.
 
 ### Removed
 - Dragging files to the other PC, which the last betas had. Windows blocks it while Yest KVM runs as administrator, and
   copy and paste does the same job.
 
 ### Fixed
+- The cursor crosses to the other PC in the corners of the screen as well.
+- An app from a PC with a smaller screen was blown up when its window was maximized on the other PC. The app now gets the
+  shape of that window, as large as its own screen allows, and its old size back when it returns.
 - The exe starts on a new Windows without the Visual C++ runtime.
 - Copied files with names that end in a dot or space, which Windows can't handle, are refused.
 

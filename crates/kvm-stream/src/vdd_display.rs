@@ -17,8 +17,8 @@ use windows::Win32::Graphics::Gdi::{
     CDS_NORESET, CDS_TEST, CDS_TYPE, CDS_UPDATEREGISTRY, ChangeDisplaySettingsExW, DEVMODEW,
     DISP_CHANGE_SUCCESSFUL, DISPLAYCONFIG_PATH_ACTIVE, DM_DISPLAYFREQUENCY, DM_PELSHEIGHT,
     DM_PELSWIDTH, DM_POSITION, ENUM_CURRENT_SETTINGS, ENUM_DISPLAY_SETTINGS_MODE,
-    EnumDisplaySettingsExW, GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
-    MonitorFromPoint,
+    EnumDisplaySettingsExW, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY,
+    MONITORINFO, MonitorFromPoint, MonitorFromWindow,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{
@@ -26,13 +26,13 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, EnumWindows, GA_ROOT, GWL_EXSTYLE,
-    GWLP_USERDATA, GetAncestor, GetClassNameW, GetCursorPos, GetMessageW, GetWindowLongPtrW,
-    GetWindowPlacement, GetWindowRect, IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible,
-    IsZoomed, MSG, RegisterClassW, SW_MAXIMIZE, SW_MINIMIZE, SW_SHOWMAXIMIZED, SW_SHOWMINNOACTIVE,
-    SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowLongPtrW,
-    SetWindowPlacement, SetWindowPos, ShowWindow, ShowWindowAsync, TranslateMessage,
-    WINDOW_EX_STYLE, WINDOWPLACEMENT, WM_DISPLAYCHANGE, WNDCLASSW, WPF_ASYNCWINDOWPLACEMENT,
-    WS_EX_TOOLWINDOW, WS_OVERLAPPED, WindowFromPoint,
+    GWL_STYLE, GWLP_USERDATA, GetAncestor, GetClassNameW, GetCursorPos, GetMessageW,
+    GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, IsHungAppWindow, IsIconic, IsWindow,
+    IsWindowVisible, IsZoomed, MSG, RegisterClassW, SW_MAXIMIZE, SW_MINIMIZE, SW_SHOWMAXIMIZED,
+    SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOZORDER,
+    SetWindowLongPtrW, SetWindowPlacement, SetWindowPos, ShowWindow, ShowWindowAsync,
+    TranslateMessage, WINDOW_EX_STYLE, WINDOWPLACEMENT, WM_DISPLAYCHANGE, WNDCLASSW,
+    WPF_ASYNCWINDOWPLACEMENT, WS_EX_TOOLWINDOW, WS_OVERLAPPED, WS_THICKFRAME, WindowFromPoint,
 };
 use windows::core::{BOOL, PCWSTR, w};
 
@@ -797,18 +797,67 @@ pub fn unpark_window(window: u64, saved: Option<SavedPlacement>) -> Result<(), S
     Ok(())
 }
 
-/// Resizes `window` so its captured area is `size`, if it is on the virtual monitor at `rects`.
-pub fn resize_parked_window(window: u64, size: (i32, i32), rects: &[ScreenRect]) {
-    if window_in_rects(window, rects) != Some(true) {
-        return;
-    }
+/// `size`, made smaller in the same shape until it fits on `mon`.
+fn shrink_to_fit(mon: ScreenRect, size: (i32, i32)) -> (i32, i32) {
+    let (w, h) = (f64::from(size.0.max(1)), f64::from(size.1.max(1)));
+    let scale = (f64::from(mon.2 - mon.0) / w)
+        .min(f64::from(mon.3 - mon.1) / h)
+        .min(1.0);
+    ((w * scale).round() as i32, (h * scale).round() as i32)
+}
+
+/// Where a window on a real monitor was before it was resized for the peer's viewer.
+#[derive(Copy, Clone)]
+pub struct ResizedWindow {
+    before: SavedPlacement,
+    /// Its left top corner since then.
+    at: (i32, i32),
+}
+
+/// Resizes `window` so its captured area is `size`, or that shape as large as its monitor allows.
+/// On the virtual monitor at `rects` nobody sees that. On a real one it is undone later with
+/// [`undo_resize`], which needs what this returns. `resized` is what it returned the last time.
+pub fn resize_sent_window(
+    window: u64,
+    size: (i32, i32),
+    rects: &[ScreenRect],
+    resized: Option<ResizedWindow>,
+) -> Option<ResizedWindow> {
     let _dpi = DpiAware::enter();
-    let Ok(hwnd) = hwnd_from(window) else {
-        return;
+    let hwnd = hwnd_from(window).ok()?;
+    let parked = rects
+        .iter()
+        .copied()
+        .find(|r| window_in_rects(window, &[*r]) == Some(true));
+    let mon = match parked {
+        Some(mon) => mon,
+        None => work_area_of(hwnd)?,
     };
+    // SAFETY: Reads the style of a live window.
+    let resizable = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32 & WS_THICKFRAME.0 != 0;
+    if parked.is_none() && !resizable {
+        return resized;
+    }
+    let before = SavedPlacement(placement(hwnd).ok()?);
+    let size = shrink_to_fit(mon, size);
     let (mut outer, mut seen) = (RECT::default(), RECT::default());
     // SAFETY: Geometry queries and a resize on a live window.
     unsafe {
+        if parked.is_none() && !IsIconic(hwnd).as_bool() {
+            // Already right, or maximized for a viewer that is at least as large.
+            let _ = DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_EXTENDED_FRAME_BOUNDS,
+                (&raw mut seen).cast(),
+                std::mem::size_of::<RECT>() as u32,
+            );
+            let (w, h) = (seen.right - seen.left, seen.bottom - seen.top);
+            let same = (w - size.0).abs() <= 2 && (h - size.1).abs() <= 2;
+            let fills = IsZoomed(hwnd).as_bool() && (size.0 >= w - 2 || size.1 >= h - 2);
+            if same || fills {
+                return resized;
+            }
+        }
         if IsIconic(hwnd).as_bool() || IsZoomed(hwnd).as_bool() {
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         }
@@ -821,30 +870,72 @@ pub fn resize_parked_window(window: u64, size: (i32, i32), rects: &[ScreenRect])
             )
             .is_err()
         {
-            return;
+            return resized;
         }
         // Windows draws an invisible resize border outside the visible frame.
         let border = (
             (outer.right - outer.left) - (seen.right - seen.left),
             (outer.bottom - outer.top) - (seen.bottom - seen.top),
         );
-        let Some(mon) = rects
-            .iter()
-            .copied()
-            .find(|r| window_in_rects(window, &[*r]) == Some(true))
-        else {
-            return;
-        };
         let (x, y, w, h) = fit_on_monitor(mon, (seen.left, seen.top), size);
-        let _ = SetWindowPos(
+        let at = (x - (seen.left - outer.left), y - (seen.top - outer.top));
+        let moved = SetWindowPos(
             hwnd,
             None,
-            x - (seen.left - outer.left),
-            y - (seen.top - outer.top),
+            at.0,
+            at.1,
             w + border.0,
             h + border.1,
             SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
         );
+        if parked.is_some() || moved.is_err() {
+            return resized;
+        }
+        Some(ResizedWindow {
+            before: resized.map_or(before, |r| r.before),
+            at,
+        })
+    }
+}
+
+/// Gives a window its size back after [`resize_sent_window`], unless someone moved it since.
+pub fn undo_resize(window: u64, resized: ResizedWindow) {
+    let _dpi = DpiAware::enter();
+    let Ok(hwnd) = hwnd_from(window) else {
+        return;
+    };
+    let mut now = RECT::default();
+    // SAFETY: Reads the place of a live window.
+    let known = unsafe { GetWindowRect(hwnd, &raw mut now) }.is_ok();
+    let (x, y) = resized.at;
+    if known
+        && (now.left - x).abs() <= 2
+        && (now.top - y).abs() <= 2
+        && let Err(err) = unpark_window(window, Some(resized.before))
+    {
+        tracing::debug!(%err, "streamed window keeps its size");
+    }
+}
+
+/// The part of `hwnd`'s monitor that the taskbar leaves free.
+fn work_area_of(hwnd: HWND) -> Option<ScreenRect> {
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: Monitor lookup with a correctly sized `MONITORINFO`.
+    unsafe {
+        GetMonitorInfoW(
+            MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST),
+            &raw mut info,
+        )
+        .as_bool()
+        .then_some((
+            info.rcWork.left,
+            info.rcWork.top,
+            info.rcWork.right,
+            info.rcWork.bottom,
+        ))
     }
 }
 
@@ -974,6 +1065,88 @@ mod tests {
         crate::win_viewer::close_hwnd(window);
     }
 
+    #[test]
+    fn a_viewer_larger_than_the_monitor_keeps_its_shape() {
+        let full_hd = (0, 0, 1920, 1080);
+        assert_eq!(shrink_to_fit(full_hd, (1200, 800)), (1200, 800));
+        assert_eq!(shrink_to_fit(full_hd, (2560, 1528)), (1809, 1080));
+        assert_eq!(
+            shrink_to_fit((100, 0, 1100, 1080), (2000, 500)),
+            (1000, 250)
+        );
+    }
+
+    #[test]
+    #[ignore = "opens a real window; run alone: cargo test -p kvm-stream -- --ignored app_on_a_real_monitor"]
+    fn app_on_a_real_monitor_follows_the_viewer_and_goes_back() {
+        let (window, _thread) = crate::win_viewer::spawn_self_test_source_window().unwrap();
+        let _dpi = DpiAware::enter();
+        let hwnd = HWND(window as *mut std::ffi::c_void);
+        let outer = || {
+            std::thread::sleep(Duration::from_millis(400));
+            let mut r = RECT::default();
+            // SAFETY: Reads the frame of the test's own window.
+            unsafe { GetWindowRect(hwnd, &raw mut r) }.unwrap();
+            r
+        };
+        let seen = || {
+            std::thread::sleep(Duration::from_millis(400));
+            let mut r = RECT::default();
+            // SAFETY: Reads the visible frame of the test's own window.
+            unsafe {
+                DwmGetWindowAttribute(
+                    hwnd,
+                    DWMWA_EXTENDED_FRAME_BOUNDS,
+                    (&raw mut r).cast(),
+                    std::mem::size_of::<RECT>() as u32,
+                )
+            }
+            .unwrap();
+            (r.right - r.left, r.bottom - r.top)
+        };
+        let close = |a: (i32, i32), b: (i32, i32)| {
+            assert!(
+                a.0.abs_diff(b.0) <= 2 && a.1.abs_diff(b.1) <= 2,
+                "{a:?} {b:?}"
+            );
+        };
+        let work = work_area_of(hwnd).unwrap();
+        let before = outer();
+
+        let own_size = seen();
+        assert!(resize_sent_window(window, own_size, &[], None).is_none());
+
+        let once = resize_sent_window(window, (1000, 700), &[], None);
+        close(seen(), (1000, 700));
+        // A viewer on a larger monitor.
+        let huge = ((work.2 - work.0) * 2, (work.3 - work.1) * 2);
+        let twice = resize_sent_window(window, huge, &[], once).unwrap();
+        close(seen(), (work.2 - work.0, work.3 - work.1));
+        undo_resize(window, twice);
+        let after = outer();
+
+        // Moved by someone at this PC: stays where they put it.
+        let moved = resize_sent_window(window, (1000, 700), &[], None).unwrap();
+        seen();
+        // SAFETY: Moves the test's own window.
+        unsafe { SetWindowPos(hwnd, None, 60, 50, 800, 600, SWP_NOZORDER | SWP_NOACTIVATE) }
+            .unwrap();
+        undo_resize(window, moved);
+        let put = outer();
+
+        // SAFETY: Maximizes the test's own window.
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+        }
+        outer();
+        assert!(resize_sent_window(window, huge, &[], None).is_none());
+        let still_maximized = is_maximized(window);
+        crate::win_viewer::close_hwnd(window);
+        assert_eq!(after, before);
+        assert_eq!((put.left, put.top), (60, 50));
+        assert!(still_maximized);
+    }
+
     /// The main screen stands in for the virtual monitor here.
     #[test]
     #[ignore = "opens a real window; run alone: cargo test -p kvm-stream -- --ignored maximized_app"]
@@ -995,7 +1168,7 @@ mod tests {
         let (window, _thread) = crate::win_viewer::spawn_self_test_source_window().unwrap();
         let _dpi = DpiAware::enter();
         let screen = [(0, 0, 1600, 1000)];
-        resize_parked_window(window, (900, 600), &screen);
+        let _ = resize_sent_window(window, (900, 600), &screen, None);
         std::thread::sleep(Duration::from_millis(300));
         let before = seen(window);
         // SAFETY: Maximizes the test's own window.
@@ -1003,7 +1176,7 @@ mod tests {
             let _ = ShowWindow(HWND(window as *mut std::ffi::c_void), SW_MAXIMIZE);
         }
         assert!(is_maximized(window));
-        resize_parked_window(window, (900, 600), &[(0, 0, 4000, 3000)]);
+        let _ = resize_sent_window(window, (900, 600), &[(0, 0, 4000, 3000)], None);
         std::thread::sleep(Duration::from_millis(500));
         let (zoomed, after) = (is_maximized(window), seen(window));
         crate::win_viewer::close_hwnd(window);

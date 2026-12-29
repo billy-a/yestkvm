@@ -338,8 +338,9 @@ pub fn detach_virtual_display() -> Result<(usize, usize), String> {
 
 #[cfg(target_os = "windows")]
 pub use vdd_display::{
-    SavedPlacement, ScreenRect, cursor_on_taskbar, is_maximized, is_minimized, minimize_window,
-    park_window, resize_parked_window, unminimize_window, unpark_window, window_in_rects,
+    ResizedWindow, SavedPlacement, ScreenRect, cursor_on_taskbar, is_maximized, is_minimized,
+    minimize_window, park_window, resize_sent_window, undo_resize, unminimize_window,
+    unpark_window, window_in_rects,
 };
 
 #[cfg(not(target_os = "windows"))]
@@ -356,7 +357,17 @@ mod no_parking {
     pub fn unpark_window(_window: u64, _saved: Option<SavedPlacement>) -> Result<(), String> {
         Ok(())
     }
-    pub fn resize_parked_window(_window: u64, _size: (i32, i32), _rects: &[ScreenRect]) {}
+    #[derive(Clone, Copy)]
+    pub struct ResizedWindow(());
+    pub fn resize_sent_window(
+        _window: u64,
+        _size: (i32, i32),
+        _rects: &[ScreenRect],
+        resized: Option<ResizedWindow>,
+    ) -> Option<ResizedWindow> {
+        resized
+    }
+    pub fn undo_resize(_window: u64, _resized: ResizedWindow) {}
     pub fn unminimize_window(_window: u64) -> bool {
         false
     }
@@ -373,8 +384,9 @@ mod no_parking {
 }
 #[cfg(not(target_os = "windows"))]
 pub use no_parking::{
-    SavedPlacement, ScreenRect, cursor_on_taskbar, is_maximized, is_minimized, minimize_window,
-    park_window, resize_parked_window, unminimize_window, unpark_window, window_in_rects,
+    ResizedWindow, SavedPlacement, ScreenRect, cursor_on_taskbar, is_maximized, is_minimized,
+    minimize_window, park_window, resize_sent_window, undo_resize, unminimize_window,
+    unpark_window, window_in_rects,
 };
 
 /// Signals whenever Windows reports a display layout change. Never fires elsewhere.

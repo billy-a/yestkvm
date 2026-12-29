@@ -3884,7 +3884,7 @@ impl ActiveVideoStreams {
 
     /// Moves a window about to be shown on the peer onto the virtual monitor, off this screen.
     /// Without a virtual monitor it stays where it is and is streamed from there.
-    fn park(&mut self, window_id: WindowId, coordinator: &SessionCoordinator) {
+    fn park(&mut self, window_id: WindowId, coordinator: &mut SessionCoordinator) {
         let Some(rect) = coordinator.virtual_rects().first().copied() else {
             return;
         };
@@ -3893,6 +3893,8 @@ impl ActiveVideoStreams {
         {
             return;
         }
+        // Its own size is the one to come back to.
+        coordinator.undo_resize(window_id);
         match kvm_stream::park_window(window_id.0, rect) {
             Ok(saved) => {
                 // When moved again after the app slipped off, the first position is the real one.
@@ -5734,7 +5736,7 @@ async fn run_active_session(
             Ok((drag_wid, cx, cy)) = drag_stream_rx.recv_async() => {
                 // Dragged again while already shown on the peer: reopen it at the cursor.
                 video_streams.stop_window(drag_wid, &mut coordinator);
-                video_streams.park(drag_wid, &coordinator);
+                video_streams.park(drag_wid, &mut coordinator);
                 match video_streams.start_outbound_window(
                     drag_wid,
                     StreamSpawnMode::DragAtCursor {

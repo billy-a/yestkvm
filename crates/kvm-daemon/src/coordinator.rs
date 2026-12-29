@@ -87,6 +87,8 @@ pub struct SessionCoordinator {
     outbound_streams: HashMap<u64, StreamTarget>,
     /// Size of the peer's viewer per stream, and whether the app was maximized at the last look.
     viewer_sizes: HashMap<u64, ((i32, i32), bool)>,
+    /// Streamed windows on a real monitor that got the size of the viewer.
+    resized: HashMap<WindowId, kvm_stream::ResizedWindow>,
     /// Non-modifier keys a stream viewer is holding down, as `(scan_code, virtual_key)`.
     stream_keys: Vec<(u32, u32)>,
     viewer_return_tx: Option<flume::Sender<WindowId>>,
@@ -231,6 +233,7 @@ impl SessionCoordinator {
             drag_edge_since: None,
             outbound_streams: HashMap::new(),
             viewer_sizes: HashMap::new(),
+            resized: HashMap::new(),
             stream_keys: Vec::new(),
             viewer_return_tx: None,
             drag_held: false,
@@ -348,9 +351,19 @@ impl SessionCoordinator {
 
     pub fn unregister_outbound_stream(&mut self, stream_id: u64) {
         self.viewer_sizes.remove(&stream_id);
-        if self.outbound_streams.remove(&stream_id).is_some() {
+        if let Some(target) = self.outbound_streams.remove(&stream_id) {
+            if let StreamTarget::Window(window) = target {
+                self.undo_resize(window);
+            }
             self.hide_streamed_sources();
             self.release_stream_input();
+        }
+    }
+
+    /// Gives a window on a real monitor the size it had before it was streamed.
+    pub fn undo_resize(&mut self, window: WindowId) {
+        if let Some(resized) = self.resized.remove(&window) {
+            kvm_stream::undo_resize(window.0, resized);
         }
     }
 
@@ -372,6 +385,9 @@ impl SessionCoordinator {
         self.release_stream_input();
         self.outbound_streams.clear();
         self.viewer_sizes.clear();
+        for (window, resized) in self.resized.drain() {
+            kvm_stream::undo_resize(window.0, resized);
+        }
         self.hide_streamed_sources();
         self.extended_display_active = false;
     }
@@ -960,8 +976,11 @@ impl SessionCoordinator {
             };
             let maximized = kvm_stream::is_maximized(window.0);
             // Only once per maximize: an app may refuse to be restored.
-            if maximized && !*was_maximized {
-                kvm_stream::resize_parked_window(window.0, *size, &self.virtual_rects);
+            if maximized
+                && !*was_maximized
+                && kvm_stream::window_in_rects(window.0, &self.virtual_rects) == Some(true)
+            {
+                let _ = kvm_stream::resize_sent_window(window.0, *size, &self.virtual_rects, None);
             }
             *was_maximized = maximized;
         }
@@ -1813,7 +1832,12 @@ impl SessionCoordinator {
             StreamInputEvent::Resize { width, height } => {
                 if let StreamTarget::Window(id) = target {
                     let size = (width.min(16_384) as i32, height.min(16_384) as i32);
-                    kvm_stream::resize_parked_window(id.0, size, &self.virtual_rects);
+                    let before = self.resized.get(id).copied();
+                    if let Some(resized) =
+                        kvm_stream::resize_sent_window(id.0, size, &self.virtual_rects, before)
+                    {
+                        self.resized.insert(*id, resized);
+                    }
                 }
             }
             StreamInputEvent::MouseButton { button, pressed } => {
