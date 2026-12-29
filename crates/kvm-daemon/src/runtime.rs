@@ -12,8 +12,8 @@ use crate::{
 use kvm_core::{
     DeviceDrivers, DisplayOutputInfo, DpiDeltaScaler, DpiScale, EdgeDetector,
     LockFreeDeltaCoalescer, MonitorLink, MonitorRect, MonitorTopology, NetworkQuality, Options,
-    PeerId, ScreenEdge, StreamInputEvent, StreamSpawnMode, StreamTarget, UnifiedWindowAggregator,
-    VddState, WindowId, WindowInfo,
+    PeerId, PeerProblem, ScreenEdge, StreamInputEvent, StreamSpawnMode, StreamTarget,
+    UnifiedWindowAggregator, VddState, WindowId, WindowInfo,
 };
 use kvm_discovery::{
     DeviceIdentity, DiscoveryEvent, InMemorySecretStore, MdnsPeerDiscovery, NetworkProfileStatus,
@@ -1059,6 +1059,7 @@ struct IpcSnapshotState {
     local_devices: LocalDevices,
     local_devices_known: bool,
     peer_drivers: Option<DeviceDrivers>,
+    peer_problem: Option<PeerProblem>,
     local_peer_id: PeerId,
     local_addresses: Vec<String>,
     connection_status: String,
@@ -1116,6 +1117,7 @@ impl IpcSnapshotState {
             local_devices: LocalDevices::default(),
             local_devices_known: false,
             peer_drivers: None,
+            peer_problem: None,
             local_peer_id,
             local_addresses,
             connection_status: "Starting up...".into(),
@@ -1165,6 +1167,7 @@ impl IpcSnapshotState {
         own.links.clear();
         own.placed_at = None;
         own.peer_drivers = None;
+        own.peer_problem = None;
         own.last_error = None;
         own.pending_pairing = None;
         own.saved_lan_addr = None;
@@ -1243,6 +1246,7 @@ impl IpcSnapshotState {
             main: true,
             controlled: self.active_peer.is_some(),
             drivers: self.peer_drivers,
+            problem: self.peer_problem,
         })
     }
 
@@ -5154,6 +5158,7 @@ async fn run_active_session(
         guard.connected_peer = Some(remote_peer_id);
         guard.connected_peer_name = Some(remote_name.clone());
         guard.peer_drivers = None;
+        guard.peer_problem = None;
         guard.connection_status = if is_p2p {
             format!("Connected to {remote_name} (Direct P2P)")
         } else {
@@ -5937,7 +5942,12 @@ async fn run_active_session(
                 if let Some(drivers) = own_drivers {
                     devices.set_own_drivers(drivers);
                 }
-                ipc_state.lock().expect("ipc snapshot mutex").peer_drivers = devices.peer_drivers();
+                coordinator.leave_unusable_pc();
+                {
+                    let mut state = ipc_state.lock().expect("ipc snapshot mutex");
+                    state.peer_drivers = devices.peer_drivers();
+                    state.peer_problem = coordinator.peer_problem();
+                }
                 coordinator.keep_cursor_parked();
                 devices.set_gamepad_active(
                     coordinator.is_forwarding_active()

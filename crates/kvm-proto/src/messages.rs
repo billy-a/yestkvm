@@ -350,6 +350,11 @@ pub enum ControlMessage {
     DriverStatus {
         drivers: DeviceDrivers,
     },
+    /// The sender shows its lock screen or an administrator prompt, where the mouse and keyboard
+    /// of another PC do nothing. Sent whenever it changes.
+    InputBlocked {
+        blocked: bool,
+    },
 }
 
 impl ControlMessage {
@@ -367,6 +372,7 @@ impl ControlMessage {
             | Self::ScreenEdgeEnter { .. }
             | Self::GamepadState { .. }
             | Self::SwitchEnter
+            | Self::InputBlocked { .. }
             | Self::ScreenEdgeLeave
             | Self::ScreenEdgeReturn { .. }
             | Self::DirectLinkOffer { .. }

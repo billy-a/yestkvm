@@ -4,7 +4,8 @@ use crate::window_sync::UnifiedSwitcherEngine;
 use kvm_core::{
     DpiDeltaScaler, DpiScale, EdgeDetector, EdgeTransition, LockFreeDeltaCoalescer, ModifierKey,
     ModifierState, MonitorLink, MonitorRect, MonitorTopology, MouseButtonState, NetworkQuality,
-    Options, PeerId, ScreenEdge, StreamCursor, StreamInputEvent, StreamTarget, WindowId,
+    Options, PeerId, PeerProblem, ScreenEdge, StreamCursor, StreamInputEvent, StreamTarget,
+    WindowId,
 };
 use kvm_input_capture::hub::{Seat, SharedCursor};
 use kvm_input_capture::logic::vk_to_modifier;
@@ -69,6 +70,9 @@ pub struct SessionCoordinator {
     /// Movement from the peer while the mouse is not here, and when the last of it came.
     early_movement: Option<(Instant, (i32, i32))>,
     ended_by_peer: bool,
+    /// Windows shows its lock screen or an administrator prompt, here or on the peer.
+    input_blocked: bool,
+    peer_blocked: bool,
     entered_at: Option<Instant>,
     last_input_activity: Instant,
     return_grace: Duration,
@@ -222,6 +226,8 @@ impl SessionCoordinator {
             remote_controlling_us: false,
             early_movement: None,
             ended_by_peer: false,
+            input_blocked: false,
+            peer_blocked: false,
             entered_at: None,
             last_input_activity: Instant::now(),
             return_grace: Duration::from_millis(120),
@@ -595,15 +601,89 @@ impl SessionCoordinator {
         }
     }
 
+    /// Takes the mouse and keyboard back from the other PC.
+    fn come_home(&mut self) {
+        self.edge_detector.mark_returned();
+        self.set_forwarding_active(false);
+        self.restore_cursor();
+    }
+
+    /// Why the mouse can't go to the peer now.
+    pub fn peer_problem(&self) -> Option<PeerProblem> {
+        const SILENCE: Duration = Duration::from_secs(2);
+        if self.peer_blocked {
+            Some(PeerProblem::Blocked)
+        } else if self.session.silent_for() >= SILENCE {
+            Some(PeerProblem::Silent)
+        } else {
+            None
+        }
+    }
+
+    /// Keeps the mouse off a PC where it would be stuck: one that shows its lock screen or an
+    /// administrator prompt, and one that no longer answers. To be called often.
+    pub fn leave_unusable_pc(&mut self) {
+        let blocked = self.switcher.input_blocked();
+        if blocked != self.input_blocked {
+            self.input_blocked = blocked;
+            tracing::info!(blocked, "lock screen or administrator prompt");
+            let _ = self
+                .session
+                .send_control(ControlMessage::InputBlocked { blocked });
+            if blocked && self.remote_controlling_us {
+                self.send_mouse_back();
+            }
+        }
+        // Windows takes the mouse and keyboard to its own prompt here, without telling that keys
+        // were let go.
+        if self.forwarding_active && (blocked || self.peer_problem().is_some()) {
+            tracing::info!(problem = ?self.peer_problem(), "the mouse comes back");
+            self.come_home();
+        }
+    }
+
+    fn send_mouse_back(&mut self) {
+        let (local, peer) = (self.switcher.local_peer_id(), self.session.peer_id());
+        let to_peer = |l: &&MonitorLink| l.source_peer == local && l.target_peer == peer;
+        let link = self.topology.links().iter().find(to_peer).cloned();
+        let way = link.and_then(|link| {
+            // The cursor can't be read on the lock screen.
+            let (x, y) = self
+                .last_visible_cursor
+                .or_else(|| self.topology.primary_center(local))?;
+            let place = self.topology.resolve_edge_crossing_inset(
+                local,
+                &link.source_monitor_id,
+                link.source_edge,
+                x,
+                y,
+                6,
+            )?;
+            Some((link.source_edge, place))
+        });
+        match way {
+            Some((edge, place)) => self.return_cursor(edge, &place),
+            None => {
+                // The PCs have no edge in common yet, so the shortcut brought it here.
+                self.remote_controlling_us = false;
+                self.release_local_inbound_modifiers();
+                let (x, y) = self.topology.primary_center(peer).unwrap_or_default();
+                let _ = self.session.send_control(ControlMessage::ScreenEdgeReturn {
+                    edge: ScreenEdge::Left,
+                    x,
+                    y,
+                });
+            }
+        }
+    }
+
     /// Moves the mouse and keyboard to the other PC, or back when they are there.
     pub fn switch_pc(&mut self) {
         if self.forwarding_active {
-            self.edge_detector.mark_returned();
-            self.set_forwarding_active(false);
-            self.restore_cursor();
+            self.come_home();
             return;
         }
-        if self.cursor_locked {
+        if self.cursor_locked || self.peer_problem().is_some() {
             return;
         }
         // Their release goes to the other PC, so let go of the hotkey's own modifiers here. The
@@ -1167,7 +1247,7 @@ impl SessionCoordinator {
         }
         let local_peer = self.switcher.local_peer_id();
         self.drag_edge_since = None;
-        if self.switcher.any_mouse_button_held() {
+        if self.switcher.any_mouse_button_held() || self.peer_problem().is_some() {
             return None;
         }
         let (edge, transition) =
@@ -1681,11 +1761,17 @@ impl SessionCoordinator {
                         .emit(EmulatedInputEvent::MouseMoveDelta { dx, dy });
                 }
                 self.drag_held = true;
+                if self.input_blocked {
+                    self.send_mouse_back();
+                }
             }
             ControlMessage::SwitchEnter => {
                 self.last_input_activity = Instant::now();
                 self.controlled_by_peer();
                 self.restore_cursor();
+                if self.input_blocked {
+                    self.send_mouse_back();
+                }
             }
             ControlMessage::ScreenEdgeLeave => {
                 self.end_relay();
@@ -1716,6 +1802,7 @@ impl SessionCoordinator {
                     tracing::warn!(%err, "warp cursor on screen edge return skipped (UIPI)");
                 }
             }
+            ControlMessage::InputBlocked { blocked } => self.peer_blocked = blocked,
             ControlMessage::MonitorTopologySync { peer_id, monitors } => {
                 let effective_peer = if peer_id == PeerId::from_bytes([0u8; 32]) {
                     self.session.peer_id()

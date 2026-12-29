@@ -2,8 +2,8 @@ pub mod sharing;
 pub mod transport;
 
 use kvm_core::{
-    DeviceDrivers, DisplayOutputInfo, MonitorLink, MonitorRect, Options, VddState, WindowId,
-    WindowInfo,
+    DeviceDrivers, DisplayOutputInfo, MonitorLink, MonitorRect, Options, PeerProblem, VddState,
+    WindowId, WindowInfo,
 };
 pub use kvm_core::{PeerId, ScreenEdge};
 use kvm_proto::FocusOutcome;
@@ -392,6 +392,8 @@ pub struct ConnectedPeer {
     /// What it said about its drivers. Versions up to 0.1.0-beta.19 say nothing.
     #[serde(default)]
     pub drivers: Option<DeviceDrivers>,
+    #[serde(default)]
+    pub problem: Option<PeerProblem>,
 }
 
 /// Responses returned by `yestkvm-daemon` over local IPC.

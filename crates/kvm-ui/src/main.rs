@@ -7,7 +7,7 @@ mod tray;
 #[cfg(target_os = "windows")]
 mod win32_overlay;
 
-use kvm_core::{Hotkey, PeerId, ScreenEdge, WindowId, WindowInfo};
+use kvm_core::{Hotkey, PeerId, PeerProblem, ScreenEdge, WindowId, WindowInfo};
 use kvm_ipc::{
     Check, ConnectedPeer, DEFAULT_IPC_ENDPOINT, DiscoveredPeerItem, IpcClient, IpcRequest,
     IpcResponse, OverlayIpcEvent, OverlayWindowItem, PeerMonitorItem, PeerSummary,
@@ -311,6 +311,13 @@ fn edge_label(edge: ScreenEdge) -> &'static str {
         ScreenEdge::Right => "Right",
         ScreenEdge::Top => "Top",
         ScreenEdge::Bottom => "Bottom",
+    }
+}
+
+fn problem_label(problem: PeerProblem) -> &'static str {
+    match problem {
+        PeerProblem::Blocked => "Locked or asking for an administrator. Use its own keyboard.",
+        PeerProblem::Silent => "No answer. The mouse stays here until it is back.",
     }
 }
 
@@ -1001,6 +1008,7 @@ fn apply_setup_snapshot(
                 peer_hex: p.peer_id.short_hex().into(),
                 edge: p.edge.map_or("", edge_label).into(),
                 main: p.main,
+                problem: p.problem.map_or("", problem_label).into(),
             })
             .collect();
         s.set_connected_peers(ModelRc::from(Rc::new(VecModel::from(rows))));
@@ -3344,6 +3352,7 @@ mod tests {
             peer_hex: "3f9a01c2".into(),
             edge: edge.into(),
             main,
+            problem: "".into(),
         };
         let show = |rows: Vec<ConnectedPeerRow>, name| {
             ui.set_has_connected_peer(!rows.is_empty());
@@ -3363,8 +3372,14 @@ mod tests {
         show(
             vec![
                 row("DESKTOP", "Right", true),
-                row("LAPTOP", "Left", false),
-                row("MINI-PC", "", false),
+                ConnectedPeerRow {
+                    problem: problem_label(PeerProblem::Blocked).into(),
+                    ..row("LAPTOP", "Left", false)
+                },
+                ConnectedPeerRow {
+                    problem: problem_label(PeerProblem::Silent).into(),
+                    ..row("MINI-PC", "Top", false)
+                },
             ],
             "connections-three",
         );
@@ -3425,6 +3440,7 @@ mod tests {
                     peer_hex: "3f9a01c2".into(),
                     edge: if pc == "desktop" { "Right" } else { "Left" }.into(),
                     main: true,
+                    problem: "".into(),
                 };
                 let found: Vec<_> = (!connected).then_some(found).into_iter().collect();
                 let peers: Vec<_> = connected.then_some(peer).into_iter().collect();
@@ -3465,6 +3481,7 @@ mod tests {
                 microphone,
                 gamepad,
             }),
+            problem: None,
         };
         let peers = [peer("LAPTOP", true, false), peer("OFFICE", false, false)];
         let local = kvm_ipc::LocalDevices {

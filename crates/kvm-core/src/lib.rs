@@ -26,6 +26,15 @@ pub struct DeviceDrivers {
     pub gamepad: bool,
 }
 
+/// Why the mouse and keyboard can't go to a connected PC right now.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum PeerProblem {
+    /// It shows its lock screen or an administrator prompt.
+    Blocked,
+    /// Nothing has come from it for a while.
+    Silent,
+}
+
 /// State of one gamepad, with the ranges and button bits of XInput.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct PadState {

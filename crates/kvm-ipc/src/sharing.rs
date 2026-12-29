@@ -124,6 +124,7 @@ mod tests {
             main: true,
             controlled: false,
             drivers,
+            problem: None,
         }
     }
 

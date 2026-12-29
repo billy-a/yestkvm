@@ -538,6 +538,8 @@ pub struct HybridSession {
     metrics: Arc<SessionMetrics>,
     closed: Arc<AtomicBool>,
     shutdown: Arc<Notify>,
+    started: Instant,
+    last_rx_ms: Arc<AtomicU64>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
     #[cfg(target_os = "windows")]
     _qos_guard: Option<QosFlowGuard>,
@@ -715,6 +717,14 @@ impl HybridSession {
 
     pub fn is_closed(&self) -> bool {
         self.closed.load(Ordering::Acquire)
+    }
+
+    /// How long nothing has come from the peer. It sends something at least every
+    /// [`HybridConfig::heartbeat_interval`].
+    pub fn silent_for(&self) -> Duration {
+        self.started.elapsed().saturating_sub(Duration::from_millis(
+            self.last_rx_ms.load(Ordering::Acquire),
+        ))
     }
 
     /// Triggers an immediate microsecond-resolution RTT probe over the critical TCP control lane.
@@ -1071,6 +1081,8 @@ impl HybridSession {
             metrics,
             closed,
             shutdown,
+            started: start_instant,
+            last_rx_ms,
             tasks: Mutex::new(vec![writer_handle, reader_handle, udp_handle, hb_handle]),
             #[cfg(target_os = "windows")]
             _qos_guard: qos_guard,

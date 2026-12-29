@@ -1,5 +1,5 @@
 use kvm_core::{
-    DpiScale, MonitorLink, MonitorRect, NetworkQuality, Options, PeerId, ScreenEdge,
+    DpiScale, MonitorLink, MonitorRect, NetworkQuality, Options, PeerId, PeerProblem, ScreenEdge,
     StreamInputEvent, StreamTarget, WindowId, WindowInfo,
 };
 use kvm_daemon::clipboard::encode_rgba_png;
@@ -10,6 +10,7 @@ use kvm_daemon::{
 };
 use kvm_discovery::{DeviceIdentity, InMemorySecretStore};
 use kvm_input_capture::mock::MockInputCapture;
+use kvm_input_capture::{CaptureConfig, CaptureError, CapturedInputEvent, InputCapture};
 use kvm_input_emulation::{EmulatedInputEvent, EmulationError, InputEmulation};
 use kvm_ipc::{
     DaemonConfigSummary, DiagnosticsSnapshot, DiscoveredPeerItem, IpcClient, IpcRequest,
@@ -27,7 +28,7 @@ use kvm_window_mgr::mock::MockWindowManager;
 use kvm_window_mgr::{FocusResult, IconBitmap, WindowManager, WindowMgrError};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::Path;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -44,8 +45,8 @@ async fn make_paired_sessions() -> Sessions {
     connect_sessions(None).await
 }
 
-/// Two PCs that are connected directly, or through a [`BadNetwork`] with this seed.
-async fn connect_sessions(bad_network: Option<u64>) -> Sessions {
+/// Two PCs that are connected directly, or through a [`BadNetwork`].
+async fn connect_sessions(bad_network: Option<Arc<BadNetwork>>) -> Sessions {
     let mut store_a = InMemorySecretStore::new();
     let mut store_b = InMemorySecretStore::new();
     let id_a = DeviceIdentity::load_or_create(&mut store_a).unwrap();
@@ -65,8 +66,8 @@ async fn connect_sessions(bad_network: Option<u64>) -> Sessions {
     .await
     .unwrap();
     let mut addr = listener.local_tcp_addr().unwrap();
-    if let Some(seed) = bad_network {
-        addr = BadNetwork::between(udp_a, udp_b, addr, seed).await;
+    if let Some(net) = bad_network {
+        addr = net.between(udp_a, udp_b, addr).await;
     }
 
     let allow = PeerAuthPolicy::TofuPairing(Arc::new(|_, _| Decision::Allow));
@@ -108,16 +109,40 @@ impl Random {
 }
 
 /// Wi-Fi on a bad day. Movement (UDP) gets lost, late and out of order. The rest (TCP) arrives in
-/// order, but stops for up to 350 ms when a packet has to be sent again.
-struct BadNetwork(Mutex<Random>);
+/// order, but stops for up to 350 ms when a packet has to be sent again. While it is cut nothing
+/// arrives, and TCP catches up afterwards.
+struct BadNetwork {
+    random: Mutex<Random>,
+    cut: AtomicBool,
+}
 
 impl BadNetwork {
     const NEAR_A: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 2);
     const NEAR_B: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 3);
 
+    fn new(seed: u64) -> Arc<Self> {
+        Arc::new(Self {
+            random: Mutex::new(Random(seed)),
+            cut: AtomicBool::new(false),
+        })
+    }
+
+    fn cut(&self, cut: bool) {
+        self.cut.store(cut, Ordering::Relaxed);
+    }
+
+    fn is_cut(&self) -> bool {
+        self.cut.load(Ordering::Relaxed)
+    }
+
     /// Returns the address where PC-A finds PC-B.
-    async fn between(a: SocketAddr, b: SocketAddr, b_tcp: SocketAddr, seed: u64) -> SocketAddr {
-        let net = Arc::new(Self(Mutex::new(Random(seed))));
+    async fn between(
+        self: Arc<Self>,
+        a: SocketAddr,
+        b: SocketAddr,
+        b_tcp: SocketAddr,
+    ) -> SocketAddr {
+        let net = self;
         // Each PC answers to the address the other one seems to have.
         let for_a = Arc::new(UdpSocket::bind((Self::NEAR_A, b.port())).await.unwrap());
         let for_b = Arc::new(UdpSocket::bind((Self::NEAR_B, a.port())).await.unwrap());
@@ -140,7 +165,7 @@ impl BadNetwork {
     }
 
     fn below(&self, limit: u32) -> u32 {
-        self.0.lock().unwrap().below(limit)
+        self.random.lock().unwrap().below(limit)
     }
 
     async fn carry_movement(
@@ -151,6 +176,9 @@ impl BadNetwork {
     ) {
         let mut packet = [0; 512];
         while let Ok((len, _)) = from.recv_from(&mut packet).await {
+            if self.is_cut() {
+                continue;
+            }
             let late = match self.below(100) {
                 0..15 => continue,
                 15..25 => 30 + self.below(120),
@@ -166,9 +194,13 @@ impl BadNetwork {
 
     async fn carry_the_rest(self: Arc<Self>, mut from: OwnedReadHalf, mut to: OwnedWriteHalf) {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let net = Arc::clone(&self);
         tokio::spawn(async move {
             while let Some((due, bytes)) = rx.recv().await {
                 tokio::time::sleep_until(due).await;
+                while net.is_cut() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
                 let bytes: Vec<u8> = bytes;
                 if to.write_all(&bytes).await.is_err() {
                     return;
@@ -198,6 +230,26 @@ impl InputEmulation for SharedEmu {
     }
 
     fn release_modifiers(&mut self, _held: &[kvm_core::ModifierKey]) -> Result<(), EmulationError> {
+        Ok(())
+    }
+}
+
+/// Input that the test sends itself.
+struct ChannelCapture {
+    rx: Option<flume::Receiver<CapturedInputEvent>>,
+}
+
+impl InputCapture for ChannelCapture {
+    fn start(
+        &mut self,
+        _config: CaptureConfig,
+        _coalescer: Arc<kvm_core::LockFreeDeltaCoalescer>,
+    ) -> Result<flume::Receiver<CapturedInputEvent>, CaptureError> {
+        Ok(self.rx.take().unwrap())
+    }
+    fn set_forwarding_active(&mut self, _active: bool) {}
+    fn set_overlay_active(&mut self, _active: bool) {}
+    fn stop(&mut self) -> Result<(), CaptureError> {
         Ok(())
     }
 }
@@ -253,6 +305,10 @@ impl WindowManager for SharedWindowMgr {
 
     fn any_mouse_button_held(&self) -> bool {
         self.0.any_mouse_button_held()
+    }
+
+    fn input_blocked(&self) -> bool {
+        self.0.input_blocked()
     }
 }
 
@@ -1161,27 +1217,6 @@ async fn reciprocal_edge_sync_return_edge_and_ping_rtt_work_over_loopback() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn held_mouse_button_blocks_accidental_edge_switch_and_releases_on_disconnect() {
-    use kvm_input_capture::{CaptureConfig, CaptureError, CapturedInputEvent, InputCapture};
-
-    struct ChannelCapture {
-        rx: Option<flume::Receiver<CapturedInputEvent>>,
-    }
-
-    impl InputCapture for ChannelCapture {
-        fn start(
-            &mut self,
-            _config: CaptureConfig,
-            _coalescer: Arc<kvm_core::LockFreeDeltaCoalescer>,
-        ) -> Result<flume::Receiver<CapturedInputEvent>, CaptureError> {
-            Ok(self.rx.take().unwrap())
-        }
-        fn set_forwarding_active(&mut self, _active: bool) {}
-        fn set_overlay_active(&mut self, _active: bool) {}
-        fn stop(&mut self) -> Result<(), CaptureError> {
-            Ok(())
-        }
-    }
-
     let (id_a, sess_a, id_b, sess_b) = make_paired_sessions().await;
     let wm_a = Arc::new(MockWindowManager::default());
     let wm_b = Arc::new(MockWindowManager::default());
@@ -1963,7 +1998,7 @@ async fn settle(coord: &mut SessionCoordinator, wm: &MockWindowManager, placed: 
 /// shows an app that runs on the virtual monitor of PC-1. Nobody touches the mouse of PC-1.
 /// Returns how often the mouse changed PCs and what went wrong.
 async fn play(seed: u64, turns: u32, bad_network: bool) -> (u32, Vec<String>) {
-    let sessions = connect_sessions(bad_network.then_some(seed)).await;
+    let sessions = connect_sessions(bad_network.then(|| BadNetwork::new(seed))).await;
     let ([mut coord_a, mut coord_b], [wm_a, wm_b], [placed_a, placed_b]) = link(sessions);
     let hidden = |at: Option<(i32, i32)>| at.is_some_and(|(x, y)| x >= 1920 && y >= 1080);
     coord_a.set_virtual_rects(vec![(1920, 1080, 3840, 2160)]);
@@ -2106,4 +2141,189 @@ async fn a_lost_connection_puts_the_cursor_back_where_it_left() {
     coord_a.close_session();
     drop(coord_a);
     assert_eq!(wm_a.cursor_pos(), Some((1919, 300)));
+}
+
+/// Lets both PCs work for a while, like their session loops do.
+async fn run_both(
+    [coord_a, coord_b]: [&mut SessionCoordinator; 2],
+    [wm_a, wm_b]: [&MockWindowManager; 2],
+    time: Duration,
+) {
+    let end = tokio::time::Instant::now() + time;
+    while tokio::time::Instant::now() < end {
+        for (coord, wm) in [(&mut *coord_a, wm_a), (&mut *coord_b, wm_b)] {
+            step_for(coord, wm, 1).await;
+            coord.leave_unusable_pc();
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pc_that_gets_locked_gives_the_mouse_back() {
+    let (mut coord_a, wm_a, mut coord_b, wm_b) = linked_pair().await;
+    let short = Duration::from_millis(200);
+    let wms = [&*wm_a, &*wm_b];
+    wm_a.set_cursor_pos(Some((1919, 300)));
+    run_both([&mut coord_a, &mut coord_b], wms, short).await;
+    assert!(coord_a.is_forwarding_active() && coord_b.is_remote_controlling_us());
+
+    wm_b.set_input_blocked(true);
+    run_both([&mut coord_a, &mut coord_b], wms, short).await;
+    assert!(!coord_a.is_forwarding_active() && !coord_b.is_remote_controlling_us());
+    let (x, _) = wm_a.cursor_pos().unwrap();
+    assert!(
+        (1900..1919).contains(&x),
+        "next to the edge, not on it: {x}"
+    );
+    assert_eq!(coord_a.peer_problem(), Some(PeerProblem::Blocked));
+
+    // Neither the edge nor the shortcut leads there while it is locked.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(coord_a.process_local_cursor_pos(960, 540).is_none());
+    assert!(coord_a.process_local_cursor_pos(1919, 540).is_none());
+    coord_a.switch_pc();
+    assert!(!coord_a.is_forwarding_active());
+
+    wm_b.set_input_blocked(false);
+    wm_a.set_cursor_pos(Some((960, 540)));
+    run_both([&mut coord_a, &mut coord_b], wms, short).await;
+    assert_eq!(coord_a.peer_problem(), None);
+    assert!(coord_a.process_local_cursor_pos(1919, 540).is_some());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_mouse_that_arrives_just_after_the_lock_goes_straight_back() {
+    let (mut coord_a, wm_a, mut coord_b, wm_b) = linked_pair().await;
+    wm_b.set_input_blocked(true);
+    coord_b.leave_unusable_pc();
+    // PC-1 has not heard of it yet.
+    assert!(coord_a.process_local_cursor_pos(1919, 540).is_some());
+    let time = Duration::from_millis(200);
+    let wms = [&*wm_a, &*wm_b];
+    run_both([&mut coord_a, &mut coord_b], wms, time).await;
+    assert!(!coord_a.is_forwarding_active() && !coord_b.is_remote_controlling_us());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn locking_the_pc_with_the_mouse_brings_it_home_and_lets_go_of_the_keys() {
+    let (id_a, sess_a, id_b, sess_b) = make_paired_sessions().await;
+    let wm_a = Arc::new(MockWindowManager::default());
+    let (typed, rx) = flume::unbounded();
+    let capture = Box::new(ChannelCapture { rx: Some(rx) });
+    let emitted = Arc::new(Mutex::new(Vec::new()));
+    let start = |sess, id, capture: Box<dyn InputCapture>, emu, wm| {
+        SessionCoordinator::start_full(
+            sess,
+            id,
+            capture,
+            Box::new(SharedEmu(emu)),
+            Box::new(SharedWindowMgr(wm)),
+            Box::new(MockClipboardProvider::default()),
+            None,
+            NetworkQuality::Ethernet,
+            false,
+            true,
+        )
+        .unwrap()
+    };
+    let mut coord_a = start(sess_a, id_a, capture, Arc::default(), Arc::clone(&wm_a));
+    let wm_b = Arc::new(MockWindowManager::default());
+    let mut coord_b = start(
+        sess_b,
+        id_b,
+        Box::new(MockInputCapture::new()),
+        Arc::clone(&emitted),
+        wm_b,
+    );
+    coord_a.switch_pc();
+
+    // Windows keeps the L of Win+L to itself, and the release of both keys.
+    typed
+        .send(CapturedInputEvent::Key {
+            scan_code: 0xE05B,
+            virtual_key: 0x5B,
+            pressed: true,
+        })
+        .unwrap();
+    let wins = || {
+        let is_win = |e: &EmulatedInputEvent| match e {
+            EmulatedInputEvent::Key {
+                virtual_key: 0x5B,
+                pressed,
+                ..
+            } => Some(*pressed),
+            _ => None,
+        };
+        emitted
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(is_win)
+            .collect::<Vec<_>>()
+    };
+    for _ in 0..6 {
+        let _ = tokio::time::timeout(Duration::from_millis(15), coord_a.step()).await;
+        let _ = tokio::time::timeout(Duration::from_millis(15), coord_b.step()).await;
+    }
+    assert_eq!(wins(), [true]);
+
+    wm_a.set_input_blocked(true);
+    coord_a.leave_unusable_pc();
+    assert!(!coord_a.is_forwarding_active());
+    for _ in 0..6 {
+        let _ = tokio::time::timeout(Duration::from_millis(15), coord_b.step()).await;
+    }
+    assert!(!coord_b.is_remote_controlling_us());
+    assert_eq!(wins().last(), Some(&false));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_mouse_comes_home_from_a_pc_that_no_longer_answers() {
+    let net = BadNetwork::new(7);
+    let sessions = connect_sessions(Some(Arc::clone(&net))).await;
+    let ([mut coord_a, mut coord_b], [wm_a, wm_b], _) = link(sessions);
+    let wms = [&*wm_a, &*wm_b];
+    wm_a.set_cursor_pos(Some((1919, 300)));
+    run_both(
+        [&mut coord_a, &mut coord_b],
+        wms,
+        Duration::from_millis(1200),
+    )
+    .await;
+    assert!(
+        coord_a.is_forwarding_active(),
+        "delays are no reason to go home"
+    );
+    assert!(coord_b.is_remote_controlling_us());
+
+    net.cut(true);
+    run_both(
+        [&mut coord_a, &mut coord_b],
+        wms,
+        Duration::from_millis(2600),
+    )
+    .await;
+    assert_eq!(coord_a.peer_problem(), Some(PeerProblem::Silent));
+    assert!(!coord_a.is_forwarding_active());
+    assert_eq!(wm_a.cursor_pos(), Some((1919, 300)));
+    let _ = coord_a.process_local_cursor_pos(960, 540);
+    assert!(coord_a.process_local_cursor_pos(1919, 540).is_none());
+
+    net.cut(false);
+    wm_a.set_cursor_pos(Some((960, 540)));
+    run_both(
+        [&mut coord_a, &mut coord_b],
+        wms,
+        Duration::from_millis(1200),
+    )
+    .await;
+    assert!(!coord_a.is_remote_controlling_us() && !coord_b.is_remote_controlling_us());
+    wm_a.set_cursor_pos(Some((1919, 540)));
+    run_both(
+        [&mut coord_a, &mut coord_b],
+        wms,
+        Duration::from_millis(1200),
+    )
+    .await;
+    assert!(coord_a.is_forwarding_active() && coord_b.is_remote_controlling_us());
 }

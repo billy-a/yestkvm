@@ -19,6 +19,7 @@ pub struct MockWindowManager {
     monitors: Mutex<Vec<MonitorRect>>,
     cursor: Mutex<Option<(i32, i32)>>,
     mouse_button_held: Mutex<bool>,
+    input_blocked: Mutex<bool>,
 }
 
 impl MockWindowManager {
@@ -37,7 +38,15 @@ impl MockWindowManager {
             monitors: Mutex::new(Vec::new()),
             cursor: Mutex::new(None),
             mouse_button_held: Mutex::new(false),
+            input_blocked: Mutex::new(false),
         }
+    }
+
+    pub fn set_input_blocked(&self, blocked: bool) {
+        *self
+            .input_blocked
+            .lock()
+            .expect("mock input mutex poisoned") = blocked;
     }
 
     pub fn set_icon(&self, window_id: WindowId, icon: IconBitmap) {
@@ -190,6 +199,13 @@ impl WindowManager for MockWindowManager {
             .expect("mock thumbnail mutex poisoned")
             .get(&window_id)
             .cloned())
+    }
+
+    fn input_blocked(&self) -> bool {
+        *self
+            .input_blocked
+            .lock()
+            .expect("mock input mutex poisoned")
     }
 
     fn cursor_pos(&self) -> Option<(i32, i32)> {

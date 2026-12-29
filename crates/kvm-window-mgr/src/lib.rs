@@ -198,6 +198,12 @@ pub trait WindowManager: Send + Sync {
         Ok(None)
     }
 
+    /// Whether the lock screen or an administrator prompt is shown, where programs can't use the
+    /// mouse and keyboard.
+    fn input_blocked(&self) -> bool {
+        false
+    }
+
     /// Queries current virtual-desktop cursor coordinates on the local OS.
     fn cursor_pos(&self) -> Option<(i32, i32)> {
         None

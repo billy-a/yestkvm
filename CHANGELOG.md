@@ -36,6 +36,8 @@ What it does:
   makes them as large as the other apps on your screen. It works right away, also for apps that are already open.
 - When Windows Firewall blocks Yest KVM, for example because its question was clicked away, the window says so and has
   an Allow button. It asks for an administrator once and opens private networks only. `yestkvm diag` shows it too.
+- The mouse stays off a PC where it would be stuck: one that is locked, shows an administrator prompt or has not
+  answered for two seconds. It comes back by itself when that happens while it is there, and the window says why.
 
 ### Changed
 - Balanced streams an app at its own size instead of 1080p at most, so text stays sharp on a larger screen.
@@ -55,6 +57,7 @@ What it does:
 - The cursor of the PC you are not using waits at the right edge of the screen, so "Show desktop" stays away.
 - When the connection is lost while the mouse is on the other PC, the cursor comes back where it left the screen. It
   used to stay where it waited, at the right.
+- Locking your PC with Win+L while the mouse is on the other PC no longer leaves the Windows key held there.
 - The first part of a fast movement over the edge counts. On a slow network it was lost, or the cursor moved and then
   jumped back to the edge.
 - Apps were blown up on a PC with a 2560x1600 screen, or any other size the virtual monitor doesn't have. That monitor

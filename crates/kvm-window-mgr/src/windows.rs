@@ -31,6 +31,14 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
 use windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES;
 use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
+use windows::Win32::System::RemoteDesktop::{
+    WTS_CURRENT_SESSION, WTS_SESSIONSTATE_LOCK, WTSFreeMemory, WTSINFOEXW,
+    WTSQuerySessionInformationW, WTSSessionInfoEx,
+};
+use windows::Win32::System::StationsAndDesktops::{
+    CloseDesktop, DESKTOP_CONTROL_FLAGS, DESKTOP_READOBJECTS, GetUserObjectInformationW,
+    OpenInputDesktop, UOI_NAME,
+};
 use windows::Win32::System::Threading::{
     AttachThreadInput, GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId, OpenProcess,
     OpenProcessToken, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -592,6 +600,10 @@ impl WindowManager for WindowsWindowManager {
         }))
     }
 
+    fn input_blocked(&self) -> bool {
+        session_locked() || secure_desktop_shown()
+    }
+
     fn cursor_pos(&self) -> Option<(i32, i32)> {
         cursor_pos()
     }
@@ -833,6 +845,54 @@ impl WindowManager for WindowsWindowManager {
                 }
             }
         }
+    }
+}
+
+fn session_locked() -> bool {
+    let mut raw = PWSTR::null();
+    let mut len = 0;
+    // SAFETY: Windows allocates the result, which is freed after reading. Its length is checked
+    // before it is read as the struct that belongs to the class.
+    unsafe {
+        if WTSQuerySessionInformationW(
+            None,
+            WTS_CURRENT_SESSION,
+            WTSSessionInfoEx,
+            &raw mut raw,
+            &raw mut len,
+        )
+        .is_err()
+        {
+            return false;
+        }
+        let info = raw.0.cast::<WTSINFOEXW>();
+        let locked = len as usize >= std::mem::size_of::<WTSINFOEXW>()
+            && (*info).Level == 1
+            && (*info).Data.WTSInfoExLevel1.SessionFlags == WTS_SESSIONSTATE_LOCK as i32;
+        WTSFreeMemory(raw.0.cast());
+        locked
+    }
+}
+
+/// Windows shows administrator prompts and the sign-in screen on a desktop of their own, which
+/// normal programs can't even open.
+fn secure_desktop_shown() -> bool {
+    // SAFETY: The handle is closed after its name was read into a buffer of the given size.
+    unsafe {
+        let desktop = match OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_READOBJECTS) {
+            Ok(desktop) => desktop,
+            Err(err) => return err.code() == ERROR_ACCESS_DENIED.to_hresult(),
+        };
+        let mut name = [0u16; 64];
+        let read = GetUserObjectInformationW(
+            HANDLE(desktop.0),
+            UOI_NAME,
+            Some(name.as_mut_ptr().cast()),
+            std::mem::size_of_val(&name) as u32,
+            None,
+        );
+        let _ = CloseDesktop(desktop);
+        read.is_ok() && !String::from_utf16_lossy(&name).starts_with("Default\0")
     }
 }
 
@@ -1535,6 +1595,18 @@ unsafe extern "system" fn win_event_proc(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Prints for 20 seconds whether the lock screen or an administrator prompt is up.
+    #[test]
+    #[ignore = "to look at: cargo test -p kvm-window-mgr -- --ignored --nocapture input_blocked"]
+    fn shows_input_blocked() {
+        for _ in 0..40 {
+            let started = std::time::Instant::now();
+            let state = (session_locked(), secure_desktop_shown());
+            println!("(locked, prompt) = {state:?}, took {:?}", started.elapsed());
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+    }
 
     #[test]
     fn line_breaks_in_a_title_become_spaces() {

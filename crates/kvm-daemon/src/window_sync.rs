@@ -187,6 +187,10 @@ impl UnifiedSwitcherEngine {
         self.thumbnail_cache.len()
     }
 
+    pub fn input_blocked(&self) -> bool {
+        self.window_mgr.input_blocked()
+    }
+
     pub fn cursor_pos(&self) -> Option<(i32, i32)> {
         self.window_mgr.cursor_pos()
     }

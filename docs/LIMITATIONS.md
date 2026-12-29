@@ -4,7 +4,7 @@ What Yest KVM 1.0 can't do, or only does under conditions. [Feature status](FEAT
 
 ## Windows itself
 
-- Ctrl+Alt+Del, the lock screen and administrator (UAC) prompts can't be controlled from the other PC. Use that PC's own keyboard.
+- Ctrl+Alt+Del, the lock screen and administrator (UAC) prompts can't be controlled from the other PC. The mouse comes back when one shows up. Use that PC's own keyboard, then cross over again.
 - Windows of programs that run as administrator, such as Task Manager, ignore the other PC's mouse and keyboard until you turn on Settings > Run as administrator on the PC where they run.
 - Windows 10 and 11, 64-bit Intel and AMD only. On the N editions, install Microsoft's Media Feature Pack first.
 - There is no macOS or Linux version.

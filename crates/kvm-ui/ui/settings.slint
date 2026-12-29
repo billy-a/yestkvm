@@ -51,6 +51,8 @@ export struct ConnectedPeerRow {
     edge: string,
     // Has streaming and the shared Alt+Tab, which work with one PC at a time.
     main: bool,
+    // Why the mouse can't go there now.
+    problem: string,
 }
 
 export struct LocalWindowRow {
@@ -1410,10 +1412,10 @@ export component SettingsWindow inherits Window {
                                             overflow: elide;
                                         }
                                         Text {
-                                            text: p.edge == ""
+                                            text: p.problem != "" ? p.problem : p.edge == ""
                                                 ? "Pick which edge crosses to " + p.name + ". The return edge syncs on its own."
                                                 : "Active edge: " + p.edge + " (return edge synced)";
-                                            color: Theme.ink-secondary;
+                                            color: p.problem != "" ? Theme.warning : Theme.ink-secondary;
                                             font-size: 11px;
                                             overflow: elide;
                                         }
