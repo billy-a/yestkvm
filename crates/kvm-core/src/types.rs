@@ -152,6 +152,8 @@ pub enum StreamInputEvent {
     ReleaseAll,
     /// The viewer was resized: make the streamed window this many pixels, so it stays 1:1.
     Resize { width: u32, height: u32 },
+    /// How large the app should look, as a Windows display scale in percent.
+    Scale { percent: u32 },
 }
 
 impl StreamInputEvent {

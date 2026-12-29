@@ -1026,3 +1026,27 @@ async fn click_on_a_sent_app_toggles_its_window_on_the_peer() {
     }
     assert!(host.peer_used_sent_app_within(Duration::from_secs(5)));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_pc_that_shows_an_app_sets_its_size() {
+    let (id_a, sess_a, id_b, sess_b, _listener) = make_paired_sessions().await;
+    let mut coord = streaming_coordinator(&sess_a, id_a, id_b, MockWindowManager::default());
+    coord.register_outbound_stream(9, StreamTarget::Window(WindowId(5)));
+    assert_eq!(coord.app_scale(), None);
+    for (stream_id, percent) in [(9, 150), (77, 200)] {
+        sess_b
+            .send_control(ControlMessage::WindowStreamInput {
+                stream_id,
+                event: StreamInputEvent::Scale { percent },
+            })
+            .unwrap();
+    }
+    for _ in 0..6 {
+        let _ = tokio::time::timeout(Duration::from_millis(100), coord.step()).await;
+    }
+    assert_eq!(
+        coord.app_scale(),
+        Some(150),
+        "not from a stream it doesn't have"
+    );
+}

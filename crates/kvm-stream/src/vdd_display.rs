@@ -1,7 +1,9 @@
 //! Windows display topology for the virtual monitor: CCD detection, Extend / Detach without
 //! elevation, evacuating windows before a detach, and `WM_DISPLAYCHANGE` notifications.
 
-use kvm_core::{DisplayOutputInfo, VddState};
+use crate::ViewingScreen;
+use crate::monitor_scale::set_monitor_scale;
+use kvm_core::{DisplayOutputInfo, DpiScale, VddState};
 use std::time::{Duration, Instant};
 use windows::Win32::Devices::Display::{
     DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
@@ -22,7 +24,8 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{
-    DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
+    DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor,
+    MDT_EFFECTIVE_DPI, SetThreadDpiAwarenessContext,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, EnumWindows, GA_ROOT, GWL_EXSTYLE,
@@ -207,7 +210,7 @@ fn query_config(
     Err("QueryDisplayConfig kept failing while the display layout was changing".into())
 }
 
-fn source_name(path: &DISPLAYCONFIG_PATH_INFO) -> String {
+pub(crate) fn source_name(path: &DISPLAYCONFIG_PATH_INFO) -> String {
     let mut req = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
         header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
             r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
@@ -258,11 +261,15 @@ fn to_target_path(path: &DISPLAYCONFIG_PATH_INFO) -> TargetPath {
     }
 }
 
+pub(crate) fn active_config() -> Vec<DISPLAYCONFIG_PATH_INFO> {
+    query_config(QDC_ONLY_ACTIVE_PATHS)
+        .map(|(paths, _)| paths)
+        .unwrap_or_default()
+}
+
 /// Snapshot of the currently active display paths.
 pub fn active_paths() -> Vec<TargetPath> {
-    query_config(QDC_ONLY_ACTIVE_PATHS)
-        .map(|(paths, _)| paths.iter().map(to_target_path).collect())
-        .unwrap_or_default()
+    active_config().iter().map(to_target_path).collect()
 }
 
 fn has_extended_virtual(paths: &[TargetPath]) -> bool {
@@ -373,12 +380,21 @@ fn current_mode(gdi: &str, index: ENUM_DISPLAY_SETTINGS_MODE) -> Option<DEVMODEW
     .then_some(mode)
 }
 
-/// Picks the listed mode matching `want`, preferring the closest refresh rate.
-fn matching_mode(gdi: &str, want: (u32, u32, u32)) -> Option<DEVMODEW> {
-    (0u32..)
-        .map_while(|i| current_mode(gdi, ENUM_DISPLAY_SETTINGS_MODE(i)))
-        .filter(|m| m.dmPelsWidth == want.0 && m.dmPelsHeight == want.1)
-        .min_by_key(|m| m.dmDisplayFrequency.abs_diff(want.2))
+/// The smallest of `modes` (width, height, Hz) that a screen of `want` pixels fits in, or the
+/// largest there is. Of the same size the one closest to 60 Hz.
+fn closest_mode(
+    modes: impl Iterator<Item = (u32, u32, u32)>,
+    want: (u32, u32),
+) -> Option<(u32, u32, u32)> {
+    modes.min_by_key(|(w, h, hz)| {
+        let pixels = i64::from(*w) * i64::from(*h);
+        let too_small = *w < want.0 || *h < want.1;
+        (
+            too_small,
+            if too_small { -pixels } else { pixels },
+            hz.abs_diff(60),
+        )
+    })
 }
 
 fn apply_mode(gdi: &str, mode: &DEVMODEW, flags: CDS_TYPE) -> bool {
@@ -390,11 +406,8 @@ fn apply_mode(gdi: &str, mode: &DEVMODEW, flags: CDS_TYPE) -> bool {
     }
 }
 
-/// Parks the virtual monitor and matches `want` (width, height, Hz) if offered.
-fn place_virtual(
-    outputs: &[DisplayOutputInfo],
-    want: Option<(u32, u32, u32)>,
-) -> Result<(), String> {
+/// Parks the virtual monitor and makes it as large as `want` (width, height), if given.
+fn place_virtual(outputs: &[DisplayOutputInfo], want: Option<(u32, u32)>) -> Result<(), String> {
     let virt = outputs
         .iter()
         .find(|o| o.is_virtual)
@@ -412,11 +425,14 @@ fn place_virtual(
         .ok_or_else(|| "cannot read the virtual monitor mode".to_string())?;
     let mut fields = DM_POSITION;
     // The driver starts at 800x600; give it a usable desktop when the peer size is unknown.
-    let want = want.or_else(|| (mode.dmPelsWidth < 1280).then_some((1920, 1080, 60)));
-    if let Some(found) = want.and_then(|w| matching_mode(&virt.monitor_id, w)) {
-        mode.dmPelsWidth = found.dmPelsWidth;
-        mode.dmPelsHeight = found.dmPelsHeight;
-        mode.dmDisplayFrequency = found.dmDisplayFrequency;
+    let want = want.or_else(|| (mode.dmPelsWidth < 1280).then_some((1920, 1080)));
+    let offered = (0u32..)
+        .map_while(|i| current_mode(&virt.monitor_id, ENUM_DISPLAY_SETTINGS_MODE(i)))
+        .map(|m| (m.dmPelsWidth, m.dmPelsHeight, m.dmDisplayFrequency));
+    if let Some((width, height, hz)) = want.and_then(|want| closest_mode(offered, want)) {
+        mode.dmPelsWidth = width;
+        mode.dmPelsHeight = height;
+        mode.dmDisplayFrequency = hz;
         fields |= DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY;
     }
     mode.dmFields = fields;
@@ -435,22 +451,37 @@ fn place_virtual(
     Ok(())
 }
 
-/// Makes the virtual monitor a separate desktop. Returns its GDI name.
-/// Needs no elevation.
-pub fn extend_virtual_display(want: Option<(u32, u32, u32)>) -> Result<String, String> {
-    let _topology = TOPOLOGY.lock().unwrap_or_else(|e| e.into_inner());
-    let _dpi = DpiAware::enter();
-    ensure_extended()?;
-    let outputs = crate::probe_display_outputs();
-    if let Err(err) = place_virtual(&outputs, want) {
-        tracing::warn!(%err, "virtual monitor kept at its default position");
-    }
-    std::thread::sleep(Duration::from_millis(300));
+fn virtual_monitor() -> Option<String> {
     crate::probe_display_outputs()
         .into_iter()
         .find(|o| o.is_virtual)
         .map(|o| o.monitor_id)
-        .ok_or_else(|| "virtual monitor is not active after Extend".into())
+}
+
+pub fn scale_virtual_display(percent: u32) -> Result<u32, String> {
+    let _topology = TOPOLOGY.lock().unwrap_or_else(|e| e.into_inner());
+    let gdi = virtual_monitor().ok_or("the virtual monitor is off")?;
+    set_monitor_scale(&gdi, percent)
+}
+
+/// Makes the virtual monitor a separate desktop. Returns its GDI name.
+/// Needs no elevation.
+pub fn extend_virtual_display(screen: Option<ViewingScreen>) -> Result<String, String> {
+    let _topology = TOPOLOGY.lock().unwrap_or_else(|e| e.into_inner());
+    let _dpi = DpiAware::enter();
+    ensure_extended()?;
+    let outputs = crate::probe_display_outputs();
+    if let Err(err) = place_virtual(&outputs, screen.map(|s| (s.width, s.height))) {
+        tracing::warn!(%err, "virtual monitor kept at its default position");
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    let gdi = virtual_monitor().ok_or("virtual monitor is not active after Extend")?;
+    if let Some(screen) = screen
+        && let Err(err) = set_monitor_scale(&gdi, screen.scale)
+    {
+        tracing::warn!(%err, "apps on the virtual monitor keep their own scale");
+    }
+    Ok(gdi)
 }
 
 struct Evacuation {
@@ -677,6 +708,19 @@ pub fn window_in_rects(window: u64, rects: &[ScreenRect]) -> Option<bool> {
         })
         .collect();
     Some(center_inside(rect, &areas))
+}
+
+/// Display scale in percent of the monitor that `window` is on.
+pub fn window_scale(window: u64) -> Option<u32> {
+    let _dpi = DpiAware::enter();
+    let hwnd = hwnd_from(window).ok()?;
+    let (mut x, mut y) = (0, 0);
+    // SAFETY: Reads the DPI of a monitor into locals.
+    unsafe {
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &raw mut x, &raw mut y).ok()?;
+    }
+    Some(DpiScale::from_dpi(x).0)
 }
 
 /// Shows `window` again without activating it, if it is minimized. Returns whether it was.
@@ -1063,6 +1107,37 @@ mod tests {
         std::thread::sleep(Duration::from_millis(300));
         assert!(!is_minimized(window));
         crate::win_viewer::close_hwnd(window);
+    }
+
+    #[test]
+    fn the_virtual_monitor_is_large_enough_for_the_other_screen() {
+        // What the driver offers, as Windows lists it.
+        let modes = || {
+            [
+                (800, 600),
+                (1366, 768),
+                (1920, 1080),
+                (2560, 1440),
+                (3840, 2160),
+            ]
+            .into_iter()
+            .flat_map(|(w, h)| [30, 60, 120].map(|hz| (w, h, hz)))
+        };
+        let pick = |w, h| closest_mode(modes(), (w, h));
+        assert_eq!(pick(1920, 1080), Some((1920, 1080, 60)));
+        assert_eq!(pick(2560, 1600), Some((3840, 2160, 60)), "a 16:10 laptop");
+        assert_eq!(pick(1366, 768), Some((1366, 768, 60)));
+        assert_eq!(
+            pick(1080, 1920),
+            Some((3840, 2160, 60)),
+            "turned on its side"
+        );
+        assert_eq!(
+            pick(5120, 2880),
+            Some((3840, 2160, 60)),
+            "nothing is as large"
+        );
+        assert_eq!(closest_mode(std::iter::empty(), (1920, 1080)), None);
     }
 
     #[test]

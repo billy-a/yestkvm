@@ -66,6 +66,9 @@ pub struct Options {
     pub switch_hotkey: Option<Hotkey>,
     /// Turns the cursor lock on and off.
     pub lock_hotkey: Option<Hotkey>,
+    /// How large apps of the other PC look here, as a Windows display scale in percent. `None`
+    /// is like everything else on the screen.
+    pub app_size: Option<u32>,
 }
 
 impl Default for Options {
@@ -81,13 +84,14 @@ impl Default for Options {
             connect_on_start: true,
             switch_hotkey: None,
             lock_hotkey: None,
+            app_size: None,
         }
     }
 }
 
 impl Options {
     /// Names [`Options::set`] takes, as used on the command line.
-    pub const NAMES: [&'static str; 10] = [
+    pub const NAMES: [&'static str; 11] = [
         "clipboard-direction",
         "clipboard-text",
         "clipboard-images",
@@ -98,6 +102,7 @@ impl Options {
         "connect-on-start",
         "switch-hotkey",
         "lock-hotkey",
+        "app-size",
     ];
 
     /// Changes one option by name. The error is meant for the user.
@@ -111,6 +116,11 @@ impl Options {
             "" | "off" | "none" => Ok(None),
             keys => keys.parse().map(Some),
         };
+        let percent = || match value.trim().trim_end_matches('%').parse() {
+            _ if value.trim().eq_ignore_ascii_case("auto") => Ok(None),
+            Ok(percent @ 100..=300) => Ok(Some(percent)),
+            _ => Err(format!("{name} is auto or 100 to 300 percent.")),
+        };
         let mut new = *self;
         match name {
             "clipboard-direction" => new.clipboard_direction = value.parse()?,
@@ -123,6 +133,7 @@ impl Options {
             "connect-on-start" => new.connect_on_start = on_off()?,
             "switch-hotkey" => new.switch_hotkey = hotkey()?,
             "lock-hotkey" => new.lock_hotkey = hotkey()?,
+            "app-size" => new.app_size = percent()?,
             _ => return Err(format!("Unknown option \"{name}\".")),
         }
         if new.switch_hotkey.is_some() && new.switch_hotkey == new.lock_hotkey {
@@ -147,6 +158,9 @@ impl Options {
             "connect-on-start" => on_off(self.connect_on_start),
             "switch-hotkey" => hotkey(self.switch_hotkey),
             "lock-hotkey" => hotkey(self.lock_hotkey),
+            "app-size" => self
+                .app_size
+                .map_or_else(|| "auto".into(), |p| p.to_string()),
             _ => return None,
         })
     }
@@ -338,6 +352,7 @@ mod tests {
                 "clipboard-direction" => "receive",
                 "switch-hotkey" => "Ctrl+Alt+S",
                 "lock-hotkey" => "Pause",
+                "app-size" => "175",
                 "peer-sound" | "send-microphone" | "send-gamepad" => "on",
                 _ => "off",
             };
@@ -349,9 +364,14 @@ mod tests {
         assert!(options.set("lock-hotkey", "ctrl+alt+s").is_err());
         assert!(options.set("clipboard-files", "maybe").is_err());
         assert!(options.set("nope", "on").is_err());
+        assert!(options.set("app-size", "50").is_err());
         assert_eq!(options, before);
         options.set("switch-hotkey", "").unwrap();
         assert_eq!(options.switch_hotkey, None);
+        options.set("app-size", "125%").unwrap();
+        assert_eq!(options.app_size, Some(125));
+        options.set("app-size", "Auto").unwrap();
+        assert_eq!(options.app_size, None);
     }
 
     #[test]

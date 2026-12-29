@@ -584,13 +584,13 @@ fn collect_missing_image_hashes(entries: &[OverlayWindowItem], cache: &UiCache) 
 fn quality_fields(saved: &str) -> (String, i32, i32, i32) {
     use kvm_stream::StreamQualityPreset;
     let quality = StreamQualityPreset::from_str_lossy(saved);
-    let (id, height) = match quality {
-        StreamQualityPreset::Custom { max_height, .. } => ("custom".to_string(), max_height),
-        preset => (preset.to_string(), preset.max_dimensions().1),
+    let id = match quality {
+        StreamQualityPreset::Custom { .. } => "custom".to_string(),
+        preset => preset.to_string(),
     };
     (
         id,
-        height as i32,
+        quality.max_height() as i32,
         i32::from(quality.max_fps()),
         (quality.bitrate_kbps() / 1000) as i32,
     )
@@ -759,6 +759,8 @@ fn apply_setup_snapshot(
     s.set_send_microphone(options.send_microphone);
     s.set_send_gamepad(options.send_gamepad);
     s.set_connect_on_start(options.connect_on_start);
+    s.set_app_size(options.get("app-size").unwrap_or_default().into());
+    s.set_screen_scale((s.window().scale_factor() * 100.0).round() as i32);
     // Only after a change, so a refresh does not overwrite what is being typed.
     let hotkeys = (options.switch_hotkey, options.lock_hotkey);
     if cache.last_synced_hotkeys != Some(hotkeys) {
@@ -3127,10 +3129,7 @@ mod tests {
     #[test]
     fn presets_show_the_values_they_stream_at() {
         assert_eq!(quality_fields("lite"), ("lite".into(), 720, 30, 6));
-        assert_eq!(
-            quality_fields("balanced"),
-            ("balanced".into(), 1080, 60, 12)
-        );
+        assert_eq!(quality_fields("balanced"), ("balanced".into(), 0, 60, 12));
         assert_eq!(quality_fields("game"), ("game".into(), 1440, 60, 20));
         assert_eq!(
             quality_fields("custom native 120fps 50mbps"),
@@ -3386,6 +3385,8 @@ mod tests {
             ..driver_row("gamepad")
         });
         ui.set_monitor_driver(driver_row("monitor"));
+        ui.set_window_streaming_enabled(true);
+        ui.set_screen_scale(150);
         let peer = |name: &str, microphone, gamepad| ConnectedPeer {
             peer_id: PeerId::from_bytes([1; 32]),
             display_name: name.into(),

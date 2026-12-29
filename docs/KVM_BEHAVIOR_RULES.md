@@ -301,7 +301,7 @@ A UI toggle or control never counts as an implemented feature on its own.
 
 1. Separates WGC/GDI capture, MF H.264 encode/decode, encrypted multiplexed TCP video framing, DXGI presentation, and input forwarding (`kvm-stream`).
 2. Uses hardware H.264 encoders (`AMF` / `NVENC` / `QSV`) with automatic built-in software MFT failover.
-3. Offers quality presets (`Lite 30fps`, `Balanced 60fps`, `Game 60fps`).
+3. Offers quality presets (`Lite 30fps`, `Balanced 60fps`, `Game 60fps`). The virtual monitor gets the smallest size its driver has that the screen of the viewing PC fits in, and the scale that PC asks for: the one set under App size, or the scale of the screen the app is shown on. Setting the scale uses a request Microsoft does not document. When Windows refuses it, apps keep the scale they had.
 4. Uses `LatestFrameSlot` single-slot handoff so stale frames drop cleanly without adding latency.
 5. **Architectural honesty:** Remote display/window streaming renders inside a native DXGI window (`Yest KVM Remote Display Viewer` / `Yest KVM Streamed Window`) and does not pretend to create a kernel-native extended desktop across PCs.
 

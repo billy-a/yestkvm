@@ -87,6 +87,8 @@ pub struct SessionCoordinator {
     outbound_streams: HashMap<u64, StreamTarget>,
     /// Size of the peer's viewer per stream, and whether the app was maximized at the last look.
     viewer_sizes: HashMap<u64, ((i32, i32), bool)>,
+    /// Display scale the peer wants for the apps on the virtual monitor.
+    app_scale: Option<u32>,
     /// Streamed windows on a real monitor that got the size of the viewer.
     resized: HashMap<WindowId, kvm_stream::ResizedWindow>,
     /// Non-modifier keys a stream viewer is holding down, as `(scan_code, virtual_key)`.
@@ -237,6 +239,7 @@ impl SessionCoordinator {
             drag_edge_since: None,
             outbound_streams: HashMap::new(),
             viewer_sizes: HashMap::new(),
+            app_scale: None,
             resized: HashMap::new(),
             stream_keys: Vec::new(),
             viewer_return_tx: None,
@@ -1027,6 +1030,22 @@ impl SessionCoordinator {
                 let _ = kvm_stream::resize_sent_window(window.0, *size, &self.virtual_rects, None);
             }
             *was_maximized = maximized;
+        }
+    }
+
+    pub const fn app_scale(&self) -> Option<u32> {
+        self.app_scale
+    }
+
+    /// Gives the apps on the virtual monitor the size of their viewers again. They change it
+    /// themselves when the scale of that monitor changes.
+    pub fn refit_sent_windows(&self) {
+        for (stream_id, (size, _)) in &self.viewer_sizes {
+            if let Some(StreamTarget::Window(window)) = self.outbound_streams.get(stream_id)
+                && kvm_stream::window_in_rects(window.0, &self.virtual_rects) == Some(true)
+            {
+                let _ = kvm_stream::resize_sent_window(window.0, *size, &self.virtual_rects, None);
+            }
         }
     }
 
@@ -1911,6 +1930,7 @@ impl SessionCoordinator {
                     }
                 }
             }
+            StreamInputEvent::Scale { percent } => self.app_scale = Some(percent),
             StreamInputEvent::MouseButton { button, pressed } => {
                 self.inbound_mouse_buttons.set_pressed(button, pressed);
                 let _ = self

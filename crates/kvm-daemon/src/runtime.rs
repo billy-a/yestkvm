@@ -35,10 +35,10 @@ use kvm_proto::{
     PeerAuthPolicy, StaticKeypair, TransportError, TransportSession, VideoStreamBroker,
 };
 use kvm_stream::{
-    StreamCapabilities, StreamQualityPreset, WindowStreamReceiverHandle, WindowStreamSenderHandle,
-    align_and_clamp_dimensions, derive_stream_auth_token, detach_virtual_display,
-    encode_video_preamble, extend_virtual_display, generate_stream_key, probe_display_outputs,
-    probe_local_stream_capabilities, vdd_state, watch_display_changes,
+    StreamCapabilities, StreamQualityPreset, ViewingScreen, WindowStreamReceiverHandle,
+    WindowStreamSenderHandle, align_and_clamp_dimensions, derive_stream_auth_token,
+    detach_virtual_display, encode_video_preamble, extend_virtual_display, generate_stream_key,
+    probe_display_outputs, probe_local_stream_capabilities, vdd_state, watch_display_changes,
 };
 use kvm_window_mgr::mock::MockWindowManager;
 use kvm_window_mgr::{FocusResult, WindowManager};
@@ -3570,7 +3570,7 @@ async fn release_virtual_display() {
 /// Adds the virtual monitor, where apps sent to the peer live. Nothing is shown on the peer until
 /// an app is moved there.
 async fn turn_on_virtual_display(state: &SharedState) -> Result<String, String> {
-    let want = {
+    let screen = {
         let guard = state.lock().expect("ipc snapshot mutex");
         if guard.cmd_tx.is_none() {
             return Err("Connect to the other PC first.".into());
@@ -3584,9 +3584,13 @@ async fn turn_on_virtual_display(state: &SharedState) -> Result<String, String> 
             .iter()
             .filter(|m| m.peer_id != guard.local_peer_id)
             .min_by_key(|m| (m.monitor.x != 0) || (m.monitor.y != 0))
-            .map(|m| (m.monitor.width as u32, m.monitor.height as u32, 60))
+            .map(|m| ViewingScreen {
+                width: m.monitor.width.max(0) as u32,
+                height: m.monitor.height.max(0) as u32,
+                scale: m.monitor.dpi_scale.0,
+            })
     };
-    tokio::task::spawn_blocking(move || extend_virtual_display(want))
+    tokio::task::spawn_blocking(move || extend_virtual_display(screen))
         .await
         .map_err(|e| format!("extend task failed: {e}"))??;
     set_vdd_marker(true);
@@ -3595,13 +3599,9 @@ async fn turn_on_virtual_display(state: &SharedState) -> Result<String, String> 
 
 /// What the PC showing a stream asks the sending PC for.
 fn quality_message(stream_id: u64, quality: StreamQualityPreset) -> ControlMessage {
-    let max_height = match quality {
-        StreamQualityPreset::Custom { max_height, .. } => max_height,
-        preset => preset.max_dimensions().1,
-    };
     ControlMessage::WindowStreamQuality {
         stream_id,
-        max_height,
+        max_height: quality.max_height(),
         fps: quality.max_fps(),
         bitrate_kbps: quality.bitrate_kbps(),
     }
@@ -3781,6 +3781,11 @@ struct ActiveVideoStreams {
     closing: Vec<std::thread::JoinHandle<()>>,
     /// Hash of the app icon each viewer shows.
     viewer_icons: HashMap<u64, [u8; 32]>,
+    /// App size asked for by each viewer.
+    viewer_scales: HashMap<u64, u32>,
+    /// Scale the virtual monitor was given for the peer, and the task that is doing it.
+    virtual_scale: Option<u32>,
+    scaling: Option<tokio::task::JoinHandle<()>>,
     drag_released_seq: u64,
     async_tx: mpsc::Sender<StreamAsyncEvent>,
     async_rx: mpsc::Receiver<StreamAsyncEvent>,
@@ -3829,6 +3834,9 @@ impl ActiveVideoStreams {
             asked_for: HashMap::new(),
             closing: Vec::new(),
             viewer_icons: HashMap::new(),
+            viewer_scales: HashMap::new(),
+            virtual_scale: None,
+            scaling: None,
             drag_released_seq: 0,
             async_tx,
             async_rx,
@@ -4048,6 +4056,58 @@ impl ActiveVideoStreams {
                 tracing::debug!(%err, window_id = ?id, "app on the virtual monitor not streamed");
                 let _ = self.send_home(id);
             }
+        }
+    }
+
+    /// Tells the peer how large its apps should look here: as the user has set it, or like
+    /// everything else on the screen their window is on.
+    fn sync_viewer_scales(&mut self, coordinator: &SessionCoordinator) {
+        self.viewer_scales
+            .retain(|id, _| self.receivers.contains_key(id));
+        for (id, receiver) in &self.receivers {
+            let Some(window) = receiver
+                .viewer_window()
+                .filter(|_| !receiver.stats().is_display)
+            else {
+                continue;
+            };
+            let Some(percent) = coordinator
+                .options()
+                .app_size
+                .or_else(|| kvm_stream::window_scale(window.0))
+            else {
+                continue;
+            };
+            if self.viewer_scales.insert(*id, percent) != Some(percent) {
+                coordinator.send_stream_input(*id, StreamInputEvent::Scale { percent });
+            }
+        }
+    }
+
+    /// Gives the virtual monitor the scale the peer asked for.
+    fn sync_virtual_scale(&mut self, coordinator: &SessionCoordinator) {
+        // Apps follow the new scale on their own time and change their size with it.
+        const SETTLE: Duration = Duration::from_millis(700);
+        if coordinator.virtual_rects().is_empty() {
+            self.virtual_scale = None;
+            return;
+        }
+        if let Some(task) = self.scaling.take_if(|t| t.is_finished()) {
+            drop(task);
+            coordinator.refit_sent_windows();
+        }
+        if self.scaling.is_some() || coordinator.app_scale() == self.virtual_scale {
+            return;
+        }
+        self.virtual_scale = coordinator.app_scale();
+        if let Some(percent) = self.virtual_scale {
+            self.scaling = Some(tokio::task::spawn_blocking(move || {
+                match kvm_stream::scale_virtual_display(percent) {
+                    Ok(got) => tracing::info!(percent, got, "scale of the virtual monitor"),
+                    Err(err) => tracing::warn!(%err, "apps keep their own scale"),
+                }
+                std::thread::sleep(SETTLE);
+            }));
         }
     }
 
@@ -5873,6 +5933,8 @@ async fn run_active_session(
                 video_streams.follow_sent_app_picked_here(&mut coordinator);
                 coordinator.set_viewer_windows(&video_streams.viewer_windows());
                 video_streams.sync_viewer_icons(&coordinator);
+                video_streams.sync_viewer_scales(&coordinator);
+                video_streams.sync_virtual_scale(&coordinator);
                 sync_ipc_snapshot(
                     ipc_state,
                     &coordinator,

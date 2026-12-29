@@ -1,6 +1,8 @@
 //! Hardware-accelerated per-window video streaming (`WGC + Media Foundation H.264 + DXGI`),
 //! encrypted dedicated TCP media transport (`ChaCha20-Poly1305`), and viewer input capture.
 
+#[cfg(target_os = "windows")]
+mod monitor_scale;
 mod rate;
 pub mod refine;
 pub mod session;
@@ -137,10 +139,21 @@ impl StreamQualityPreset {
     pub const fn max_dimensions(self) -> (u32, u32) {
         match self {
             Self::Lite => (1280, 720),
-            Self::Balanced => (1920, 1080),
+            // Still text is only exact at the window's own size.
+            Self::Balanced => NATIVE_MAX,
             Self::GameLowLatency => (2560, 1440),
             Self::Custom { max_height: 0, .. } => NATIVE_MAX,
             Self::Custom { max_height, .. } => (max_height * 16 / 9, max_height),
+        }
+    }
+}
+
+impl StreamQualityPreset {
+    /// Height the picture is made smaller to, 0 when it keeps the size of the window.
+    pub const fn max_height(self) -> u32 {
+        match self.max_dimensions() {
+            NATIVE_MAX => 0,
+            (_, height) => height,
         }
     }
 }
@@ -310,16 +323,38 @@ pub fn uninstall_vdd_driver_elevated() -> i32 {
     }
 }
 
-/// Extends the desktop onto the virtual monitor and returns its GDI name.
-/// `want` is the preferred `(width, height, refresh)`.
-pub fn extend_virtual_display(want: Option<(u32, u32, u32)>) -> Result<String, String> {
+/// The screen that will show what is on the virtual monitor.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct ViewingScreen {
+    pub width: u32,
+    pub height: u32,
+    /// Display scale in percent.
+    pub scale: u32,
+}
+
+/// Extends the desktop onto the virtual monitor and returns its GDI name. The monitor becomes at
+/// least as large as `screen` if the driver can, with the same scale.
+pub fn extend_virtual_display(screen: Option<ViewingScreen>) -> Result<String, String> {
     #[cfg(target_os = "windows")]
     {
-        vdd_display::extend_virtual_display(want)
+        vdd_display::extend_virtual_display(screen)
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = want;
+        let _ = screen;
+        Err("Virtual displays are Windows-only.".into())
+    }
+}
+
+/// Changes how large everything on the virtual monitor is, in percent. Returns the scale it got.
+pub fn scale_virtual_display(percent: u32) -> Result<u32, String> {
+    #[cfg(target_os = "windows")]
+    {
+        vdd_display::scale_virtual_display(percent)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = percent;
         Err("Virtual displays are Windows-only.".into())
     }
 }
@@ -340,7 +375,7 @@ pub fn detach_virtual_display() -> Result<(usize, usize), String> {
 pub use vdd_display::{
     ResizedWindow, SavedPlacement, ScreenRect, cursor_on_taskbar, is_maximized, is_minimized,
     minimize_window, park_window, resize_sent_window, undo_resize, unminimize_window,
-    unpark_window, window_in_rects,
+    unpark_window, window_in_rects, window_scale,
 };
 
 #[cfg(not(target_os = "windows"))]
@@ -349,6 +384,9 @@ mod no_parking {
     #[derive(Clone, Copy)]
     pub struct SavedPlacement(());
     pub fn window_in_rects(_window: u64, _rects: &[ScreenRect]) -> Option<bool> {
+        None
+    }
+    pub fn window_scale(_window: u64) -> Option<u32> {
         None
     }
     pub fn park_window(_window: u64, _rect: ScreenRect) -> Result<SavedPlacement, String> {
@@ -386,7 +424,7 @@ mod no_parking {
 pub use no_parking::{
     ResizedWindow, SavedPlacement, ScreenRect, cursor_on_taskbar, is_maximized, is_minimized,
     minimize_window, park_window, resize_sent_window, undo_resize, unminimize_window,
-    unpark_window, window_in_rects,
+    unpark_window, window_in_rects, window_scale,
 };
 
 /// Signals whenever Windows reports a display layout change. Never fires elsewhere.
