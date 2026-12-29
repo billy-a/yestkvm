@@ -31,6 +31,9 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
 use windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES;
 use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
+use windows::Win32::System::Power::{
+    ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, EXECUTION_STATE, SetThreadExecutionState,
+};
 use windows::Win32::System::RemoteDesktop::{
     WTS_CURRENT_SESSION, WTS_SESSIONSTATE_LOCK, WTSFreeMemory, WTSINFOEXW,
     WTSQuerySessionInformationW, WTSSessionInfoEx,
@@ -602,6 +605,16 @@ impl WindowManager for WindowsWindowManager {
 
     fn input_blocked(&self) -> bool {
         session_locked() || secure_desktop_shown()
+    }
+
+    fn stay_awake(&self, screen_too: bool) {
+        let screen = if screen_too {
+            ES_DISPLAY_REQUIRED
+        } else {
+            EXECUTION_STATE(0)
+        };
+        // SAFETY: Without `ES_CONTINUOUS` it only resets the idle timers once.
+        unsafe { SetThreadExecutionState(ES_SYSTEM_REQUIRED | screen) };
     }
 
     fn cursor_pos(&self) -> Option<(i32, i32)> {

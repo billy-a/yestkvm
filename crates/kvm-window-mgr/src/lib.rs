@@ -204,6 +204,9 @@ pub trait WindowManager: Send + Sync {
         false
     }
 
+    /// Starts the time over after which Windows turns the screen off or goes to sleep.
+    fn stay_awake(&self, _screen_too: bool) {}
+
     /// Queries current virtual-desktop cursor coordinates on the local OS.
     fn cursor_pos(&self) -> Option<(i32, i32)> {
         None

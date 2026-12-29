@@ -62,6 +62,8 @@ pub struct Options {
     pub send_gamepad: bool,
     /// Connect to the last PC when Yest KVM starts.
     pub connect_on_start: bool,
+    /// Connected PCs don't go to sleep while this one is used.
+    pub keep_awake: bool,
     /// Moves the mouse and keyboard to the other PC and back.
     pub switch_hotkey: Option<Hotkey>,
     /// Turns the cursor lock on and off.
@@ -82,6 +84,7 @@ impl Default for Options {
             send_microphone: false,
             send_gamepad: false,
             connect_on_start: true,
+            keep_awake: false,
             switch_hotkey: None,
             lock_hotkey: None,
             app_size: None,
@@ -91,7 +94,7 @@ impl Default for Options {
 
 impl Options {
     /// Names [`Options::set`] takes, as used on the command line.
-    pub const NAMES: [&'static str; 11] = [
+    pub const NAMES: [&'static str; 12] = [
         "clipboard-direction",
         "clipboard-text",
         "clipboard-images",
@@ -100,6 +103,7 @@ impl Options {
         "send-microphone",
         "send-gamepad",
         "connect-on-start",
+        "keep-awake",
         "switch-hotkey",
         "lock-hotkey",
         "app-size",
@@ -131,6 +135,7 @@ impl Options {
             "send-microphone" => new.send_microphone = on_off()?,
             "send-gamepad" => new.send_gamepad = on_off()?,
             "connect-on-start" => new.connect_on_start = on_off()?,
+            "keep-awake" => new.keep_awake = on_off()?,
             "switch-hotkey" => new.switch_hotkey = hotkey()?,
             "lock-hotkey" => new.lock_hotkey = hotkey()?,
             "app-size" => new.app_size = percent()?,
@@ -156,6 +161,7 @@ impl Options {
             "send-microphone" => on_off(self.send_microphone),
             "send-gamepad" => on_off(self.send_gamepad),
             "connect-on-start" => on_off(self.connect_on_start),
+            "keep-awake" => on_off(self.keep_awake),
             "switch-hotkey" => hotkey(self.switch_hotkey),
             "lock-hotkey" => hotkey(self.lock_hotkey),
             "app-size" => self
@@ -353,7 +359,7 @@ mod tests {
                 "switch-hotkey" => "Ctrl+Alt+S",
                 "lock-hotkey" => "Pause",
                 "app-size" => "175",
-                "peer-sound" | "send-microphone" | "send-gamepad" => "on",
+                "peer-sound" | "send-microphone" | "send-gamepad" | "keep-awake" => "on",
                 _ => "off",
             };
             assert_ne!(options.get(name).as_deref(), Some(value), "{name}");

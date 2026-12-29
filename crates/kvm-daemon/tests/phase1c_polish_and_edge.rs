@@ -310,6 +310,10 @@ impl WindowManager for SharedWindowMgr {
     fn input_blocked(&self) -> bool {
         self.0.input_blocked()
     }
+
+    fn stay_awake(&self, screen_too: bool) {
+        self.0.stay_awake(screen_too);
+    }
 }
 
 #[tokio::test]
@@ -2189,6 +2193,32 @@ async fn a_pc_that_gets_locked_gives_the_mouse_back() {
     run_both([&mut coord_a, &mut coord_b], wms, short).await;
     assert_eq!(coord_a.peer_problem(), None);
     assert!(coord_a.process_local_cursor_pos(1919, 540).is_some());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pc_that_is_used_keeps_the_other_awake_when_asked_or_when_the_mouse_is_there() {
+    let (mut coord_a, wm_a, mut coord_b, wm_b) = linked_pair().await;
+    coord_a.keep_awake(false);
+    step_for(&mut coord_b, &wm_b, 3).await;
+    assert_eq!((wm_a.kept_awake(), wm_b.kept_awake()), (vec![], vec![]));
+
+    coord_a.keep_awake(true);
+    step_for(&mut coord_b, &wm_b, 3).await;
+    assert_eq!((wm_a.kept_awake(), wm_b.kept_awake()), (vec![], vec![true]));
+
+    coord_a.switch_pc();
+    coord_a.keep_awake(false);
+    step_for(&mut coord_b, &wm_b, 3).await;
+    assert_eq!(wm_a.kept_awake(), [true], "Windows sees no input here");
+    assert_eq!(wm_b.kept_awake(), [true, true]);
+    coord_a.switch_pc();
+
+    // A locked PC keeps running, but its screen may go off.
+    wm_b.set_input_blocked(true);
+    coord_b.leave_unusable_pc();
+    coord_a.keep_awake(true);
+    step_for(&mut coord_b, &wm_b, 5).await;
+    assert_eq!(wm_b.kept_awake(), [true, true, false]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

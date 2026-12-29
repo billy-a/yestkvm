@@ -191,6 +191,10 @@ impl UnifiedSwitcherEngine {
         self.window_mgr.input_blocked()
     }
 
+    pub fn stay_awake(&self, screen_too: bool) {
+        self.window_mgr.stay_awake(screen_too);
+    }
+
     pub fn cursor_pos(&self) -> Option<(i32, i32)> {
         self.window_mgr.cursor_pos()
     }

@@ -642,6 +642,17 @@ impl SessionCoordinator {
         }
     }
 
+    /// Someone used the mouse or keyboard of this PC a moment ago. Windows does not see that while
+    /// they are on the peer, and the peer may be shown here without being touched.
+    pub fn keep_awake(&self, peer_too: bool) {
+        if self.forwarding_active {
+            self.switcher.stay_awake(true);
+        }
+        if peer_too || self.forwarding_active {
+            let _ = self.session.send_control(ControlMessage::StayAwake);
+        }
+    }
+
     fn send_mouse_back(&mut self) {
         let (local, peer) = (self.switcher.local_peer_id(), self.session.peer_id());
         let to_peer = |l: &&MonitorLink| l.source_peer == local && l.target_peer == peer;
@@ -1803,6 +1814,7 @@ impl SessionCoordinator {
                 }
             }
             ControlMessage::InputBlocked { blocked } => self.peer_blocked = blocked,
+            ControlMessage::StayAwake => self.switcher.stay_awake(!self.input_blocked),
             ControlMessage::MonitorTopologySync { peer_id, monitors } => {
                 let effective_peer = if peer_id == PeerId::from_bytes([0u8; 32]) {
                     self.session.peer_id()

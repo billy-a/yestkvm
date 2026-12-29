@@ -15,13 +15,16 @@ use kvm_core::{Hotkey, LockFreeDeltaCoalescer};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 use std::thread::JoinHandle;
+use std::time::Duration;
 use windows::Win32::Foundation::{HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::System::Threading::{
     AVRT_PRIORITY_CRITICAL, AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW,
     AvSetMmThreadPriority, GetCurrentThread, GetCurrentThreadId, SetThreadPriority,
     THREAD_PRIORITY_HIGHEST,
 };
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
 use windows::Win32::UI::Input::{
     GetRawInputData, HRAWINPUT, MOUSE_MOVE_ABSOLUTE, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER,
     RID_INPUT, RIDEV_INPUTSINK, RIM_TYPEMOUSE, RegisterRawInputDevices,
@@ -37,6 +40,24 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{PCWSTR, w};
 
 static ACTIVE_HOOK_STATE: AtomicPtr<HookState> = AtomicPtr::new(std::ptr::null_mut());
+
+/// When the hooks last saw the mouse or keyboard, in the time of `GetTickCount`.
+static LAST_INPUT: AtomicU32 = AtomicU32::new(0);
+
+/// How long nobody has used this PC, or another one with its mouse and keyboard.
+pub fn idle_for() -> Duration {
+    let mut info = LASTINPUTINFO {
+        cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
+        dwTime: 0,
+    };
+    let seen = LAST_INPUT.load(Ordering::Relaxed);
+    // SAFETY: `info` has its size set, and both calls only read the state of the system.
+    let (known, now) = unsafe { (GetLastInputInfo(&raw mut info).as_bool(), GetTickCount()) };
+    let by_windows = if known { info.dwTime } else { seen };
+    // Windows does not count what the hooks keep from it.
+    let idle = now.wrapping_sub(seen).min(now.wrapping_sub(by_windows));
+    Duration::from_millis(idle.into())
+}
 
 struct HookState {
     coalescer: Arc<LockFreeDeltaCoalescer>,
@@ -389,6 +410,7 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
         return unsafe { CallNextHookEx(None, code, wparam, lparam) };
     }
 
+    LAST_INPUT.store(kb.time, Ordering::Relaxed);
     let msg_id = wparam.0 as u32;
     let pressed = matches!(msg_id, WM_KEYDOWN | WM_SYSKEYDOWN);
     let released = matches!(msg_id, WM_KEYUP | WM_SYSKEYUP);
@@ -496,6 +518,7 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPA
         return unsafe { CallNextHookEx(None, code, wparam, lparam) };
     }
 
+    LAST_INPUT.store(ms.time, Ordering::Relaxed);
     if state.forwarding_active.load(Ordering::Acquire) {
         // Suppress local cursor movement/clicks while Raw Input (`WM_INPUT`) delivers 8000Hz deltas.
         return WindowsInputCapture::swallow_result();

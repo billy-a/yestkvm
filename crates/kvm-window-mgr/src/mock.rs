@@ -20,6 +20,7 @@ pub struct MockWindowManager {
     cursor: Mutex<Option<(i32, i32)>>,
     mouse_button_held: Mutex<bool>,
     input_blocked: Mutex<bool>,
+    kept_awake: Mutex<Vec<bool>>,
 }
 
 impl MockWindowManager {
@@ -39,6 +40,7 @@ impl MockWindowManager {
             cursor: Mutex::new(None),
             mouse_button_held: Mutex::new(false),
             input_blocked: Mutex::new(false),
+            kept_awake: Mutex::default(),
         }
     }
 
@@ -47,6 +49,14 @@ impl MockWindowManager {
             .input_blocked
             .lock()
             .expect("mock input mutex poisoned") = blocked;
+    }
+
+    /// Every [`WindowManager::stay_awake`] call, with whether it was for the screen too.
+    pub fn kept_awake(&self) -> Vec<bool> {
+        self.kept_awake
+            .lock()
+            .expect("mock awake mutex poisoned")
+            .clone()
     }
 
     pub fn set_icon(&self, window_id: WindowId, icon: IconBitmap) {
@@ -206,6 +216,13 @@ impl WindowManager for MockWindowManager {
             .input_blocked
             .lock()
             .expect("mock input mutex poisoned")
+    }
+
+    fn stay_awake(&self, screen_too: bool) {
+        self.kept_awake
+            .lock()
+            .expect("mock awake mutex poisoned")
+            .push(screen_too);
     }
 
     fn cursor_pos(&self) -> Option<(i32, i32)> {

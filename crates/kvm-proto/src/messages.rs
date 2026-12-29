@@ -355,6 +355,9 @@ pub enum ControlMessage {
     InputBlocked {
         blocked: bool,
     },
+    /// Someone uses the sender and wants the receiver to stay awake too. Sent about twice a
+    /// minute.
+    StayAwake,
 }
 
 impl ControlMessage {
@@ -404,7 +407,8 @@ impl ControlMessage {
             | Self::MicError { .. }
             | Self::GamepadError { .. }
             | Self::DriverStatus { .. }
-            | Self::FileError { .. } => ControlPriority::Normal,
+            | Self::FileError { .. }
+            | Self::StayAwake => ControlPriority::Normal,
             Self::IconChunk { .. }
             | Self::ClipboardOffer { .. }
             | Self::ClipboardChunk { .. }

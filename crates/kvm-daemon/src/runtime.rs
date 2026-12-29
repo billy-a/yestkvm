@@ -5331,6 +5331,10 @@ async fn run_active_session(
     let mut thumb_tick = tokio::time::interval(Duration::from_millis(15_000));
     thumb_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
+    // Windows can turn the screen off after one minute at the earliest.
+    let mut awake_tick = tokio::time::interval(Duration::from_secs(25));
+    awake_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
     let (p2p_async_tx, mut p2p_async_rx) = mpsc::channel::<P2pAsyncEvent>(4);
     let mut p2p_host_ep: Option<DirectP2pEndpoints> = None;
     let mut p2p_peer_ready = false;
@@ -5908,6 +5912,12 @@ async fn run_active_session(
                         args.display_name.clone(),
                         thumb_tx.clone(),
                     );
+                }
+            }
+            _ = awake_tick.tick() => {
+                if kvm_input_capture::idle_for() < awake_tick.period() {
+                    let keep_others = app.lock().config.options.keep_awake;
+                    coordinator.keep_awake(keep_others || !video_streams.receivers.is_empty());
                 }
             }
             _ = ipc_sync_tick.tick() => {

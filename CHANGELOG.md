@@ -38,6 +38,8 @@ What it does:
   an Allow button. It asks for an administrator once and opens private networks only. `yestkvm diag` shows it too.
 - The mouse stays off a PC where it would be stuck: one that is locked, shows an administrator prompt or has not
   answered for two seconds. It comes back by itself when that happens while it is there, and the window says why.
+- **Keep the other PCs awake** (Settings, off until you turn it on). Connected PCs don't go to sleep while you use this
+  one. A PC whose window you have open here, and your own PC while its mouse is on another one, stay awake without it.
 
 ### Changed
 - Balanced streams an app at its own size instead of 1080p at most, so text stays sharp on a larger screen.

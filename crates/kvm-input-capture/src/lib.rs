@@ -12,6 +12,15 @@ use kvm_core::{Hotkey, LockFreeDeltaCoalescer};
 use std::sync::Arc;
 use thiserror::Error;
 
+#[cfg(target_os = "windows")]
+pub use windows::idle_for;
+
+/// How long nobody has used this PC, or another one with its mouse and keyboard.
+#[cfg(not(target_os = "windows"))]
+pub fn idle_for() -> std::time::Duration {
+    std::time::Duration::MAX
+}
+
 /// Events emitted by the OS input capture layer toward the KVM coordinator.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum CapturedInputEvent {

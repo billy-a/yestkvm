@@ -766,6 +766,7 @@ fn apply_setup_snapshot(
     s.set_send_microphone(options.send_microphone);
     s.set_send_gamepad(options.send_gamepad);
     s.set_connect_on_start(options.connect_on_start);
+    s.set_keep_awake(options.keep_awake);
     s.set_app_size(options.get("app-size").unwrap_or_default().into());
     s.set_screen_scale((s.window().scale_factor() * 100.0).round() as i32);
     // Only after a change, so a refresh does not overwrite what is being typed.

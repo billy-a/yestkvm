@@ -793,6 +793,7 @@ export component SettingsWindow inherits Window {
     in-out property <bool> send-microphone: false;
     in-out property <bool> send-gamepad: false;
     in-out property <bool> connect-on-start: true;
+    in-out property <bool> keep-awake;
     in-out property <string> switch-hotkey: "";
     in-out property <string> lock-hotkey: "";
     // auto, or a Windows display scale in percent
@@ -2808,6 +2809,24 @@ export component SettingsWindow inherits Window {
                                     toggled => {
                                         root.connect-on-start = !root.connect-on-start;
                                         root.set-option("connect-on-start", root.connect-on-start ? "on" : "off");
+                                    }
+                                }
+                            }
+
+                            Rectangle {
+                                height: 1px;
+                                background: Theme.border-subtle;
+                            }
+
+                            OptionRow {
+                                title: "Keep the other PCs awake";
+                                detail: "Connected PCs don't go to sleep while you use this one";
+                                WinToggle {
+                                    y: (parent.height - self.height) / 2;
+                                    checked: root.keep-awake;
+                                    toggled => {
+                                        root.keep-awake = !root.keep-awake;
+                                        root.set-option("keep-awake", root.keep-awake ? "on" : "off");
                                     }
                                 }
                             }
