@@ -279,7 +279,7 @@ A UI toggle or control never counts as an implemented feature on its own.
 
 1. Supports mixed screen dimensions and aspect ratios via normalized `[0.0, 1.0]` span mapping.
 2. Supports mixed Windows DPI scaling (`DpiDeltaScaler` with sub-pixel remainder accumulation).
-3. The whole edge crosses, corners included. Re-arm hysteresis (16 px from the linked edge) prevents bounce loops, and a cursor that waits in its corner does not cross until someone moves it.
+3. The whole edge crosses, corners included. After it comes back the edge opens again once the cursor is 16 px away from it or 250 ms have passed, which prevents bounce loops. A cursor that waits at the edge does not cross until someone moves it. A fast move through the corner that touches the virtual monitor counts as a move to the edge. While the mouse is on another PC, the windows of its apps here send no mouse input.
 4. Partial-edge transitions map proportionally across matching monitor edges.
 5. Edge switching is suppressed whenever any mouse button (`Left`, `Right`, `Middle`, `X1`, `X2`) is held, except for drag-to-stream (opt-in).
 6. Inbound return-edge switching is suppressed while remote mouse buttons are held down.

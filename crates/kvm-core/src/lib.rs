@@ -456,7 +456,7 @@ mod tests {
             target_monitor_id: "m1".into(),
         });
 
-        assert_eq!(topo.primary_park_corner(p1), Some((1919, 1079)));
+        assert_eq!(topo.park_place(p1), Some((1919, 810)));
         assert_eq!(topo.primary_center(p1), Some((960, 540)));
 
         let detector = EdgeDetector::default();

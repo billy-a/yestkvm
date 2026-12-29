@@ -384,7 +384,7 @@ async fn one_pc_dropping_out_leaves_the_other_connected() {
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!(a.type_on(pcs).await, [1], "the keyboard works here again");
-        // Out of the corner where the cursor waited.
+        // Away from the edge where the cursor waited.
         a.mouse(0, -400).await;
         a.mouse(-4000, 0).await;
         assert_eq!(a.type_on(pcs).await, [0], "B is still there");
@@ -429,7 +429,7 @@ async fn a_ring_of_pcs_lets_the_mouse_go_all_the_way_round() {
                 .all(|pc| !pc.desk.captured.load(Ordering::Acquire))
         );
         let (x, _) = a.desk.cursor();
-        assert!(x < WIDTH - 20, "not left in the corner: {x}");
+        assert!(x < WIDTH - 20, "not left at the edge: {x}");
         a.mouse(200, 0).await;
         assert!(a.desk.cursor().0 > x, "the mouse moves its own cursor");
     })

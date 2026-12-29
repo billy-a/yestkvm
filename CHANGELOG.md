@@ -41,6 +41,10 @@ What it does:
 
 ### Fixed
 - The cursor crosses to the other PC in the corners of the screen as well.
+- The cursor no longer disappears for a moment when it crosses quickly from a window that shows an app of the other PC.
+  That window still sent its last mouse position, which took the cursor to the hidden monitor where the app is.
+- Pushing the cursor back over the edge right after it returned works. It had to move away from the edge first.
+- The cursor of the PC you are not using waits at the right edge of the screen, so "Show desktop" stays away.
 - An app from a PC with a smaller screen was blown up when its window was maximized on the other PC. The app now gets the
   shape of that window, as large as its own screen allows, and its old size back when it returns.
 - The exe starts on a new Windows without the Visual C++ runtime.

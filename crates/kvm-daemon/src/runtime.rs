@@ -5771,11 +5771,8 @@ async fn run_active_session(
                     video_streams.ipc_items(),
                 );
             }
-            Ok((stream_id, inp_ev)) = video_streams.input_rx.recv_async() => {
-                let _ = coordinator.send_control_message(ControlMessage::WindowStreamInput {
-                    stream_id,
-                    event: inp_ev,
-                });
+            Ok((stream_id, event)) = video_streams.input_rx.recv_async() => {
+                coordinator.send_stream_input(stream_id, event);
             }
             Ok(stream_id) = video_streams.kf_rx.recv_async() => {
                 let _ = coordinator.send_control_message(ControlMessage::WindowStreamKeyframeReq {

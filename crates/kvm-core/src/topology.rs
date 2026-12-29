@@ -1,5 +1,6 @@
 use crate::types::{MonitorRect, PeerId, ScreenEdge};
 use serde::{Deserialize, Serialize};
+use std::time::{Duration, Instant};
 
 /// Directed screen-edge adjacency rule connecting two monitors across peers.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -115,10 +116,44 @@ impl MonitorTopology {
         })
     }
 
-    /// Bottom-right pixel corner of `peer_id`'s primary monitor for parking an inactive cursor.
-    pub fn primary_park_corner(&self, peer_id: PeerId) -> Option<(i32, i32)> {
+    /// Where the cursor of `peer_id` waits while the mouse is on another PC. At the right edge only
+    /// a sliver of it shows. The corners are taken: the taskbar shows "Show desktop" at the bottom
+    /// and a maximized window its close button at the top.
+    pub fn park_place(&self, peer_id: PeerId) -> Option<(i32, i32)> {
         let mon = self.primary_monitor(peer_id)?;
-        Some((mon.x + mon.width.max(1) - 1, mon.y + mon.height.max(1) - 1))
+        Some((
+            mon.x + mon.width.max(1) - 1,
+            mon.y + mon.height.max(1) * 3 / 4,
+        ))
+    }
+
+    /// Where a cursor at `from` stops when it goes on in steps of `step` until it reaches an edge
+    /// of its monitor.
+    pub fn stop_at_edge(
+        &self,
+        peer_id: PeerId,
+        from: (i32, i32),
+        step: (i32, i32),
+    ) -> Option<(i32, i32)> {
+        let mon = self.find_monitor_at(peer_id, from.0, from.1)?;
+        let (max_x, max_y) = (mon.x + mon.width.max(1) - 1, mon.y + mon.height.max(1) - 1);
+        let steps_to_edge = |at: i32, step: i32, min: i32, max: i32| match step.signum() {
+            0 => f64::INFINITY,
+            1 => f64::from(max - at) / f64::from(step),
+            _ => f64::from(min - at) / f64::from(step),
+        };
+        let steps = steps_to_edge(from.0, step.0, mon.x, max_x)
+            .min(steps_to_edge(from.1, step.1, mon.y, max_y))
+            .max(1.0);
+        let stop = |at: i32, step: i32, min: i32, max: i32| {
+            ((f64::from(at) + f64::from(step) * steps).round() as i32).clamp(min, max)
+        };
+        steps.is_finite().then(|| {
+            (
+                stop(from.0, step.0, mon.x, max_x),
+                stop(from.1, step.1, mon.y, max_y),
+            )
+        })
     }
 
     /// Center coordinate of `peer_id`'s primary monitor for restoring local cursor focus.
@@ -407,12 +442,16 @@ impl DpiDeltaScaler {
     }
 }
 
+/// How long the linked edge stays shut for a cursor that has just come back and is still near it.
+const REARM_AFTER: Duration = Duration::from_millis(250);
+
 /// Stateful screen-edge crossing detector with return hysteresis.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EdgeDetector {
     threshold_px: i32,
     rearm_distance_px: i32,
-    armed: bool,
+    /// Since when it waits for the cursor to leave the linked edge, `None` when it is ready.
+    disarmed: Option<Instant>,
 }
 
 impl Default for EdgeDetector {
@@ -426,21 +465,22 @@ impl EdgeDetector {
         Self {
             threshold_px: threshold_px.max(1),
             rearm_distance_px: rearm_distance_px.max(1),
-            armed: true,
+            disarmed: None,
         }
     }
 
     pub fn is_armed(&self) -> bool {
-        self.armed
+        self.disarmed.is_none()
     }
 
-    /// Disarms edge triggering after returning from a remote peer until cursor moves inward.
+    /// Disarms edge triggering after returning from a remote peer, until the cursor moves inward
+    /// or [`REARM_AFTER`] has passed.
     pub fn mark_returned(&mut self) {
-        self.armed = false;
+        self.disarmed = Some(Instant::now());
     }
 
     pub fn rearm(&mut self) {
-        self.armed = true;
+        self.disarmed = None;
     }
 
     /// Evaluates cursor position against local monitor links; returns `Some` when armed
@@ -452,10 +492,10 @@ impl EdgeDetector {
         cursor_x: i32,
         cursor_y: i32,
     ) -> Option<(ScreenEdge, EdgeTransition)> {
-        if !self.armed {
+        if let Some(since) = self.disarmed {
             // Edges without a PC behind them don't count, or a cursor that follows the top of
             // the screen would never cross again.
-            self.armed = topology
+            let away = topology
                 .find_monitor_at(local_peer, cursor_x, cursor_y)
                 .is_some()
                 && !topology.near_linked_edge(
@@ -464,12 +504,15 @@ impl EdgeDetector {
                     cursor_y,
                     self.rearm_distance_px,
                 );
-            return None;
+            if !away && since.elapsed() < REARM_AFTER {
+                return None;
+            }
+            self.disarmed = None;
         }
 
         let hit =
             topology.detect_edge_crossing_at(local_peer, cursor_x, cursor_y, self.threshold_px)?;
-        self.armed = false;
+        self.mark_returned();
         Some(hit)
     }
 

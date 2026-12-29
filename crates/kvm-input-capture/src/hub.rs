@@ -24,7 +24,7 @@ struct Shared {
 pub struct CursorPlaces {
     /// Where it was before it was parked for one of the other PCs.
     pub home: Option<(i32, i32)>,
-    /// The corner where it was parked, until it is seen elsewhere.
+    /// Where it was put to wait, until it is seen elsewhere.
     pub waits_at: Option<(i32, i32)>,
 }
 

@@ -154,6 +154,20 @@ pub enum StreamInputEvent {
     Resize { width: u32, height: u32 },
 }
 
+impl StreamInputEvent {
+    /// Moves, scrolls or presses with the mouse. Letting go of a button is not included, because
+    /// that always has to arrive.
+    pub const fn uses_mouse(&self) -> bool {
+        matches!(
+            self,
+            Self::MouseMoveAbs { .. }
+                | Self::MouseDelta { .. }
+                | Self::MouseWheel { .. }
+                | Self::MouseButton { pressed: true, .. }
+        )
+    }
+}
+
 /// Mouse cursor of a streamed app, so its viewer can show the same one.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum StreamCursor {

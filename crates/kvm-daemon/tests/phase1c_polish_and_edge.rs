@@ -1,6 +1,6 @@
 use kvm_core::{
-    DpiScale, MonitorLink, MonitorRect, NetworkQuality, Options, PeerId, ScreenEdge, WindowId,
-    WindowInfo,
+    DpiScale, MonitorLink, MonitorRect, NetworkQuality, Options, PeerId, ScreenEdge,
+    StreamInputEvent, StreamTarget, WindowId, WindowInfo,
 };
 use kvm_daemon::clipboard::encode_rgba_png;
 use kvm_daemon::clipboard_files::{FileFetcher, FileServer, Outbox, RemoteFile};
@@ -1333,7 +1333,8 @@ async fn cursor_lock_pauses_edge_transitions_until_unlocked() {
     assert!(!coord_b.is_remote_controlling_us());
 }
 
-/// Moves the mock cursor the way Windows would, on one 1920x1080 monitor.
+/// Moves the mock cursor the way Windows would, on a 1920x1080 monitor with another one, the
+/// virtual one, at its bottom right corner.
 struct CursorEmu(Arc<MockWindowManager>);
 
 impl InputEmulation for CursorEmu {
@@ -1344,8 +1345,12 @@ impl InputEmulation for CursorEmu {
             EmulatedInputEvent::MouseMoveDelta { dx, dy } => (x + dx, y + dy),
             _ => return Ok(()),
         };
-        self.0
-            .set_cursor_pos(Some((next.0.clamp(0, 1919), next.1.clamp(0, 1079))));
+        let virtual_monitor = next.0 >= 1920 && next.1 >= 1080;
+        self.0.set_cursor_pos(Some(if virtual_monitor {
+            next
+        } else {
+            (next.0.clamp(0, 1919), next.1.clamp(0, 1079))
+        }));
         Ok(())
     }
 
@@ -1530,7 +1535,7 @@ async fn the_switch_hotkey_moves_control_over_and_back_without_moving_the_cursor
     coord_a.switch_pc();
     step_for(&mut coord_b, &wm_b, 4).await;
     assert!(coord_a.is_forwarding_active() && coord_b.is_remote_controlling_us());
-    assert_eq!(wm_a.cursor_pos(), Some((1919, 1079)), "parked");
+    assert_eq!(wm_a.cursor_pos(), Some((1919, 810)), "parked");
     assert_eq!(wm_b.cursor_pos(), Some((960, 540)));
 
     coord_a.coalescer().push_delta(-40, 60);
@@ -1539,7 +1544,7 @@ async fn the_switch_hotkey_moves_control_over_and_back_without_moving_the_cursor
     step_for(&mut coord_b, &wm_b, 4).await;
     assert!(!coord_a.is_forwarding_active() && !coord_b.is_remote_controlling_us());
     assert_eq!(wm_a.cursor_pos(), Some((300, 200)));
-    assert_eq!(wm_b.cursor_pos(), Some((1919, 1079)), "parked");
+    assert_eq!(wm_b.cursor_pos(), Some((1919, 810)), "parked");
 
     coord_a.switch_pc();
     step_for(&mut coord_b, &wm_b, 4).await;
@@ -1558,13 +1563,13 @@ async fn the_switch_hotkey_moves_control_over_and_back_without_moving_the_cursor
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_cursor_waiting_in_a_linked_corner_stays_there() {
-    // PC-2 is to the right of PC-1, whose cursor waits at the bottom right.
+async fn a_cursor_waiting_at_the_linked_edge_stays_there() {
+    // PC-2 is to the right of PC-1, whose cursor waits at that edge.
     let (mut coord_a, wm_a, mut coord_b, wm_b) = linked_pair().await;
-    let corner = (1919, 1079);
+    let place = (1919, 810);
 
     // Left there by the last connection.
-    wm_a.set_cursor_pos(Some(corner));
+    wm_a.set_cursor_pos(Some(place));
     step_for(&mut coord_a, &wm_a, 2).await;
     assert!(!coord_a.is_forwarding_active(), "on connect");
 
@@ -1573,7 +1578,7 @@ async fn a_cursor_waiting_in_a_linked_corner_stays_there() {
     step_for(&mut coord_a, &wm_a, 4).await;
     coord_b.switch_pc();
     step_for(&mut coord_a, &wm_a, 4).await;
-    assert_eq!(wm_a.cursor_pos(), Some(corner));
+    assert_eq!(wm_a.cursor_pos(), Some(place));
     assert!(!coord_a.is_forwarding_active(), "after PC-2 went home");
 
     // The virtual monitor goes away and Windows moves the cursor for a moment.
@@ -1581,42 +1586,42 @@ async fn a_cursor_waiting_in_a_linked_corner_stays_there() {
     step_for(&mut coord_a, &wm_a, 2).await;
     coord_a.note_display_change();
     coord_a.keep_cursor_parked();
-    assert_eq!(wm_a.cursor_pos(), Some(corner));
+    assert_eq!(wm_a.cursor_pos(), Some(place));
     step_for(&mut coord_a, &wm_a, 2).await;
     assert!(!coord_a.is_forwarding_active(), "after a display change");
 
-    // Someone takes the mouse of PC-1 and pushes it into that corner.
+    // Someone takes the mouse of PC-1 and pushes it against that edge.
     wm_a.set_cursor_pos(Some((1500, 1000)));
     coord_a.keep_cursor_parked();
     step_for(&mut coord_a, &wm_a, 2).await;
-    let (x, y) = corner;
+    let (x, y) = place;
     assert!(coord_a.process_local_cursor_pos(x, y).is_some());
     assert!(coord_a.is_forwarding_active());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_waiting_cursor_that_windows_moved_goes_back_to_its_corner() {
+async fn a_waiting_cursor_that_windows_moved_goes_back_to_its_place() {
     let (mut coord_a, wm_a, mut coord_b, wm_b) = linked_pair().await;
-    let corner = Some((1919, 1079));
+    let place = Some((1919, 810));
     let centre = Some((960, 540));
 
     // PC-1 has given its mouse to PC-2 and its virtual monitor goes away.
     coord_a.switch_pc();
     wm_a.set_cursor_pos(centre);
     coord_a.keep_cursor_parked();
-    assert_eq!(wm_a.cursor_pos(), corner);
+    assert_eq!(wm_a.cursor_pos(), place);
 
     // PC-2 waits while PC-1 uses its own mouse.
     step_for(&mut coord_b, &wm_b, 4).await;
     coord_a.switch_pc();
     step_for(&mut coord_b, &wm_b, 4).await;
-    assert_eq!(wm_b.cursor_pos(), corner);
+    assert_eq!(wm_b.cursor_pos(), place);
     // The cursor moves first; that the monitors changed is only known a moment later.
     wm_b.set_cursor_pos(centre);
     coord_b.keep_cursor_parked();
     coord_b.note_display_change();
     coord_b.keep_cursor_parked();
-    assert_eq!(wm_b.cursor_pos(), corner);
+    assert_eq!(wm_b.cursor_pos(), place);
 
     // Someone who uses the mouse of PC-2 keeps the cursor.
     wm_b.set_cursor_pos(Some((400, 300)));
@@ -1624,4 +1629,121 @@ async fn a_waiting_cursor_that_windows_moved_goes_back_to_its_corner() {
     wm_b.set_cursor_pos(centre);
     coord_b.keep_cursor_parked();
     assert_eq!(wm_b.cursor_pos(), centre);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_app_window_the_mouse_has_left_does_not_pull_the_cursor_back() {
+    // PC-1 shows an app of PC-2 in a window that reaches the edge between them.
+    let (mut coord_a, _wm_a, mut coord_b, wm_b) = linked_pair().await;
+    coord_b.register_outbound_stream(
+        9,
+        StreamTarget::Display {
+            monitor_id: "virtual".into(),
+            rect_x: 1000,
+            rect_y: 500,
+            rect_w: 800,
+            rect_h: 500,
+        },
+    );
+    let mouse = |event| kvm_proto::ControlMessage::WindowStreamInput {
+        stream_id: 9,
+        event,
+    };
+    let at = |u_norm| {
+        mouse(StreamInputEvent::MouseMoveAbs {
+            u_norm,
+            v_norm: 32_768,
+        })
+    };
+
+    coord_a.send_control_message(at(65_535)).unwrap();
+    step_for(&mut coord_b, &wm_b, 3).await;
+    assert_eq!(wm_b.cursor_pos(), Some((1799, 750)), "used from PC-1");
+
+    // The window still reports where the mouse was when it has already crossed.
+    assert!(coord_a.process_local_cursor_pos(1919, 540).is_some());
+    coord_a.send_control_message(at(65_535)).unwrap();
+    coord_a
+        .send_control_message(mouse(StreamInputEvent::MouseDelta { dx: 90, dy: 0 }))
+        .unwrap();
+    step_for(&mut coord_b, &wm_b, 6).await;
+    assert!(coord_b.is_remote_controlling_us());
+    assert_eq!(wm_b.cursor_pos(), Some((1, 540)));
+
+    // Back on PC-1 the window works again.
+    coord_a.panic_reclaim();
+    step_for(&mut coord_b, &wm_b, 4).await;
+    coord_a.send_control_message(at(0)).unwrap();
+    step_for(&mut coord_b, &wm_b, 3).await;
+    assert_eq!(wm_b.cursor_pos(), Some((1000, 750)));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fast_move_through_the_corner_next_to_the_virtual_monitor_crosses() {
+    let (mut coord_a, _wm_a, mut coord_b, wm_b) = linked_pair().await;
+    coord_a.set_virtual_rects(vec![(1920, 1080, 3840, 2160)]);
+
+    // Down along the screen and past its bottom: PC-2 is not there.
+    assert!(coord_a.process_local_cursor_pos(1700, 900).is_none());
+    assert!(coord_a.process_local_cursor_pos(1710, 1000).is_none());
+    assert!(coord_a.process_local_cursor_pos(1920, 1080).is_none());
+    assert!(!coord_a.is_forwarding_active());
+
+    // Right and a little down, from well inside the screen to the virtual monitor.
+    assert!(coord_a.process_local_cursor_pos(1500, 1000).is_none());
+    assert!(coord_a.process_local_cursor_pos(1700, 1030).is_none());
+    let (edge, at) = coord_a.process_local_cursor_pos(1930, 1085).unwrap();
+    assert_eq!((edge, at.x), (ScreenEdge::Right, 1));
+    assert!((1030..1080).contains(&at.y), "{}", at.y);
+    step_for(&mut coord_b, &wm_b, 4).await;
+    assert!(coord_b.is_remote_controlling_us());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_mouse_goes_home_through_the_corner_next_to_the_virtual_monitor() {
+    // PC-2 controls PC-1, whose right edge leads home. Its virtual monitor is at that corner.
+    let (mut coord_a, wm_a, mut coord_b, wm_b) = linked_pair().await;
+    let virtual_monitor = (1920, 1080, 3840, 2160);
+    coord_a.set_virtual_rects(vec![virtual_monitor]);
+    assert!(coord_b.process_local_cursor_pos(0, 1000).is_some());
+    step_for(&mut coord_a, &wm_a, 4).await;
+    assert!(coord_a.is_remote_controlling_us());
+    wm_a.set_cursor_pos(Some((1700, 1040)));
+    step_for(&mut coord_a, &wm_a, 1).await;
+
+    coord_b.coalescer().push_delta(240, 50);
+    step_for(&mut coord_a, &wm_a, 4).await;
+    assert!(!coord_a.is_remote_controlling_us());
+    step_for(&mut coord_b, &wm_b, 4).await;
+    assert!(!coord_b.is_forwarding_active());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_cursor_crosses_again_soon_after_it_came_back() {
+    let (mut coord_a, wm_a, mut coord_b, wm_b) = linked_pair().await;
+    assert!(coord_a.process_local_cursor_pos(1919, 540).is_some());
+    step_for(&mut coord_b, &wm_b, 4).await;
+    coord_a.coalescer().push_delta(-3, 0);
+    step_for(&mut coord_b, &wm_b, 4).await;
+    step_for(&mut coord_a, &wm_a, 4).await;
+    assert!(!coord_a.is_forwarding_active(), "a twitch of the hand");
+
+    // It is only a few pixels from the edge, and pushing on has to work.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(coord_a.process_local_cursor_pos(1919, 540).is_some());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cursor_brought_home_by_the_hotkey_waits_at_the_edge() {
+    let (mut coord_a, wm_a, _coord_b, _wm_b) = linked_pair().await;
+    wm_a.set_cursor_pos(Some((1919, 540)));
+    step_for(&mut coord_a, &wm_a, 1).await;
+    assert!(coord_a.is_forwarding_active());
+    coord_a.switch_pc();
+    assert_eq!(wm_a.cursor_pos(), Some((1919, 540)));
+
+    step_for(&mut coord_a, &wm_a, 2).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    step_for(&mut coord_a, &wm_a, 2).await;
+    assert!(!coord_a.is_forwarding_active());
 }

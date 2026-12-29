@@ -100,15 +100,19 @@ pub struct SessionCoordinator {
     /// Virtual monitors on this PC. Nobody sees them here, so the local cursor must not stay there.
     virtual_rects: Vec<ScreenRect>,
     last_visible_cursor: Option<(i32, i32)>,
+    /// The last movement seen there and when.
+    last_visible_step: Option<(Instant, (i32, i32))>,
     last_hidden_cursor: Option<(i32, i32)>,
     last_viewer_mouse: Option<Instant>,
     /// Last input the peer sent to one of the apps streamed from here.
     last_stream_input: Option<Instant>,
 }
 
-/// Whether two cursor places are the same but for a pixel or two of rounding.
-const fn near(a: (i32, i32), b: (i32, i32)) -> bool {
-    (a.0 - b.0).abs() <= 2 && (a.1 - b.1).abs() <= 2
+/// Moving the cursor there and reading it back can differ by a pixel or two.
+const ROUNDING_PX: i32 = 2;
+
+const fn near(a: (i32, i32), b: (i32, i32), px: i32) -> bool {
+    (a.0 - b.0).abs() <= px && (a.1 - b.1).abs() <= px
 }
 
 impl SessionCoordinator {
@@ -241,6 +245,7 @@ impl SessionCoordinator {
             sent_cursor: None,
             virtual_rects: Vec::new(),
             last_visible_cursor: None,
+            last_visible_step: None,
             last_hidden_cursor: None,
             last_viewer_mouse: None,
             last_stream_input: None,
@@ -541,9 +546,7 @@ impl SessionCoordinator {
                     .filter(|(x, y)| !self.on_virtual_monitor(*x, *y));
             }
         }
-        self.parked = self
-            .topology
-            .primary_park_corner(self.switcher.local_peer_id());
+        self.parked = self.topology.park_place(self.switcher.local_peer_id());
         self.cursor.lock().expect("cursor poisoned").waits_at = self.parked;
         if let Some((px, py)) = self.parked {
             let _ = self
@@ -557,7 +560,7 @@ impl SessionCoordinator {
         self.displays_changed = Some(Instant::now());
     }
 
-    /// Puts the cursor back in its corner when Windows moved it out while the other PC has the
+    /// Puts the cursor back where it waits when Windows moved it while the other PC has the
     /// mouse. Turning off the virtual monitor leaves it in the middle of the screen, where it
     /// looks like a second cursor that is stuck.
     pub fn keep_cursor_parked(&mut self) {
@@ -570,13 +573,13 @@ impl SessionCoordinator {
         let viewer_uses_it = self
             .pointed_stream
             .is_some_and(|id| self.outbound_streams.contains_key(&id));
-        if near((px, py), (x, y)) || viewer_uses_it {
+        if near((px, py), (x, y), ROUNDING_PX) || viewer_uses_it {
             return;
         }
         let centred = self
             .topology
             .primary_center(self.switcher.local_peer_id())
-            .is_some_and(|centre| near(centre, (x, y)));
+            .is_some_and(|centre| near(centre, (x, y), ROUNDING_PX));
         let displays_changed = self
             .displays_changed
             .is_some_and(|at| at.elapsed() < SETTLE);
@@ -627,8 +630,13 @@ impl SessionCoordinator {
     /// Puts the cursor where it was before the other PC got the mouse.
     fn restore_cursor(&mut self) {
         let local = self.switcher.local_peer_id();
-        let home = self.cursor.lock().expect("cursor poisoned").home.take();
-        if let Some((x, y)) = home.or_else(|| self.topology.primary_center(local)) {
+        let mut cursor = self.cursor.lock().expect("cursor poisoned");
+        let home = cursor.home.take();
+        let place = home.or_else(|| self.topology.primary_center(local));
+        // It may have crossed there, and must not do so again by itself.
+        cursor.waits_at = place;
+        drop(cursor);
+        if let Some((x, y)) = place {
             let _ = self
                 .emulation
                 .emit(EmulatedInputEvent::MouseMoveAbs { x, y });
@@ -809,16 +817,38 @@ impl SessionCoordinator {
             .any(|r| x >= r.0 && x < r.2 && y >= r.1 && y < r.3)
     }
 
+    /// The peer's mouse is on an app that is parked there.
+    fn peer_uses_virtual_monitor(&self) -> bool {
+        const PEER_ACTIVE: Duration = Duration::from_millis(250);
+        self.inbound_mouse_buttons.any_pressed()
+            || self
+                .last_viewer_mouse
+                .is_some_and(|t| t.elapsed() < PEER_ACTIVE)
+    }
+
+    /// Where the cursor would have stopped without the virtual monitor, which touches a corner of
+    /// the screen. A fast move through that corner lands on it instead of at the edge.
+    fn slipped_from(&self) -> Option<(i32, i32)> {
+        const JUST_NOW: Duration = Duration::from_millis(100);
+        let (at, step) = self.last_visible_step?;
+        if self.last_hidden_cursor.is_some()
+            || at.elapsed() > JUST_NOW
+            || self.peer_uses_virtual_monitor()
+        {
+            return None;
+        }
+        self.topology.stop_at_edge(
+            self.switcher.local_peer_id(),
+            self.last_visible_cursor?,
+            step,
+        )
+    }
+
     /// The peer clicking in a parked app moves this PC's cursor onto the virtual monitor. Bring it
     /// back once it moves without the peer's input, which means someone is using the mouse here.
     fn bring_cursor_back(&mut self, x: i32, y: i32) {
-        const PEER_ACTIVE: Duration = Duration::from_millis(250);
         let moved = self.last_hidden_cursor.replace((x, y)) != Some((x, y));
-        let peer_active = self.inbound_mouse_buttons.any_pressed()
-            || self
-                .last_viewer_mouse
-                .is_some_and(|t| t.elapsed() < PEER_ACTIVE);
-        if !moved || peer_active {
+        if !moved || self.peer_uses_virtual_monitor() {
             return;
         }
         if let Some((x, y)) = self
@@ -919,6 +949,20 @@ impl SessionCoordinator {
             self.set_forwarding_active(true);
             self.park_local_cursor();
         }
+    }
+
+    /// Where the peer's movement by `step` took the cursor, or where it would be without the
+    /// virtual monitor.
+    fn place_after(&self, step: (i32, i32)) -> Option<(i32, i32)> {
+        let (x, y) = self.switcher.cursor_pos()?;
+        if !self.on_virtual_monitor(x, y) {
+            return Some((x, y));
+        }
+        self.topology.stop_at_edge(
+            self.switcher.local_peer_id(),
+            self.last_visible_cursor?,
+            step,
+        )
     }
 
     /// Gives the cursor back to the peer that is controlling this PC.
@@ -1050,37 +1094,48 @@ impl SessionCoordinator {
     /// Evaluates cursor position for screen-edge transition to the connected remote peer.
     pub fn process_local_cursor_pos(
         &mut self,
-        cursor_x: i32,
-        cursor_y: i32,
+        mut cursor_x: i32,
+        mut cursor_y: i32,
     ) -> Option<(ScreenEdge, EdgeTransition)> {
+        // Hands are never quite still, so this far does not count as moving a waiting cursor.
+        const WAITING_PX: i32 = 16;
         if self.away_with_another() {
             return None;
         }
         if self.on_virtual_monitor(cursor_x, cursor_y) {
-            self.drag_edge_since = None;
-            if self.is_main() {
-                self.bring_cursor_back(cursor_x, cursor_y);
+            if !self.is_main() {
+                self.drag_edge_since = None;
+                return None;
             }
-            return None;
+            let Some((x, y)) = self.slipped_from() else {
+                self.drag_edge_since = None;
+                self.bring_cursor_back(cursor_x, cursor_y);
+                return None;
+            };
+            (cursor_x, cursor_y) = (x, y);
+            let _ = self
+                .emulation
+                .emit(EmulatedInputEvent::MouseMoveAbs { x, y });
         }
         self.last_hidden_cursor = None;
-        // The corner where the cursor waits can lead to another PC. It only goes there when
-        // someone pushes it. At the start it may still wait there from the last connection.
+        // The edge where the cursor waits can lead to another PC. It only goes there when someone
+        // moves it. At the start it may still wait there from the last connection.
         let mut waits_at = self.cursor.lock().expect("cursor poisoned").waits_at;
         if self.last_visible_cursor.is_none() {
-            waits_at = waits_at.or_else(|| {
-                self.topology
-                    .primary_park_corner(self.switcher.local_peer_id())
-            });
+            waits_at = waits_at.or_else(|| self.topology.park_place(self.switcher.local_peer_id()));
         }
         if let Some(at) = waits_at {
-            if near(at, (cursor_x, cursor_y)) {
+            if near(at, (cursor_x, cursor_y), WAITING_PX) {
                 self.edge_detector.mark_returned();
             } else {
                 self.cursor.lock().expect("cursor poisoned").waits_at = None;
             }
         }
-        self.last_visible_cursor = Some((cursor_x, cursor_y));
+        if let Some((x, y)) = self.last_visible_cursor.replace((cursor_x, cursor_y))
+            && (x, y) != (cursor_x, cursor_y)
+        {
+            self.last_visible_step = Some((Instant::now(), (cursor_x - x, cursor_y - y)));
+        }
         if self.forwarding_active || self.extended_display_active || self.cursor_locked {
             self.drag_edge_since = None;
             return None;
@@ -1155,6 +1210,17 @@ impl SessionCoordinator {
         self.park_local_cursor();
         let _ = self.session.send_control(request);
         self.set_forwarding_active(true);
+    }
+
+    /// Sends what was done in the window of an app that is streamed from the peer. While the mouse
+    /// is on the other PC, only the waiting cursor of this one can be over that window.
+    pub fn send_stream_input(&self, stream_id: u64, event: StreamInputEvent) {
+        if self.forwarding_active && event.uses_mouse() {
+            return;
+        }
+        let _ = self
+            .session
+            .send_control(ControlMessage::WindowStreamInput { stream_id, event });
     }
 
     /// An app streamed from here was clicked on this PC, where it cannot be seen. Its window on the
@@ -1288,7 +1354,7 @@ impl SessionCoordinator {
                             && self
                                 .entered_at
                                 .is_none_or(|t| t.elapsed() >= self.return_grace)
-                            && let Some((cx, cy)) = self.switcher.cursor_pos()
+                            && let Some((cx, cy)) = self.place_after((dx, dy))
                             && let Some((edge, transition)) = self.edge_detector.check_return_edge(
                                 &self.topology,
                                 self.switcher.local_peer_id(),
@@ -1737,7 +1803,12 @@ impl SessionCoordinator {
                 }
             }
             ControlMessage::WindowStreamInput { stream_id, event } => {
-                if let Some(target) = self.outbound_streams.get(&stream_id).cloned() {
+                // The peer's mouse is here, so its app window only tells where it was before. Going
+                // there would take the cursor off the screen in the middle of a movement.
+                let left_the_window = self.remote_controlling_us && event.uses_mouse();
+                if !left_the_window
+                    && let Some(target) = self.outbound_streams.get(&stream_id).cloned()
+                {
                     self.last_stream_input = Some(Instant::now());
                     if matches!(event, StreamInputEvent::MouseMoveAbs { .. }) {
                         self.pointed_stream = Some(stream_id);
