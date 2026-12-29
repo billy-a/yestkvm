@@ -11,10 +11,11 @@ What it does:
 
 - One mouse and keyboard for up to five Windows PCs. Move the cursor past the edge of the screen and you are on the
   next one.
+- Alt+Tab over the windows of two PCs, with previews. Pick one and the mouse and keyboard go to its PC. Off until you
+  turn it on.
 - Copy text, images and files on one PC and paste them on the other.
 - Hear the other PC on this one, and share your microphone and gamepads with it.
-- Use a window of one PC on the other, and switch between the windows of both with Alt+Tab. Both are off until you turn
-  them on.
+- Use a window of one PC on the other while it keeps running where it is. Off until you turn it on.
 - Everything stays on your network and is encrypted. No account, no server, no telemetry.
 
 [Limitations](https://github.com/billy-a/yestkvm/blob/main/docs/LIMITATIONS.md) lists what it can't do.

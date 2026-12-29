@@ -3307,8 +3307,8 @@ mod tests {
     /// Renders the window at each step of pairing to `target/pairing-*.png`. The video in the
     /// README uses them.
     #[test]
-    #[ignore = "writes images; run alone: cargo test -p kvm-ui -- --ignored render_pairing"]
-    fn render_pairing_preview() {
+    #[ignore = "writes images; run alone: cargo test -p kvm-ui -- --ignored render_pairing_for_video"]
+    fn render_pairing_for_video() {
         let window = offscreen_window();
         slint::platform::WindowAdapter::window(&*window)
             .dispatch_event(slint::platform::WindowEvent::ScaleFactorChanged { scale_factor: 2.0 });
@@ -3500,6 +3500,80 @@ mod tests {
             );
             ui.show().unwrap();
             write_window_png(&window, w, h, &format!("switcher-{count}"));
+        }
+    }
+
+    /// Renders the switcher for the video in the README to `target/switcher-{a,b}-*.png`. The
+    /// windows in it are pictures from the video, see `docs/media/src/render.mjs`.
+    #[test]
+    #[ignore = "writes images; run alone: cargo test -p kvm-ui -- --ignored render_switcher_for_video"]
+    fn render_switcher_for_video() {
+        let window = offscreen_window();
+        slint::platform::WindowAdapter::window(&*window)
+            .dispatch_event(slint::platform::WindowEvent::ScaleFactorChanged { scale_factor: 2.0 });
+        let ui = UnifiedOverlay::new().unwrap();
+        let local = PeerId::from_bytes([1u8; 32]);
+        let laptop = PeerId::from_bytes([2u8; 32]);
+        let mut cache = UiCache {
+            local_peer_id: Some(local),
+            ..UiCache::default()
+        };
+        let mut entry = |id: u8, peer_id, title: &str, picture: &str, color: [u8; 4]| {
+            let path = format!(
+                "{}/../../target/window-{picture}.png",
+                env!("CARGO_MANIFEST_DIR")
+            );
+            let file = std::io::BufReader::new(std::fs::File::open(path).unwrap());
+            let mut reader = png::Decoder::new(file).read_info().unwrap();
+            let mut pixels = vec![0; reader.output_buffer_size().unwrap()];
+            let info = reader.next_frame(&mut pixels).unwrap();
+            let rgba = match info.color_type {
+                png::ColorType::Rgba => pixels,
+                _ => pixels
+                    .as_chunks::<3>()
+                    .0
+                    .iter()
+                    .flat_map(|[r, g, b]| [*r, *g, *b, 255])
+                    .collect(),
+            };
+            let (icon, thumbnail) = ([id; 32], [id + 100; 32]);
+            cache.icons.insert(icon, (32, 32, color.repeat(32 * 32)));
+            cache
+                .icons
+                .insert(thumbnail, (info.width, info.height, rgba));
+            OverlayWindowItem {
+                peer_id,
+                peer_name: "LAPTOP".into(),
+                window_id: WindowId(u64::from(id)),
+                app_name: title.into(),
+                title: title.into(),
+                icon_hash: Some(icon),
+                thumbnail_hash: Some(thumbnail),
+                is_elevated: false,
+                streamed_from: None,
+            }
+        };
+        let chat = entry(1, laptop, "Message to Sam", "chat", [0x2f, 0x8f, 0x5b, 255]);
+        let report = entry(2, local, "Report", "report", [0x5b, 0x63, 0xc7, 255]);
+        let call = entry(3, laptop, "Team call", "call", [0xc0, 0x55, 0x2b, 255]);
+        let notes = entry(4, local, "Notes", "notes", [0xe0, 0xa6, 0x30, 255]);
+        let first = [chat, report, call, notes];
+        let mut second = first.clone();
+        second.rotate_right(1);
+        for (name, entries, selections) in [("a", first, 1..=3), ("b", second, 1..=1)] {
+            cache.entries = entries.to_vec();
+            for selected in selections {
+                cache.selected_index = selected;
+                let shown = apply_ui_snapshot(&ui, &mut cache);
+                let (w, h) = (OVERLAY_WIDTH_PX, compute_overlay_height(shown, false));
+                ui.show().unwrap();
+                write_window_png(
+                    &window,
+                    w as usize * 2,
+                    h as usize * 2,
+                    &format!("switcher-{name}-{selected}"),
+                );
+            }
         }
     }
 

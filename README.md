@@ -5,8 +5,8 @@
 <h1 align="center">Yest KVM</h1>
 
 <p align="center">
-  <strong>One mouse and keyboard for the Windows PCs on your desk.</strong><br>
-  Move the cursor past the edge of the screen and you are on the other PC.
+  <strong>One mouse, one keyboard and one Alt+Tab for the Windows PCs on your desk.</strong><br>
+  Move the cursor past the edge of the screen, or Alt+Tab to a window of the other PC, and you are there.
 </p>
 
 <p align="center">
@@ -26,16 +26,18 @@
 </p>
 
 <p align="center">
-  <img src="docs/media/yestkvm-demo.gif" width="860" alt="Animation: two PCs show the same pairing code, the cursor crosses from one screen to the other, text and a file are pasted on the second PC, and a window is used from there.">
+  <img src="docs/media/yestkvm-demo.gif" width="860" alt="Animation: two PCs show the same pairing code, the cursor crosses from one screen to the other, Alt+Tab lists the windows of both and goes to the one picked, text and a file are pasted on the second PC, a window is used from there, and sound, microphone and gamepad are shared.">
 </p>
 
 <p align="center"><sub>An animation of how it works, with the real Yest KVM window. <a href="docs/media/yestkvm-demo.mp4">Sharper version (MP4)</a></sub></p>
 
 If you have two PCs on your desk, you do not need two keyboards. Yest KVM lets one mouse and keyboard control both, and up to four other PCs if you have more. It is free and open source, there is no account and no cloud server, and traffic between the PCs is encrypted.
 
+Alt+Tab can list the windows of both PCs, each with a preview and the name of its PC. Pick one on the other PC and the mouse and keyboard go there with you. It is off at first, because it replaces the Alt+Tab of Windows. Turn it on in Settings.
+
 Copy text or an image on one PC and you can paste it on the other. Files and folders work too, in Explorer and in apps that accept files from the clipboard. You can also hear the other PC on this one, and share your microphone and gamepad with it. Those two need a free driver on the other PC, VB-CABLE or ViGEmBus. Settings there has a button to install or remove each. Until then the switch to share stays off and says which PC is missing what.
 
-Two more things are in there, both off by default. You can drag a window to the screen edge and use it on the other PC while it keeps running on the first, or pick an app of the other PC from a list and open it here. You can also have Alt+Tab list the windows of both PCs.
+You can also drag a window to the screen edge and use it on the other PC while it keeps running on the first, or pick an app of the other PC from a list and open it here. This is off by default too.
 
 > For Windows 10 and 11 only. Read the [limitations](docs/LIMITATIONS.md) before you rely on it. [Feature status](docs/FEATURE_STATUS.md) says how each part was tested, and which parts have had little use so far.
 

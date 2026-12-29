@@ -2,7 +2,8 @@
 <meta charset="utf-8">
 <title>Yest KVM demo</title>
 <!-- The animation in the README. render.mjs turns it into docs/media/yestkvm-demo.{mp4,gif}. Open
-     it in a browser with ?play to watch it. The Yest KVM windows are renders of the real one. -->
+     it in a browser with ?play to watch it. The Yest KVM windows and the Alt+Tab list are renders of
+     the real ones. -->
 <style>
   * { box-sizing: border-box; margin: 0; }
   body { background: #18282c; overflow: hidden; }
@@ -32,6 +33,10 @@
   .file.picked { background: #22a2a755; box-shadow: 0 0 0 5px #22a2a755; }
   .key { position: static !important; display: inline-block; padding: 6px 16px 8px; margin: 0 5px; border-radius: 9px;
     background: #f4f5f6; color: #20272b; font-size: 26px; font-weight: 600; box-shadow: 0 4px 0 #a9b6ba; }
+  .key.down { transform: translateY(4px); box-shadow: 0 0 0 #a9b6ba; background: #cfe9ea; }
+  .picked-window { box-shadow: 0 0 0 5px #22a2a7, 0 10px 30px #0006; }
+  .face { width: 96px; height: 96px; border-radius: 50%; font-size: 42px; font-weight: 600; text-align: center; line-height: 90px; }
+  .level { bottom: 24px; width: 12px; border-radius: 6px; background: #4cc3c8; }
   #caption { left: 0; width: 100%; top: 880px; text-align: center; font-size: 46px; font-weight: 600; letter-spacing: -.01em; }
   #sub { left: 0; width: 100%; top: 950px; text-align: center; font-size: 28px; color: #a9bdc2; }
   .card { inset: 0; background: #18282c; text-align: center; }
@@ -51,6 +56,19 @@
   <!-- keyboard, mouse and the line to the PC in use -->
   <svg id="desk" style="left:0;top:700px" width="1920" height="150" fill="none">
     <path id="wire" stroke="#22a2a7" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+    <g id="dots" fill="#fff"></g>
+    <g id="sound">
+      <path d="M352 76h20l28-24v78l-28-24h-20z" fill="#e9eff0"/>
+      <g id="waves" stroke="#4cc3c8" stroke-width="6" stroke-linecap="round"><path d="M416 74q12 17 0 34"/><path d="M432 63q22 28 0 56"/><path d="M448 52q32 39 0 78"/></g>
+      <rect id="mic" x="556" y="42" width="36" height="58" rx="18" fill="#e9eff0"/>
+      <path d="M544 80a30 30 0 0 0 60 0M574 112v18M554 131h40" stroke="#e9eff0" stroke-width="6" stroke-linecap="round"/>
+    </g>
+    <g id="pad">
+      <path d="M452 48h130c34 0 50 26 58 60 5 22-3 32-15 32-17 0-26-26-43-26H452c-17 0-26 26-43 26-12 0-20-10-15-32 8-34 24-60 58-60z" fill="#e9eff0"/>
+      <path d="M452 66v26M439 79h26" stroke="#20272b" stroke-width="9" stroke-linecap="round"/>
+      <circle cx="582" cy="64" r="8" fill="#9fb4b9"/><circle cx="600" cy="79" r="8" fill="#9fb4b9"/><circle cx="564" cy="79" r="8" fill="#9fb4b9"/><circle id="padA" cx="582" cy="94" r="8" fill="#9fb4b9"/>
+    </g>
+    <g id="keyboard">
     <g fill="#e9eff0">
       <rect x="352" y="50" width="250" height="78" rx="12"/><rect x="628" y="50" width="50" height="78" rx="25"/>
     </g>
@@ -59,6 +77,7 @@
       <path d="M368 83h28v13h-28zM402 83h20v13h-20zM428 83h20v13h-20zM454 83h20v13h-20zM480 83h20v13h-20zM506 83h20v13h-20zM532 83h54v13h-54z"/>
       <path d="M368 102h20v13h-20zM394 102h20v13h-20zM420 102h112v13H420zM538 102h20v13h-20zM564 102h22v13h-22z"/>
       <rect x="650" y="62" width="6" height="18" rx="3"/>
+    </g>
     </g>
   </svg>
 
@@ -88,10 +107,24 @@
       <div style="left:28px;top:64px;font-size:23px;line-height:1.6;white-space:pre" id="typed"></div>
       <div style="right:24px;bottom:22px;width:96px;height:40px;border-radius:8px;background:#2f8f5b;color:#fff;font-size:18px;font-weight:600;text-align:center;line-height:38px">Send</div>
     </div>
+    <div class="win" id="call" style="left:115px;top:26px;width:640px;height:440px;background:#20272b">
+      <div class="bar"><i style="background:#c0552b"></i><b>Team call</b><u>–□×</u></div>
+      <div id="sam" style="left:24px;top:62px;width:286px;height:354px;border-radius:12px;background:#33454b">
+        <div class="face" style="left:95px;top:110px;background:#e0a630;color:#20272b">S</div><div style="left:18px;bottom:12px;color:#fff;font-size:22px">Sam</div></div>
+      <div id="you" style="left:330px;top:62px;width:286px;height:354px;border-radius:12px;background:#33454b">
+        <div class="face" style="left:95px;top:110px;background:#22a2a7;color:#fff">Y</div><div style="left:18px;bottom:12px;color:#fff;font-size:22px">You</div></div>
+    </div>
+    <div class="win" id="game" style="left:115px;top:26px;width:640px;height:440px;background:#bfe0e4">
+      <svg width="640" height="402" style="left:0;top:38px"><circle cx="540" cy="70" r="34" fill="#f6d36b"/><path d="M0 300Q160 210 330 290T640 250V402H0z" fill="#93c3b4"/><rect y="322" width="640" height="80" fill="#4d8a63"/>
+        <g id="things"></g>
+        <g id="hero"><rect width="56" height="56" rx="12" fill="#c0552b"/><circle cx="34" cy="20" r="6" fill="#fff"/><circle cx="48" cy="20" r="6" fill="#fff"/><circle cx="36" cy="20" r="3"/><circle cx="50" cy="20" r="3"/></g></svg>
+      <div class="bar"><i style="background:#3b6fd4"></i><b>Jumper</b><u>–□×</u></div>
+    </div>
     <div class="win" id="stream"></div>
     <img class="win" id="uiL" style="left:45px;top:5px;width:780px">
     <div class="taskbar"><img class="task on" src="../../../crates/kvm-ui/assets/yest-app-icon-48.png" style="left:371px">
-      <div class="task on" style="left:411px;background:#2f8f5b"></div><div class="task on" id="taskStream" style="left:451px;background:#5b63c7">
+      <div class="task on" style="left:411px;background:#2f8f5b"></div><div class="task on" style="left:451px;background:#c0552b"></div>
+      <div class="task on" id="taskGame" style="left:491px;background:#3b6fd4"></div><div class="task on" id="taskStream" style="left:491px;background:#5b63c7">
         <img src="../../../crates/kvm-ui/assets/yest-app-icon-48.png" style="right:-5px;bottom:-4px;width:15px"></div></div>
     <div id="edgeL" style="left:0;top:0;width:10px;height:100%;background:#22a2a7"></div>
   </div></div>
@@ -100,6 +133,8 @@
   <svg class="cursor" id="cursor" width="34" height="46" viewBox="0 0 17 23"><path d="M1 1v17l4-3.8 2.9 6.6 2.9-1.3-2.8-6.4H14z" fill="#fff" stroke="#000" stroke-width="1.3" stroke-linejoin="round"/></svg>
   <div id="ring" style="width:60px;height:60px;border-radius:50%;border:5px solid #22a2a7"></div>
 
+  <div id="dim" style="left:0;top:0;width:100%;height:740px;background:#18282c"></div>
+  <img id="switcher" style="border-radius:14px;box-shadow:0 24px 70px #000a">
   <div id="caption"></div>
   <div id="sub"></div>
   <div id="keys" style="left:0;width:100%;top:768px;text-align:center"></div>
@@ -107,12 +142,12 @@
   <div class="card" id="intro">
     <img src="../../../crates/kvm-ui/assets/yest-logo-dark.png" style="left:860px;top:300px;width:200px">
     <div style="top:520px;font-size:92px;font-weight:700;letter-spacing:-.02em">Yest KVM</div>
-    <div style="top:660px;font-size:42px;color:#c4d3d6">One mouse and keyboard for the Windows PCs on your desk</div>
+    <div style="top:660px;font-size:42px;color:#c4d3d6">One mouse, keyboard and Alt+Tab for the Windows PCs on your desk</div>
   </div>
   <div class="card" id="outro">
     <img src="../../../crates/kvm-ui/assets/yest-logo-dark.png" style="left:885px;top:215px;width:150px">
     <div style="top:385px;font-size:58px;font-weight:700;letter-spacing:-.01em">Free and open source</div>
-    <div style="top:490px;font-size:36px;line-height:1.6;color:#c4d3d6">Encrypted, on your own network, without an account.<br>Up to four other PCs. Sound, microphone and gamepads too.</div>
+    <div style="top:490px;font-size:36px;line-height:1.6;color:#c4d3d6">Encrypted, on your own network, without an account.<br>For up to five PCs.</div>
     <div style="top:680px;font-size:38px;font-weight:600;color:#4cc3c8">github.com/billy-a/yestkvm</div>
     <div style="top:752px;font-size:26px;color:#9fb4b9">For Windows 10 and 11</div>
   </div>
@@ -120,7 +155,7 @@
 
 <script>
 const $ = id => document.getElementById(id);
-const DURATION = 36;
+const DURATION = 51;
 const D = { x: 83, y: 110 }, L = { x: 967, y: 110 }, W = 870;
 
 const pdf = `<svg width="52" height="62" viewBox="0 0 52 62"><path d="M4 0h30l18 17v41a4 4 0 0 1-4 4H4a4 4 0 0 1-4-4V4a4 4 0 0 1 4-4z" fill="#fff"/><path d="M34 0l18 17H38a4 4 0 0 1-4-4z" fill="#cbd3d7"/><rect x="8" y="32" width="36" height="17" rx="3" fill="#c0352b"/><path d="M13 45v-9h4a3 3 0 0 1 0 6h-4M23 36v9h3a4 4 0 0 0 0-9zM35 45v-9h5M35 41h4" stroke="#fff" stroke-width="2" fill="none"/></svg>floor plan`;
@@ -147,6 +182,11 @@ function at(t, points) {
   }
   return points.at(-1)[1];
 }
+for (const id of ['sam', 'you']) {
+  $(id).insertAdjacentHTML('beforeend', [0, 1, 2, 3, 4].map(i => `<div class="level" style="right:${20 + i * 20}px"></div>`).join(''));
+}
+// Height of the Alt+Tab list for its width, from render_switcher_for_video.
+const SWITCHER_SHAPE = 240 / 920;
 const on = (t, from, to) => t >= from && t < to;
 const fade = (t, from, to, d = .35) => Math.min(1, Math.max(0, (t - from) / d), Math.max(0, (to - t) / d));
 
@@ -156,26 +196,37 @@ const d = (x, y) => [D.x + x, D.y + y], l = (x, y) => [L.x + x, L.y + y];
 const PATH = [
   [2.6, d(430, 470)], [4.4, d(749, 330)], [5.6, d(749, 330)], [7, d(654, 148)], [9.8, d(654, 148)],
   [10.6, d(560, 400)], [12.1, d(868, 250)], [12.11, l(2, 250)], [13.1, l(330, 160)], [15.7, l(330, 160)],
-  // copy and paste
-  [16.5, l(2, 210)], [16.51, d(868, 210)], [17.4, d(178, 146)], [17.6, d(178, 146)], [18.4, d(492, 146)], [19.2, d(492, 146)],
-  [20, d(868, 190)], [20.01, l(2, 190)], [20.8, l(330, 170)], [22.4, l(330, 170)],
+  // Alt+Tab to Notes
+  [19.29, l(330, 160)], [19.3, d(430, 196)], [21.6, d(430, 196)],
+  // copy, Alt+Tab, paste
+  [22.4, d(178, 146)], [22.6, d(178, 146)], [23.4, d(492, 146)], [26.19, d(492, 146)], [26.2, l(400, 211)], [29, l(400, 211)],
   // file
-  [23.1, l(2, 120)], [23.11, d(868, 120)], [23.9, d(74, 62)], [25, d(74, 62)],
-  [25.7, d(868, 120)], [25.71, l(2, 120)], [26.3, l(792, 62)], [27.4, l(792, 62)],
+  [29.7, l(2, 120)], [29.71, d(868, 120)], [30.5, d(74, 62)], [31.6, d(74, 62)],
+  [32.3, d(868, 120)], [32.31, l(2, 120)], [32.9, l(792, 62)], [34, l(792, 62)],
   // window
-  [28.4, l(2, 90)], [28.41, d(868, 90)], [29.1, d(420, 78)], [29.4, d(420, 78)],
-  [30.4, d(868, 110)], [30.41, l(2, 110)], [31.4, l(400, 140)], [31.6, l(400, 140)],
-  [32.4, l(608, 330)], [34, l(608, 330)],
+  [35, l(2, 90)], [35.01, d(868, 90)], [35.7, d(420, 78)], [36, d(420, 78)],
+  [37, d(868, 110)], [37.01, l(2, 110)], [38, l(400, 140)], [38.2, l(400, 140)],
+  [39, l(608, 330)], [40.4, l(608, 330)], [41.2, l(700, 500)],
 ];
-const CLICKS = [[4.6, 0], [7.2, 0], [8.4, 1], [13.2, 0], [20.9, 0], [24, 0], [26.4, 0], [32.7, 0]];
+const CLICKS = [[4.6, 0], [7.2, 0], [8.4, 1], [13.2, 0], [30.6, 0], [33, 0], [39.3, 0]];
+// The Alt+Tab list: when it opens, when Alt is released, and what each Tab selects.
+const SWITCHES = [
+  { from: 16.6, to: 19.3, tabs: [[16.6, 'a-1'], [17.5, 'a-2'], [18.3, 'a-3']], lands: 'notes' },
+  { from: 24.9, to: 26.2, tabs: [[24.9, 'b-1']], lands: 'chat' },
+];
+const JUMPS = [44.9, 46.1, 47.3];
 const LAPTOP_MOUSE = [[7.2, l(520, 300)], [8.2, l(654, 148)]];
 const TEXT = [
   [2.4, 4.7, 'Open Yest KVM on both PCs and click Connect', ''],
   [4.9, 9, 'Both show the same code. Confirm it on each.', 'You only do this once'],
   [9.2, 15.6, 'Move the cursor past the edge of the screen', 'The keyboard goes with it'],
-  [15.8, 22.2, 'Copy on one PC, paste on the other', 'Text, images and files'],
-  [22.4, 27.3, 'Files and folders work the same way', 'They are sent when you paste'],
-  [27.5, 33.6, 'Use a window of one PC on the other', 'It keeps running where it was. Optional, off until you turn it on.'],
+  [15.8, 19.2, 'One Alt+Tab for the windows of both PCs', 'Turn it on in Settings'],
+  [19.4, 22.2, 'The mouse and keyboard go to the window you pick', 'It does not matter which PC it is on'],
+  [22.4, 28.8, 'Copy, Alt+Tab, paste', 'Text and images go to the other PC'],
+  [29, 33.9, 'Files and folders work the same way', 'They are sent when you paste'],
+  [34.1, 40.2, 'Use a window of one PC on the other', 'It keeps running where it was. Turn it on in Settings.'],
+  [40.4, 44.3, 'Hear the other PC and talk in its calls', 'Its sound plays here, and your microphone works there'],
+  [44.5, 48.4, 'Play its games with your gamepad', 'Settings installs the free drivers for microphone and gamepad'],
 ];
 
 function show(id, opacity) {
@@ -189,7 +240,7 @@ function place(id, [x, y]) {
 
 function seek(t) {
   show('intro', t < 2.4 ? 1 : fade(t, -1, 2.8, .4));
-  show('outro', fade(t, 33.6, 99, .4));
+  show('outro', fade(t, 48.4, 99, .4));
 
   // Yest KVM on both PCs, and then down to the taskbar.
   const step = t < 4.7 ? 'found' : t < 8.6 ? 'code' : 'connected';
@@ -209,8 +260,10 @@ function seek(t) {
   const paired = t >= 8.6;
   $('bezelD').classList.toggle('active', paired && !onLaptop);
   $('bezelL').classList.toggle('active', paired && onLaptop);
-  $('wire').setAttribute('d', onLaptop ? 'M678 89H1402V8' : 'M518 50V20');
-  const crossing = PATH.filter((p, i) => i && p[0] - PATH[i - 1][0] < .02).map(p => p[0]);
+  const devices = t >= 40.5;
+  $('wire').setAttribute('d', devices ? 'M640 89H1402V8' : onLaptop ? 'M678 89H1402V8' : 'M518 50V20');
+  const crossing = PATH.filter((p, i) => i && p[0] - PATH[i - 1][0] < .02).map(p => p[0])
+    .filter(c => !SWITCHES.some(s => Math.abs(s.to - c) < .05));
   const glow = Math.max(...crossing.map(c => 1 - Math.abs(t - c) / .35), 0);
   show('edgeD', glow);
   show('edgeL', glow);
@@ -225,41 +278,98 @@ function seek(t) {
 
   // Typing, copy and paste.
   const typed = 'Hi Sam, about Friday:'.slice(0, Math.max(0, Math.floor((t - 13.5) * 12)));
-  const pasted = t >= 21.6 ? '\n<span' + (t < 22.6 ? ' class="sel"' : '') + '>Room B is free from 3 to 5 pm</span>' : '';
-  const caret = on(t, 13.2, 16.4) || on(t, 20.9, 23) ? '<span class="caret"></span>' : '';
-  $('typed').innerHTML = typed + (t >= 21 && t < 21.6 ? '\n' : '') + pasted + caret;
-  const picked = at(t, [[17.6, 0], [18.4, 100]]);
+  const pasted = t >= 27.4 ? '\n<span' + (t < 28.6 ? ' class="sel"' : '') + '>Room B is free from 3 to 5 pm</span>' : '';
+  const caret = on(t, 13.2, 19.3) || on(t, 26.2, 29.2) ? '<span class="caret"></span>' : '';
+  $('typed').innerHTML = typed + (t >= 26.8 && t < 27.4 ? '\n' : '') + pasted + caret;
+  const picked = at(t, [[22.6, 0], [23.4, 100]]);
   $('selected').style.background = `linear-gradient(90deg, #22a2a766 ${picked}%, transparent ${picked}%)`;
-  $('selected').style.backgroundSize = t > 22.6 ? '0' : '';
+  $('selected').style.backgroundSize = t > 28.6 ? '0' : '';
   $('selected').style.backgroundRepeat = 'no-repeat';
-  const keys = on(t, 18.6, 19.5) || on(t, 24.3, 25.1) ? ['Ctrl', 'C'] : on(t, 21.3, 22.2) || on(t, 26.6, 27.4) ? ['Ctrl', 'V'] : [];
-  $('keys').innerHTML = keys.map(k => `<div class="key">${k}</div>`).join('');
+  const list = SWITCHES.find(s => on(t, s.from - .3, s.to + .3));
+  const keys = list && t < list.to ? ['Alt', 'Tab']
+    : on(t, 23.6, 24.5) || on(t, 30.9, 31.7) ? ['Ctrl', 'C'] : on(t, 27.1, 28) || on(t, 33.2, 34) ? ['Ctrl', 'V'] : [];
+  const down = k => k === 'Alt' || k === 'Tab' && list.tabs.some(([at]) => on(t, at, at + .2));
+  $('keys').innerHTML = keys.map(k => `<div class="key${down(k) ? ' down' : ''}">${k}</div>`).join('');
   $('keys').style.left = '330px';
   $('keys').style.width = '1000px';
 
+  // The Alt+Tab list opens on the first PC and comes closer to be read.
+  const grown = list ? at(t, [[list.from, 0], [list.from + .4, 1], [list.to, 1], [list.to + .25, .8]]) : 0;
+  show('switcher', list ? fade(t, list.from, list.to + .25, .15) : 0);
+  show('dim', list ? grown * .7 * fade(t, list.from, list.to + .25, .25) : 0);
+  if (list) {
+    const shown = list.tabs.findLast(([at]) => t >= at) ?? list.tabs[0];
+    const file = `../../../target/switcher-${shown[1]}.png`;
+    if ($('switcher').getAttribute('src') !== file) $('switcher').setAttribute('src', file);
+    const width = 780 + 860 * grown, height = width * SWITCHER_SHAPE;
+    $('switcher').style.width = width + 'px';
+    place('switcher', [518 + 442 * grown - width / 2, 380 + 10 * grown - height / 2]);
+  }
+  for (const s of SWITCHES) $(s.lands).classList.toggle('picked-window', on(t, s.to, s.to + .8));
+
   // The file.
-  $('fileD').classList.toggle('picked', on(t, 24, 27.4));
-  show('fileL', t >= 26.8 ? 1 : 0);
+  $('fileD').classList.toggle('picked', on(t, 30.6, 34));
+  show('fileL', t >= 33.4 ? 1 : 0);
 
   // The window. It leaves one screen and shows up on the other.
   const moving = [pos[0] - 215, pos[1] - 20];
-  const front = at(t, [[27.6, 0], [28, 1]]);
-  show('report', t < 30.41 ? front : 0);
+  const front = at(t, [[34.2, 0], [34.6, 1]]);
+  show('report', t < 37.01 ? front : 0);
   $('report').style.transform = `translateY(${(1 - front) * 40}px) scale(${.75 + front * .25})`;
-  place('report', on(t, 29.4, 30.41) ? [moving[0] - D.x, moving[1] - D.y] : [205, 58]);
-  show('stream', t >= 30.41 ? 1 : 0);
-  place('stream', t < 31.6 ? [moving[0] - L.x, moving[1] - L.y] : [185, 120]);
-  show('taskStream', t >= 30.41 ? 1 : 0);
-  $('taskReport').classList.toggle('on', t >= 27.6);
+  place('report', on(t, 36, 37.01) ? [moving[0] - D.x, moving[1] - D.y] : [205, 58]);
+  show('stream', fade(t, 37.01, 40.7, .01));
+  place('stream', t < 38.2 ? [moving[0] - L.x, moving[1] - L.y] : [185, 120]);
+  show('taskStream', on(t, 37.01, 40.7) ? 1 : 0);
+  $('taskReport').classList.toggle('on', t >= 34.2);
   $('taskNotes').classList.add('on');
   for (const c of document.querySelectorAll('#stream .column')) {
-    c.setAttribute('fill', t >= 32.7 && c.dataset.i === '5' ? '#167c80' : '#5b63c7');
+    c.setAttribute('fill', t >= 39.3 && c.dataset.i === '5' ? '#167c80' : '#5b63c7');
   }
+
+  // Sound, microphone and gamepad take the place of the keyboard.
+  show('keyboard', 1 - fade(t, 40.3, 99, .3));
+  show('sound', fade(t, 40.5, 44.5, .3));
+  show('pad', fade(t, 44.5, 99, .3));
+  show('call', fade(t, 40.5, 44.6, .3));
+  show('game', fade(t, 44.4, 99, .3));
+  show('taskGame', t >= 44.4 ? 1 : 0);
+  const samTalks = on(t, 40.8, 42.5), youTalk = on(t, 42.7, 44.4);
+  const loud = i => .5 + .5 * Math.sin(t * (9 + i * 2.3) + i * 1.7) * Math.sin(t * 3.1 + i);
+  for (const [i, wave] of [...$('waves').children].entries()) wave.style.opacity = samTalks ? .25 + .75 * loud(i) : .15;
+  $('mic').setAttribute('fill', youTalk ? '#4cc3c8' : '#e9eff0');
+  for (const [id, talks] of [['sam', samTalks], ['you', youTalk]]) {
+    $(id).style.boxShadow = talks ? '0 0 0 4px #4cc3c8' : 'none';
+    for (const [i, bar] of [...$(id).querySelectorAll('.level')].entries()) bar.style.height = 12 + (talks ? 46 * loud(i) : 0) + 'px';
+  }
+
+  // The gamepad makes the hero jump.
+  const jump = JUMPS.find(j => on(t, j, j + .8)), u = jump ? (t - jump) / .8 : 0;
+  $('hero').setAttribute('transform', `translate(130 ${266 - 480 * u * (1 - u)})`);
+  $('things').innerHTML = [...JUMPS, 48.5].map(j => `<path d="M${130 + (j + .4 - t) * 330} 322l28-54 28 54z" fill="#5a4a7a"/>`).join('');
+  const pressed = jump && t < jump + .3;
+  $('padA').setAttribute('fill', pressed ? '#22a2a7' : '#9fb4b9');
+  $('padA').setAttribute('r', pressed ? 11 : 8);
+
+  // What travels between the PCs.
+  const way = samTalks ? -1 : youTalk || on(t, 44.8, 48.4) ? 1 : 0;
+  $('dots').innerHTML = way ? [0, 1, 2, 3, 4, 5].map(i => {
+    const part = ((way * (t - 40) * .9 + i / 6) % 1 + 1) % 1, along = part * 843;
+    return `<circle r="7" cx="${640 + Math.min(762, along)}" cy="${89 - Math.max(0, along - 762)}"/>`;
+  }).join('') : '';
 
   const text = TEXT.find(([a, b]) => on(t, a, b));
   $('caption').textContent = text ? text[2] : '';
   $('sub').textContent = text ? text[3] : '';
   $('caption').style.opacity = $('sub').style.opacity = text ? fade(t, text[0], text[1], .25) : 0;
+}
+
+// Shows only one window, for its picture in the Alt+Tab list. Returns its size.
+function onlyWindow(id) {
+  seek({ notes: 15, chat: 15.7, report: 35.5, call: 43.5 }[id]);
+  const win = $(id), stage = $('stage');
+  stage.replaceChildren(win);
+  Object.assign(win.style, { left: 0, top: 0, transform: 'none', borderRadius: 0, boxShadow: 'none', opacity: 1, visibility: 'visible' });
+  return [win.offsetWidth, win.offsetHeight];
 }
 
 seek(0);
