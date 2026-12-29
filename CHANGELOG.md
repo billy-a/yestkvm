@@ -34,6 +34,8 @@ What it does:
 ### Added
 - **App size.** Settings > Window & display streaming has a size for apps from the other PC: Auto, or 100% to 200%. Auto
   makes them as large as the other apps on your screen. It works right away, also for apps that are already open.
+- When Windows Firewall blocks Yest KVM, for example because its question was clicked away, the window says so and has
+  an Allow button. It asks for an administrator once and opens private networks only. `yestkvm diag` shows it too.
 
 ### Changed
 - Balanced streams an app at its own size instead of 1080p at most, so text stays sharp on a larger screen.
@@ -55,6 +57,8 @@ What it does:
   stayed at 800x600 then. It now takes the next larger size.
 - Without a virtual monitor, an app gets the shape of its window on the other PC, as large as its own screen allows, and
   its old size back when it returns.
+- The network shown at the top is the one of your cable or Wi-Fi. A VPN such as Tailscale could make a public network
+  look private. A change shows up after a few seconds, also in the IP address, without a restart.
 - The exe starts on a new Windows without the Visual C++ runtime.
 - Copied files with names that end in a dot or space, which Windows can't handle, are refused.
 

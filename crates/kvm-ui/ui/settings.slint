@@ -779,6 +779,8 @@ export component SettingsWindow inherits Window {
     in property <string> udp-port-text: "24801";
     in property <string> local-address-text: "Detecting LAN IP...";
     in property <string> network-profile: "Unknown";
+    in property <bool> firewall-blocked: false;
+    in-out property <bool> firewall-busy: false;
     in property <string> ports-text: "TCP 24800 / UDP 24801";
     in-out property <bool> clipboard-enabled: true;
     in-out property <string> clipboard-direction: "both";
@@ -911,6 +913,7 @@ export component SettingsWindow inherits Window {
     callback set-quick-edge(/* peer-hex, empty for the last one */ string, /* edge */ string);
     callback copy-local-address();
     callback open-network-settings();
+    callback allow-through-firewall();
     callback refresh-requested();
     callback open-overlay-requested();
     callback probe-latency();
@@ -1090,8 +1093,7 @@ export component SettingsWindow inherits Window {
                     padding-bottom: 16px;
                     spacing: 14px;
 
-                // Compact Contextual Public Firewall Warning Strip
-                if root.network-profile == "Public": Rectangle {
+                if root.firewall-blocked && !root.has-connected-peer && root.network-profile == "Public": Rectangle {
                     height: 38px;
                     border-radius: 6px;
                     background: Theme.warning-subtle;
@@ -1119,7 +1121,7 @@ export component SettingsWindow inherits Window {
 
                             Text {
                                 horizontal-stretch: 1;
-                                text: "Network profile is Public. Switch to Private so PCs can find each other on LAN.";
+                                text: "Windows treats this network as public and blocks other PCs. Set it to Private if it is your own.";
                                 color: Theme.warning;
                                 font-size: 11px;
                                 font-weight: 500;
@@ -1133,6 +1135,57 @@ export component SettingsWindow inherits Window {
                                 label: "Network Settings";
                                 variant: "secondary";
                                 clicked => { root.open-network-settings(); }
+                            }
+                        }
+                    }
+                }
+
+                if root.firewall-blocked && !root.has-connected-peer && root.network-profile != "Public": Rectangle {
+                    height: 38px;
+                    border-radius: 6px;
+                    background: Theme.warning-subtle;
+                    border-width: 1px;
+                    border-color: Theme.warning-border;
+                    clip: true;
+
+                    HorizontalLayout {
+                        Rectangle {
+                            width: 3px;
+                            background: Theme.warning;
+                        }
+
+                        HorizontalLayout {
+                            horizontal-stretch: 1;
+                            padding-left: 11px;
+                            padding-right: 8px;
+                            spacing: 10px;
+
+                            IconAlert {
+                                y: (parent.height - self.height) / 2;
+                                size: 14px;
+                                color: Theme.warning;
+                            }
+
+                            Text {
+                                horizontal-stretch: 1;
+                                text: "Windows Firewall blocks Yest KVM, so other PCs can't connect to this one.";
+                                color: Theme.warning;
+                                font-size: 11px;
+                                font-weight: 500;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+
+                            WinButton {
+                                y: (parent.height - self.height) / 2;
+                                height: 26px;
+                                label: root.firewall-busy ? "Waiting..." : "Allow";
+                                variant: "secondary";
+                                disabled: root.firewall-busy;
+                                clicked => {
+                                    root.firewall-busy = true;
+                                    root.allow-through-firewall();
+                                }
                             }
                         }
                     }

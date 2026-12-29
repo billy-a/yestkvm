@@ -731,6 +731,17 @@ async fn update_local_devices(state: &SharedState) {
     }
 }
 
+/// The addresses change with the network, and the user can make a public network private.
+async fn update_network(state: &SharedState) {
+    let found =
+        tokio::task::spawn_blocking(|| (detect_local_ipv4_addrs(), current_network_profile()));
+    if let Ok((addresses, profile)) = found.await {
+        let mut guard = state.lock().expect("ipc snapshot mutex");
+        guard.local_addresses = addresses;
+        guard.config.network_profile = format!("{profile:?}");
+    }
+}
+
 /// Why `new` can't be used. Something that is on already stays on, it starts to work when the
 /// other PC is ready.
 fn options_refusal(state: &IpcSnapshotState, new: &Options) -> Option<String> {
@@ -2655,8 +2666,14 @@ async fn async_main(args: DaemonArgs, shutdown_flag: Arc<AtomicBool>, shutdown: 
     {
         let state = Arc::clone(&app.state);
         tokio::spawn(async move {
+            const NETWORK_EVERY: Duration = Duration::from_secs(10);
+            let mut network_at = Instant::now();
             loop {
                 update_local_devices(&state).await;
+                if network_at.elapsed() >= NETWORK_EVERY {
+                    update_network(&state).await;
+                    network_at = Instant::now();
+                }
                 let connected = !state
                     .lock()
                     .expect("ipc snapshot mutex")

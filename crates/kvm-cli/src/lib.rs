@@ -571,6 +571,11 @@ where
                     println!("yestkvm {VERSION} live diagnostics");
                     println!("local: {} ({:?})", snap.display_name, snap.local_addresses);
                     println!("network_profile: {}", snap.network_profile);
+                    match kvm_drivers::firewall_blocks_us(snap.network_profile == "Public") {
+                        Ok(true) => println!("firewall: blocks other PCs"),
+                        Ok(false) => println!("firewall: open for other PCs"),
+                        Err(err) => println!("firewall: unknown ({err})"),
+                    }
                     println!("status: {}", snap.connection_status);
                     if let Some(peer) = snap.connected_peer {
                         println!("peer: {} ({})", peer.display_name, peer.peer_id.short_hex());

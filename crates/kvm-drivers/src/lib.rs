@@ -9,6 +9,8 @@ mod download;
 #[cfg(target_os = "windows")]
 pub mod elevated;
 #[cfg(target_os = "windows")]
+pub mod firewall;
+#[cfg(target_os = "windows")]
 mod gamepad;
 #[cfg(target_os = "windows")]
 mod microphone;
@@ -117,7 +119,35 @@ impl Driver {
     }
 }
 
-/// The part of [`Driver::install`] and [`Driver::uninstall`] that needs administrator rights.
+/// Whether Windows Firewall keeps other PCs from connecting to this one. `public` says that Windows
+/// calls the network they are on public.
+pub fn firewall_blocks_us(public: bool) -> Result<bool, String> {
+    #[cfg(target_os = "windows")]
+    {
+        firewall::blocks_us(public).map_err(|e| e.message())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = public;
+        Err("Only Windows is supported.".into())
+    }
+}
+
+/// Lets other PCs connect to this one on private networks. Asks for administrator rights and
+/// waits for the answer.
+pub fn allow_through_firewall() -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        firewall::allow_us()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Err("Only Windows is supported.".into())
+    }
+}
+
+/// The part of [`Driver::install`], [`Driver::uninstall`] and [`allow_through_firewall`] that needs
+/// administrator rights.
 /// Returns the exit code of the process it runs in.
 pub fn run_elevated_part(args: &[String]) -> i32 {
     #[cfg(target_os = "windows")]
@@ -128,6 +158,7 @@ pub fn run_elevated_part(args: &[String]) -> i32 {
             ["install", "gamepad", file] => gamepad::install_elevated(file.as_ref()),
             ["uninstall", "microphone"] => microphone::uninstall_elevated(),
             ["uninstall", "gamepad"] => gamepad::uninstall_elevated(),
+            ["firewall"] => firewall::allow_us_elevated(),
             _ => return 2,
         };
         elevated::exit_code(result)

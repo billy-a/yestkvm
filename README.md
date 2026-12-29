@@ -62,7 +62,8 @@ You do not need any of this for normal use.
 ```powershell
 yestkvm                 # tray icon and settings window
 yestkvm --tray          # start in the tray only
-yestkvm --check         # check input hooks, firewall, display scaling and clipboard
+yestkvm --check         # quick self test
+yestkvm diag            # connection, network profile and firewall of the running app
 
 yestkvm status
 yestkvm config

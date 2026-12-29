@@ -20,7 +20,7 @@ What Yest KVM 1.0 can't do, or only does under conditions. [Feature status](FEAT
 ## Network
 
 - The PCs have to reach each other directly on TCP 24800 and on UDP. There is no relay, so it doesn't work over the internet without a VPN.
-- The first time, Windows asks whether Yest KVM may use the network. Allow it for private networks, which needs an administrator. Otherwise the other PC can't connect to this one.
+- The first time, Windows asks whether Yest KVM may use the network. Allow it for private networks, which needs an administrator. Otherwise the other PC can't connect to this one. Yest KVM then shows a warning in its window, with an Allow button.
 - Networks that keep devices apart, such as guest Wi-Fi, block it. On a network that Windows calls Public, the firewall usually blocks it too.
 - PCs in different subnets don't find each other by themselves. Type the IP address.
 - Over Wi-Fi the cursor can stutter when the network is busy. A cable is better.

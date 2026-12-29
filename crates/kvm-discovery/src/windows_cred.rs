@@ -1,7 +1,13 @@
 use crate::{DiscoveryError, NetworkProfileStatus, SecretStore};
-use windows::Win32::Foundation::{ERROR_NOT_FOUND, GetLastError, RPC_E_CHANGED_MODE};
+use windows::Win32::Foundation::{
+    ERROR_NOT_FOUND, ERROR_SUCCESS, GetLastError, RPC_E_CHANGED_MODE,
+};
+use windows::Win32::NetworkManagement::IpHelper::{
+    ConvertInterfaceGuidToLuid, IF_TYPE_ETHERNET_CSMACD, IF_TYPE_IEEE80211,
+};
+use windows::Win32::NetworkManagement::Ndis::NET_LUID_LH;
 use windows::Win32::Networking::NetworkListManager::{
-    INetwork, INetworkListManager, NLM_ENUM_NETWORK_CONNECTED,
+    INetworkConnection, INetworkListManager, NLM_NETWORK_CATEGORY,
     NLM_NETWORK_CATEGORY_DOMAIN_AUTHENTICATED, NLM_NETWORK_CATEGORY_PRIVATE,
     NLM_NETWORK_CATEGORY_PUBLIC, NetworkListManager,
 };
@@ -12,7 +18,7 @@ use windows::Win32::Security::Credentials::{
 use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
 };
-use windows::core::{PCWSTR, PWSTR};
+use windows::core::{GUID, PCWSTR, PWSTR};
 
 /// Encrypted Windows Credential Manager backend for identity keys and pinned peers.
 pub struct WindowsCredentialStore {
@@ -157,43 +163,66 @@ pub fn detect_network_profile() -> NetworkProfileStatus {
             Err(_) => return NetworkProfileStatus::Unknown,
         };
 
-    // SAFETY: Enumerates connected networks using documented COM interface.
-    let networks = match unsafe { manager.GetNetworks(NLM_ENUM_NETWORK_CONNECTED) } {
-        Ok(n) => n,
+    // SAFETY: Enumerates network connections using documented COM interface.
+    let connections = match unsafe { manager.GetNetworkConnections() } {
+        Ok(c) => c,
         Err(_) => return NetworkProfileStatus::Unknown,
     };
 
-    let mut saw_public = false;
-    let mut saw_private = false;
-    let mut saw_domain = false;
-
+    let mut found = Vec::new();
     loop {
-        let mut net: [Option<INetwork>; 1] = [None];
+        let mut next: [Option<INetworkConnection>; 1] = [None];
         let mut fetched = 0u32;
         // SAFETY: Single-element stack buffer passed to COM enumerator `Next`.
-        let hr = unsafe { networks.Next(&mut net, Some(&mut fetched)) };
+        let hr = unsafe { connections.Next(&mut next, Some(&mut fetched)) };
         if hr.is_err() || fetched == 0 {
             break;
         }
-        if let Some(network) = net[0].take() {
-            // SAFETY: Valid `INetwork` interface pointer.
-            if let Ok(category) = unsafe { network.GetCategory() } {
-                if category == NLM_NETWORK_CATEGORY_PRIVATE {
-                    saw_private = true;
-                } else if category == NLM_NETWORK_CATEGORY_DOMAIN_AUTHENTICATED {
-                    saw_domain = true;
-                } else if category == NLM_NETWORK_CATEGORY_PUBLIC {
-                    saw_public = true;
-                }
+        // SAFETY: Property reads of a valid interface pointer.
+        if let Some(connection) = next[0].take()
+            && unsafe { connection.IsConnected() }.is_ok_and(|on| on.as_bool())
+            && let Ok(category) = unsafe {
+                connection
+                    .GetNetwork()
+                    .and_then(|network| network.GetCategory())
             }
+        {
+            // SAFETY: As above.
+            let adapter = unsafe { connection.GetAdapterId() };
+            found.push((adapter.is_ok_and(|id| is_cable_or_wifi(&id)), category));
         }
     }
+    profile_of(&found)
+}
 
-    if saw_private {
+/// False for VPNs such as Tailscale.
+fn is_cable_or_wifi(adapter: &GUID) -> bool {
+    let mut luid = NET_LUID_LH::default();
+    // SAFETY: `luid` is a valid destination, and every bit pattern of the union is a number.
+    unsafe {
+        ConvertInterfaceGuidToLuid(adapter, &raw mut luid) == ERROR_SUCCESS
+            && matches!(
+                (luid.Value >> 48) as u32,
+                IF_TYPE_ETHERNET_CSMACD | IF_TYPE_IEEE80211
+            )
+    }
+}
+
+/// The profile of the network the PCs are on. `networks` holds whether it is a cable or Wi-Fi,
+/// and the category. A public one doesn't count next to a private one, because Windows calls the
+/// networks of virtual machines public.
+fn profile_of(networks: &[(bool, NLM_NETWORK_CATEGORY)]) -> NetworkProfileStatus {
+    let any_real = networks.iter().any(|(real, _)| *real);
+    let has = |category| {
+        networks
+            .iter()
+            .any(|&(real, c)| real == any_real && c == category)
+    };
+    if has(NLM_NETWORK_CATEGORY_PRIVATE) {
         NetworkProfileStatus::Private
-    } else if saw_domain {
+    } else if has(NLM_NETWORK_CATEGORY_DOMAIN_AUTHENTICATED) {
         NetworkProfileStatus::Domain
-    } else if saw_public {
+    } else if has(NLM_NETWORK_CATEGORY_PUBLIC) {
         NetworkProfileStatus::Public
     } else {
         NetworkProfileStatus::Unknown
@@ -203,4 +232,34 @@ pub fn detect_network_profile() -> NetworkProfileStatus {
 /// Actionable user guidance when Windows marks the local network as `Public`.
 pub const fn public_profile_guidance() -> &'static str {
     "Windows marks your active network as 'Public', which commonly blocks mDNS (UDP 5353) and LAN KVM ports. Switch the network profile to 'Private' in Windows Settings -> Network & internet -> Properties, or use manual IP fallback."
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_network_of_a_vpn_or_virtual_machine_does_not_hide_the_real_one() {
+        const PRIVATE: NLM_NETWORK_CATEGORY = NLM_NETWORK_CATEGORY_PRIVATE;
+        const PUBLIC: NLM_NETWORK_CATEGORY = NLM_NETWORK_CATEGORY_PUBLIC;
+        let vpn = (false, PRIVATE);
+        assert_eq!(
+            profile_of(&[(true, PUBLIC), vpn]),
+            NetworkProfileStatus::Public
+        );
+        assert_eq!(
+            profile_of(&[(true, PUBLIC), (true, PRIVATE)]),
+            NetworkProfileStatus::Private,
+            "the public one is a virtual machine"
+        );
+        assert_eq!(profile_of(&[vpn]), NetworkProfileStatus::Private);
+        assert_eq!(profile_of(&[]), NetworkProfileStatus::Unknown);
+    }
+
+    /// `cargo test -p kvm-discovery -- --ignored --nocapture this_pc`
+    #[test]
+    #[ignore = "reads the network of this PC"]
+    fn the_profile_of_this_pc() {
+        println!("{:?}", detect_network_profile());
+    }
 }

@@ -1211,6 +1211,47 @@ fn show_drivers(weak_settings: &slint::Weak<SettingsWindow>, cache: &Arc<Mutex<U
     });
 }
 
+/// Tells the settings window whether the firewall keeps other PCs out.
+fn show_firewall(weak_settings: &slint::Weak<SettingsWindow>, public: bool) {
+    let blocked = kvm_drivers::firewall_blocks_us(public).unwrap_or_else(|err| {
+        tracing::debug!(err, "firewall state");
+        false
+    });
+    let _ = weak_settings.upgrade_in_event_loop(move |s| s.set_firewall_blocked(blocked));
+}
+
+/// Keeps looking while the settings window is open and no PC is connected. The first look waits,
+/// because Windows itself may be asking about the network right after the start.
+fn watch_firewall(
+    weak_settings: slint::Weak<SettingsWindow>,
+    cache: Arc<Mutex<UiCache>>,
+    settings_visible: Arc<AtomicBool>,
+) {
+    const EVERY: std::time::Duration = std::time::Duration::from_secs(10);
+    std::thread::Builder::new()
+        .name("yestkvm-firewall".into())
+        .spawn(move || {
+            loop {
+                std::thread::sleep(EVERY);
+                if !settings_visible.load(Ordering::Acquire) {
+                    continue;
+                }
+                let public = {
+                    let guard = cache.lock().expect("ui cache mutex");
+                    guard
+                        .latest_setup
+                        .as_ref()
+                        .filter(|setup| setup.connected_peers.is_empty())
+                        .map(|setup| setup.network_profile == "Public")
+                };
+                if let Some(public) = public {
+                    show_firewall(&weak_settings, public);
+                }
+            }
+        })
+        .expect("spawn firewall thread");
+}
+
 fn connected_peer(cache: &Mutex<UiCache>, short_id: &str) -> Option<PeerId> {
     let guard = cache.lock().expect("ui cache mutex");
     let peers = &guard.latest_setup.as_ref()?.connected_peers;
@@ -2317,6 +2358,12 @@ fn main() {
         })
         .expect("spawn UI command thread");
 
+    watch_firewall(
+        weak_settings.clone(),
+        Arc::clone(&cache),
+        Arc::clone(&settings_visible),
+    );
+
     let ipc_cmd_tx = cmd_tx.clone();
     let ipc_settings = weak_settings.clone();
     let ipc_settings_vis = Arc::clone(&settings_visible);
@@ -2863,6 +2910,25 @@ fn main() {
         }
     });
 
+    settings.on_allow_through_firewall({
+        let weak_s = settings.as_weak();
+        let cache_ref = Arc::clone(&cache);
+        move || {
+            let (weak_s, cache_ref) = (weak_s.clone(), Arc::clone(&cache_ref));
+            std::thread::spawn(move || {
+                let result = kvm_drivers::allow_through_firewall();
+                show_firewall(&weak_s, false);
+                let _ = weak_s.upgrade_in_event_loop(|s| s.set_firewall_busy(false));
+                let is_error = result.is_err();
+                let message = match result {
+                    Ok(()) => "Other PCs can connect to this one on private networks.".into(),
+                    Err(err) => err,
+                };
+                set_settings_banner(&weak_s, &cache_ref, message, is_error);
+            });
+        }
+    });
+
     settings.on_open_overlay_requested({
         let tx = cmd_tx.clone();
         move || {
@@ -3387,6 +3453,8 @@ mod tests {
         ui.set_monitor_driver(driver_row("monitor"));
         ui.set_window_streaming_enabled(true);
         ui.set_screen_scale(150);
+        ui.set_network_profile("Private".into());
+        ui.set_firewall_blocked(true);
         let peer = |name: &str, microphone, gamepad| ConnectedPeer {
             peer_id: PeerId::from_bytes([1; 32]),
             display_name: name.into(),
