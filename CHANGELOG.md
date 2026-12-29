@@ -53,6 +53,10 @@ What it does:
   That window still sent its last mouse position, which took the cursor to the hidden monitor where the app is.
 - Pushing the cursor back over the edge right after it returned works. It had to move away from the edge first.
 - The cursor of the PC you are not using waits at the right edge of the screen, so "Show desktop" stays away.
+- When the connection is lost while the mouse is on the other PC, the cursor comes back where it left the screen. It
+  used to stay where it waited, at the right.
+- The first part of a fast movement over the edge counts. On a slow network it was lost, or the cursor moved and then
+  jumped back to the edge.
 - Apps were blown up on a PC with a 2560x1600 screen, or any other size the virtual monitor doesn't have. That monitor
   stayed at 800x600 then. It now takes the next larger size.
 - Without a virtual monitor, an app gets the shape of its window on the other PC, as large as its own screen allows, and

@@ -27,29 +27,47 @@ use kvm_window_mgr::mock::MockWindowManager;
 use kvm_window_mgr::{FocusResult, IconBitmap, WindowManager, WindowMgrError};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::Path;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::net::{TcpListener, TcpSocket, UdpSocket};
 
 fn loopback_addr(port: u16) -> SocketAddr {
     SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)
 }
 
-async fn make_paired_sessions() -> (PeerId, Arc<HybridSession>, PeerId, Arc<HybridSession>) {
+type Sessions = (PeerId, Arc<HybridSession>, PeerId, Arc<HybridSession>);
+
+async fn make_paired_sessions() -> Sessions {
+    connect_sessions(None).await
+}
+
+/// Two PCs that are connected directly, or through a [`BadNetwork`] with this seed.
+async fn connect_sessions(bad_network: Option<u64>) -> Sessions {
     let mut store_a = InMemorySecretStore::new();
     let mut store_b = InMemorySecretStore::new();
     let id_a = DeviceIdentity::load_or_create(&mut store_a).unwrap();
     let id_b = DeviceIdentity::load_or_create(&mut store_b).unwrap();
 
+    let (udp_a, udp_b) = match bad_network {
+        Some(_) => (loopback_addr(free_port()), loopback_addr(free_port())),
+        None => (loopback_addr(0), loopback_addr(0)),
+    };
     let listener = HybridListener::bind(
         loopback_addr(0),
-        loopback_addr(0),
+        udp_b,
         id_b.keypair.clone(),
         "Target",
         HybridConfig::default(),
     )
     .await
     .unwrap();
-    let addr = listener.local_tcp_addr().unwrap();
+    let mut addr = listener.local_tcp_addr().unwrap();
+    if let Some(seed) = bad_network {
+        addr = BadNetwork::between(udp_a, udp_b, addr, seed).await;
+    }
 
     let allow = PeerAuthPolicy::TofuPairing(Arc::new(|_, _| Decision::Allow));
     let allow_srv = allow.clone();
@@ -57,7 +75,7 @@ async fn make_paired_sessions() -> (PeerId, Arc<HybridSession>, PeerId, Arc<Hybr
     let sess_a = Arc::new(
         HybridSession::connect_pairing(
             addr,
-            loopback_addr(0),
+            udp_a,
             &id_a.keypair,
             "Host",
             allow,
@@ -68,6 +86,107 @@ async fn make_paired_sessions() -> (PeerId, Arc<HybridSession>, PeerId, Arc<Hybr
     );
     let sess_b = Arc::new(accept_task.await.unwrap());
     (id_a.peer_id(), sess_a, id_b.peer_id(), sess_b)
+}
+
+fn free_port() -> u16 {
+    std::net::UdpSocket::bind(loopback_addr(0))
+        .and_then(|socket| socket.local_addr())
+        .unwrap()
+        .port()
+}
+
+struct Random(u64);
+
+impl Random {
+    fn below(&mut self, limit: u32) -> u32 {
+        self.0 = self
+            .0
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        ((self.0 >> 33) % u64::from(limit)) as u32
+    }
+}
+
+/// Wi-Fi on a bad day. Movement (UDP) gets lost, late and out of order. The rest (TCP) arrives in
+/// order, but stops for up to 350 ms when a packet has to be sent again.
+struct BadNetwork(Mutex<Random>);
+
+impl BadNetwork {
+    const NEAR_A: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 2);
+    const NEAR_B: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 3);
+
+    /// Returns the address where PC-A finds PC-B.
+    async fn between(a: SocketAddr, b: SocketAddr, b_tcp: SocketAddr, seed: u64) -> SocketAddr {
+        let net = Arc::new(Self(Mutex::new(Random(seed))));
+        // Each PC answers to the address the other one seems to have.
+        let for_a = Arc::new(UdpSocket::bind((Self::NEAR_A, b.port())).await.unwrap());
+        let for_b = Arc::new(UdpSocket::bind((Self::NEAR_B, a.port())).await.unwrap());
+        tokio::spawn(Arc::clone(&net).carry_movement(Arc::clone(&for_a), Arc::clone(&for_b), b));
+        tokio::spawn(Arc::clone(&net).carry_movement(for_b, for_a, a));
+
+        let door = TcpListener::bind((Self::NEAR_A, 0)).await.unwrap();
+        let address = door.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (to_a, _) = door.accept().await.unwrap();
+            let socket = TcpSocket::new_v4().unwrap();
+            socket.bind((Self::NEAR_B, 0).into()).unwrap();
+            let to_b = socket.connect(b_tcp).await.unwrap();
+            let (a_read, a_write) = to_a.into_split();
+            let (b_read, b_write) = to_b.into_split();
+            tokio::spawn(Arc::clone(&net).carry_the_rest(a_read, b_write));
+            tokio::spawn(net.carry_the_rest(b_read, a_write));
+        });
+        address
+    }
+
+    fn below(&self, limit: u32) -> u32 {
+        self.0.lock().unwrap().below(limit)
+    }
+
+    async fn carry_movement(
+        self: Arc<Self>,
+        from: Arc<UdpSocket>,
+        via: Arc<UdpSocket>,
+        to: SocketAddr,
+    ) {
+        let mut packet = [0; 512];
+        while let Ok((len, _)) = from.recv_from(&mut packet).await {
+            let late = match self.below(100) {
+                0..15 => continue,
+                15..25 => 30 + self.below(120),
+                _ => self.below(12),
+            };
+            let (packet, via) = (packet[..len].to_vec(), Arc::clone(&via));
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(late.into())).await;
+                let _ = via.send_to(&packet, to).await;
+            });
+        }
+    }
+
+    async fn carry_the_rest(self: Arc<Self>, mut from: OwnedReadHalf, mut to: OwnedWriteHalf) {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Some((due, bytes)) = rx.recv().await {
+                tokio::time::sleep_until(due).await;
+                let bytes: Vec<u8> = bytes;
+                if to.write_all(&bytes).await.is_err() {
+                    return;
+                }
+            }
+        });
+        let mut buffer = [0; 4096];
+        while let Ok(len @ 1..) = from.read(&mut buffer).await {
+            let late = match self.below(100) {
+                0..6 => 150 + self.below(200),
+                _ => self.below(12),
+            };
+            let due = tokio::time::Instant::now() + Duration::from_millis(late.into());
+            if tx.send((due, buffer[..len].to_vec())).is_err() {
+                return;
+            }
+        }
+    }
 }
 
 struct SharedEmu(Arc<Mutex<Vec<EmulatedInputEvent>>>);
@@ -1335,13 +1454,17 @@ async fn cursor_lock_pauses_edge_transitions_until_unlocked() {
 
 /// Moves the mock cursor the way Windows would, on a 1920x1080 monitor with another one, the
 /// virtual one, at its bottom right corner.
-struct CursorEmu(Arc<MockWindowManager>);
+/// The cursor of a PC, and how often it was put somewhere instead of moved.
+struct CursorEmu(Arc<MockWindowManager>, Arc<AtomicU32>);
 
 impl InputEmulation for CursorEmu {
     fn emit(&mut self, event: EmulatedInputEvent) -> Result<(), EmulationError> {
         let (x, y) = self.0.cursor_pos().unwrap_or((960, 540));
         let next = match event {
-            EmulatedInputEvent::MouseMoveAbs { x, y } => (x, y),
+            EmulatedInputEvent::MouseMoveAbs { x, y } => {
+                self.1.fetch_add(1, Ordering::Relaxed);
+                (x, y)
+            }
             EmulatedInputEvent::MouseMoveDelta { dx, dy } => (x + dx, y + dy),
             _ => return Ok(()),
         };
@@ -1366,7 +1489,17 @@ async fn linked_pair() -> (
     SessionCoordinator,
     Arc<MockWindowManager>,
 ) {
-    let (id_a, sess_a, id_b, sess_b) = make_paired_sessions().await;
+    let ([coord_a, coord_b], [wm_a, wm_b], _) = link(make_paired_sessions().await);
+    (coord_a, wm_a, coord_b, wm_b)
+}
+
+fn link(
+    (id_a, sess_a, id_b, sess_b): Sessions,
+) -> (
+    [SessionCoordinator; 2],
+    [Arc<MockWindowManager>; 2],
+    [Arc<AtomicU32>; 2],
+) {
     let monitor = |id: &str| MonitorRect {
         id: id.into(),
         x: 0,
@@ -1375,12 +1508,12 @@ async fn linked_pair() -> (
         height: 1080,
         dpi_scale: DpiScale(100),
     };
-    let start = |sess, id, wm: &Arc<MockWindowManager>| {
+    let start = |sess, id, wm: &Arc<MockWindowManager>, placed: &Arc<AtomicU32>| {
         let mut coord = SessionCoordinator::start_full(
             sess,
             id,
             Box::new(MockInputCapture::new()),
-            Box::new(CursorEmu(Arc::clone(wm))),
+            Box::new(CursorEmu(Arc::clone(wm), Arc::clone(placed))),
             Box::new(SharedWindowMgr(Arc::clone(wm))),
             Box::new(MockClipboardProvider::default()),
             None,
@@ -1407,11 +1540,11 @@ async fn linked_pair() -> (
         }
         coord
     };
-    let wm_a = Arc::new(MockWindowManager::default());
-    let wm_b = Arc::new(MockWindowManager::default());
-    let coord_a = start(sess_a, id_a, &wm_a);
-    let coord_b = start(sess_b, id_b, &wm_b);
-    (coord_a, wm_a, coord_b, wm_b)
+    let wms: [Arc<MockWindowManager>; 2] = std::array::from_fn(|_| Arc::default());
+    let placed: [Arc<AtomicU32>; 2] = std::array::from_fn(|_| Arc::default());
+    let coord_a = start(sess_a, id_a, &wms[0], &placed[0]);
+    let coord_b = start(sess_b, id_b, &wms[1], &placed[1]);
+    ([coord_a, coord_b], wms, placed)
 }
 
 async fn step_for(coord: &mut SessionCoordinator, wm: &MockWindowManager, rounds: usize) {
@@ -1746,4 +1879,231 @@ async fn a_cursor_brought_home_by_the_hotkey_waits_at_the_edge() {
     tokio::time::sleep(Duration::from_millis(300)).await;
     step_for(&mut coord_a, &wm_a, 2).await;
     assert!(!coord_a.is_forwarding_active());
+}
+
+/// Movement of the hand that reaches the other PC out of turn: the network does not keep it in
+/// order with the messages that hand the mouse over.
+fn send_movement_now(coord: &SessionCoordinator, dx: i32, dy: i32) {
+    let pump = coord.pump();
+    pump.set_paused(false);
+    coord.coalescer().push_delta(dx, dy);
+    pump.flush_now().unwrap();
+    pump.set_paused(!coord.is_forwarding_active());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn movement_that_arrives_after_the_mouse_went_home_leaves_the_waiting_cursor_alone() {
+    // The mouse is on PC-2. PC-1 only waits, at the edge that leads there.
+    let (mut coord_a, wm_a, mut coord_b, wm_b) = linked_pair().await;
+    assert!(coord_b.process_local_cursor_pos(0, 540).is_some());
+    step_for(&mut coord_a, &wm_a, 4).await;
+    assert!(coord_a.is_remote_controlling_us());
+    coord_b.coalescer().push_delta(90, 0);
+    step_for(&mut coord_a, &wm_a, 4).await;
+    step_for(&mut coord_b, &wm_b, 4).await;
+    step_for(&mut coord_a, &wm_a, 4).await;
+    assert!(!coord_a.is_remote_controlling_us());
+    let waits = wm_a.cursor_pos();
+
+    send_movement_now(&coord_b, 60, -45);
+    step_for(&mut coord_a, &wm_a, 4).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    step_for(&mut coord_a, &wm_a, 4).await;
+    assert_eq!(
+        (coord_a.is_forwarding_active(), wm_a.cursor_pos()),
+        (false, waits),
+        "nobody touches the mouse of PC-1"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn movement_that_arrives_before_the_mouse_is_not_lost() {
+    let (mut coord_a, _wm_a, mut coord_b, wm_b) = linked_pair().await;
+    wm_b.set_cursor_pos(Some((1919, 810)));
+    send_movement_now(&coord_a, 200, 10);
+    send_movement_now(&coord_a, 100, 10);
+    step_for(&mut coord_b, &wm_b, 2).await;
+    assert_eq!(wm_b.cursor_pos(), Some((1919, 810)), "not here yet");
+
+    assert!(coord_a.process_local_cursor_pos(1919, 540).is_some());
+    step_for(&mut coord_b, &wm_b, 2).await;
+    assert_eq!(wm_b.cursor_pos(), Some((301, 560)));
+}
+
+/// Handles everything that has arrived, like the loop of a session does. Counts how often the
+/// cursor was put somewhere although the mouse did not come or go.
+async fn settle(coord: &mut SessionCoordinator, wm: &MockWindowManager, placed: &AtomicU32) -> u32 {
+    let mut unasked = 0;
+    loop {
+        let state =
+            |c: &SessionCoordinator| (c.is_forwarding_active(), c.is_remote_controlling_us());
+        let before = (state(coord), placed.load(Ordering::Relaxed));
+        let on_virtual_monitor = |(x, y): (i32, i32)| x >= 1920 && y >= 1080;
+        let mut hidden = wm.cursor_pos().is_some_and(on_virtual_monitor);
+        let step = tokio::time::timeout(Duration::from_millis(3), coord.step()).await;
+        let done = step.map(|result| result.unwrap()).is_err();
+        if done
+            && !coord.is_forwarding_active()
+            && let Some((x, y)) = wm.cursor_pos()
+        {
+            let _ = coord.process_local_cursor_pos(x, y);
+        }
+        // Someone who uses an app on the virtual monitor from the other PC takes the cursor there.
+        hidden |= wm.cursor_pos().is_some_and(on_virtual_monitor);
+        if !hidden && before.0 == state(coord) {
+            unasked += placed.load(Ordering::Relaxed) - before.1;
+        }
+        if done {
+            return unasked;
+        }
+    }
+}
+
+/// One hand on the mouse of PC-2, with fast and slow movement over both PCs. A window on PC-2
+/// shows an app that runs on the virtual monitor of PC-1. Nobody touches the mouse of PC-1.
+/// Returns how often the mouse changed PCs and what went wrong.
+async fn play(seed: u64, turns: u32, bad_network: bool) -> (u32, Vec<String>) {
+    let sessions = connect_sessions(bad_network.then_some(seed)).await;
+    let ([mut coord_a, mut coord_b], [wm_a, wm_b], [placed_a, placed_b]) = link(sessions);
+    let hidden = |at: Option<(i32, i32)>| at.is_some_and(|(x, y)| x >= 1920 && y >= 1080);
+    coord_a.set_virtual_rects(vec![(1920, 1080, 3840, 2160)]);
+    coord_a.register_outbound_stream(
+        9,
+        StreamTarget::Display {
+            monitor_id: "virtual".into(),
+            rect_x: 1920,
+            rect_y: 1080,
+            rect_w: 1920,
+            rect_h: 1080,
+        },
+    );
+    wm_a.set_cursor_pos(Some((1919, 810)));
+    wm_b.set_cursor_pos(Some((900, 500)));
+    let mut wrong = Vec::new();
+    let mut random = Random(seed);
+    let (mut dx, mut dy) = (0, 0);
+    let mut crossings = 0;
+    for turn in 0..turns {
+        if turn % 6 == 0 {
+            let reach = [8, 200, 900][random.below(3) as usize];
+            dx = random.below(reach) as i32;
+            dy = random.below(reach) as i32 - reach as i32 / 2;
+            // Mostly to one side for a while, then to the other.
+            if (turn / 18 % 2 == 0) == (random.below(4) > 0) {
+                dx = -dx;
+            }
+        }
+        let on_pc1 = coord_b.is_forwarding_active();
+        if on_pc1 {
+            send_movement_now(&coord_b, dx, dy);
+        } else {
+            let (x, y) = wm_b.cursor_pos().unwrap();
+            let (x, y) = ((x + dx).clamp(0, 1919), (y + dy).clamp(0, 1079));
+            wm_b.set_cursor_pos(Some((x, y)));
+            if x < 900 && (100..900).contains(&y) {
+                coord_b.send_stream_input(
+                    9,
+                    StreamInputEvent::MouseMoveAbs {
+                        u_norm: (x * 65_535 / 899) as u16,
+                        v_norm: ((y - 100) * 65_535 / 799) as u16,
+                    },
+                );
+            }
+        }
+        let before = (wm_a.cursor_pos(), wm_b.cursor_pos());
+        let mut unasked = (0, 0);
+        let rests = random.below(12) == 0;
+        let rounds = match (bad_network, rests) {
+            (true, false) => 1,
+            // Long enough for everything that is still on its way.
+            (true, true) => 40,
+            (false, _) => 3,
+        };
+        for round in 0..rounds {
+            unasked.1 += settle(&mut coord_b, &wm_b, &placed_b).await;
+            unasked.0 += settle(&mut coord_a, &wm_a, &placed_a).await;
+            let came_home = on_pc1 && !coord_a.is_remote_controlling_us();
+            if !bad_network && round == 1 && came_home && random.below(2) == 0 {
+                send_movement_now(&coord_b, dx, dy);
+            }
+            if rests {
+                tokio::time::sleep(Duration::from_millis(if bad_network { 5 } else { 90 })).await;
+            }
+        }
+        let after = (wm_a.cursor_pos(), wm_b.cursor_pos());
+        let still_there = on_pc1 && coord_b.is_forwarding_active();
+        let still_home = !on_pc1 && !coord_b.is_forwarding_active();
+        crossings += u32::from(!still_there && !still_home);
+        let mut report = |what: &str| {
+            wrong.push(format!(
+                "{turn}: {what}, {:?}, {before:?} to {after:?}",
+                (dx, dy)
+            ));
+        };
+        if unasked != (0, 0) {
+            report(&format!("cursors were put elsewhere {unasked:?} times"));
+        }
+        if coord_a.is_forwarding_active() {
+            report("PC-1 took over");
+        }
+        if coord_b.is_remote_controlling_us() {
+            report("PC-2 thinks it is controlled");
+        }
+        if still_home && before.1 != after.1 {
+            report("the cursor of PC-2 jumped");
+        }
+        if !bad_network || rests {
+            if coord_b.is_forwarding_active() != coord_a.is_remote_controlling_us() {
+                report("they disagree");
+            }
+            if coord_b.is_forwarding_active() && hidden(after.0) {
+                report("the cursor is hidden");
+            }
+        }
+        let moved = before
+            .0
+            .map(|(x, y)| ((x + dx).clamp(0, 1919), (y + dy).clamp(0, 1079)));
+        if !bad_network && still_there && after.0 != moved && !hidden(before.0) {
+            report("the cursor of PC-1 went elsewhere");
+        }
+        if wrong.len() > 8 {
+            break;
+        }
+    }
+    (crossings, wrong)
+}
+
+/// More of it: `SEEDS=40 cargo test -p kvm-daemon only_the_hand -- --nocapture`
+async fn play_often(bad_network: bool) {
+    let seeds = std::env::var("SEEDS").ok().and_then(|n| n.parse().ok());
+    for seed in 1..=seeds.unwrap_or(1) {
+        let (crossings, wrong) = play(seed, 100, bad_network).await;
+        println!("seed {seed}: {crossings} crossings");
+        assert!(wrong.is_empty(), "seed {seed}:\n{}", wrong.join("\n"));
+        assert!(crossings >= 2, "seed {seed}: {crossings} crossings");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_the_hand_moves_the_mouse_to_another_pc() {
+    play_often(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_the_hand_moves_the_mouse_over_a_bad_network() {
+    play_often(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lost_connection_puts_the_cursor_back_where_it_left() {
+    let (mut coord_a, wm_a, coord_b, _wm_b) = linked_pair().await;
+    wm_a.set_cursor_pos(Some((1919, 300)));
+    step_for(&mut coord_a, &wm_a, 1).await;
+    assert!(coord_a.is_forwarding_active());
+    assert_eq!(wm_a.cursor_pos(), Some((1919, 810)), "it waits");
+
+    drop(coord_b);
+    coord_a.close_session();
+    drop(coord_a);
+    assert_eq!(wm_a.cursor_pos(), Some((1919, 300)));
 }

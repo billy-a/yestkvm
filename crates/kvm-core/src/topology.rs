@@ -445,13 +445,21 @@ impl DpiDeltaScaler {
 /// How long the linked edge stays shut for a cursor that has just come back and is still near it.
 const REARM_AFTER: Duration = Duration::from_millis(250);
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Disarmed {
+    since: Instant,
+    /// The cursor was seen next to the edge and not on it, so touching it again is a push. One
+    /// that waits on the edge must not cross by itself.
+    off_the_edge: bool,
+}
+
 /// Stateful screen-edge crossing detector with return hysteresis.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EdgeDetector {
     threshold_px: i32,
     rearm_distance_px: i32,
-    /// Since when it waits for the cursor to leave the linked edge, `None` when it is ready.
-    disarmed: Option<Instant>,
+    /// While it waits for the cursor to leave the linked edge.
+    disarmed: Option<Disarmed>,
 }
 
 impl Default for EdgeDetector {
@@ -473,10 +481,13 @@ impl EdgeDetector {
         self.disarmed.is_none()
     }
 
-    /// Disarms edge triggering after returning from a remote peer, until the cursor moves inward
-    /// or [`REARM_AFTER`] has passed.
+    /// Disarms edge triggering after returning from a remote peer, until the cursor moves inward.
+    /// After [`REARM_AFTER`] a single pixel is enough.
     pub fn mark_returned(&mut self) {
-        self.disarmed = Some(Instant::now());
+        self.disarmed = Some(Disarmed {
+            since: Instant::now(),
+            off_the_edge: false,
+        });
     }
 
     pub fn rearm(&mut self) {
@@ -492,7 +503,9 @@ impl EdgeDetector {
         cursor_x: i32,
         cursor_y: i32,
     ) -> Option<(ScreenEdge, EdgeTransition)> {
-        if let Some(since) = self.disarmed {
+        let hit =
+            topology.detect_edge_crossing_at(local_peer, cursor_x, cursor_y, self.threshold_px);
+        if let Some(disarmed) = &mut self.disarmed {
             // Edges without a PC behind them don't count, or a cursor that follows the top of
             // the screen would never cross again.
             let away = topology
@@ -504,14 +517,14 @@ impl EdgeDetector {
                     cursor_y,
                     self.rearm_distance_px,
                 );
-            if !away && since.elapsed() < REARM_AFTER {
+            disarmed.off_the_edge |= hit.is_none();
+            if !away && !(disarmed.off_the_edge && disarmed.since.elapsed() >= REARM_AFTER) {
                 return None;
             }
             self.disarmed = None;
         }
 
-        let hit =
-            topology.detect_edge_crossing_at(local_peer, cursor_x, cursor_y, self.threshold_px)?;
+        let hit = hit?;
         self.mark_returned();
         Some(hit)
     }

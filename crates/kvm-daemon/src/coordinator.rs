@@ -66,9 +66,8 @@ pub struct SessionCoordinator {
     forwarding_active: bool,
     cursor_locked: bool,
     remote_controlling_us: bool,
-    /// The cursor went back to the peer, which has not confirmed it yet. Until then it may still
-    /// be sending movement meant for the time it was here.
-    returned_cursor: bool,
+    /// Movement from the peer while the mouse is not here, and when the last of it came.
+    early_movement: Option<(Instant, (i32, i32))>,
     ended_by_peer: bool,
     entered_at: Option<Instant>,
     last_input_activity: Instant,
@@ -221,7 +220,7 @@ impl SessionCoordinator {
             forwarding_active: initial_forwarding,
             cursor_locked: false,
             remote_controlling_us: false,
-            returned_cursor: false,
+            early_movement: None,
             ended_by_peer: false,
             entered_at: None,
             last_input_activity: Instant::now(),
@@ -972,7 +971,6 @@ impl SessionCoordinator {
     fn return_cursor(&mut self, edge: ScreenEdge, transition: &EdgeTransition) {
         self.remote_controlling_us = false;
         self.entered_at = None;
-        self.returned_cursor = true;
         self.release_local_inbound_modifiers();
         self.park_local_cursor();
         let _ = self.session.send_control(ControlMessage::ScreenEdgeReturn {
@@ -1255,6 +1253,23 @@ impl SessionCoordinator {
         self.last_stream_input.is_some_and(|t| t.elapsed() < within)
     }
 
+    /// Movement can overtake the message that brings the mouse here, so it is kept for a moment.
+    /// Movement can also arrive after the mouse has left. It must not move the waiting cursor: that
+    /// could push it over an edge, and this PC would take over the peer with the peer's own mouse.
+    fn keep_early_movement(&mut self, dx: i32, dy: i32) {
+        let (x, y) = self.take_early_movement();
+        let sum = (x.saturating_add(dx), y.saturating_add(dy));
+        self.early_movement = Some((Instant::now(), sum));
+    }
+
+    fn take_early_movement(&mut self) -> (i32, i32) {
+        const AHEAD: Duration = Duration::from_millis(100);
+        self.early_movement
+            .take()
+            .filter(|(at, _)| at.elapsed() <= AHEAD)
+            .map_or((0, 0), |(_, movement)| movement)
+    }
+
     /// The peer's mouse and keyboard work on this PC from now on.
     fn controlled_by_peer(&mut self) {
         self.parked = None;
@@ -1262,7 +1277,6 @@ impl SessionCoordinator {
         self.pump.set_paused(true);
         self.capture.set_forwarding_active(false);
         self.remote_controlling_us = true;
-        self.returned_cursor = false;
         self.relaying = false;
         self.came_home = None;
         if let Some(seat) = self.seat.as_ref().filter(|s| s.other_has_turn()) {
@@ -1348,19 +1362,20 @@ impl SessionCoordinator {
                                 }
                             }
                         }
-                        let (dx, dy) = self.dpi_scaler.scale_delta(
-                            acc_dx.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
-                            acc_dy.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
-                        );
+                        let raw_dx = acc_dx.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+                        let raw_dy = acc_dy.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
                         let relayed = self.relay(CapturedInputEvent::MouseDelta {
-                            dx: acc_dx.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
-                            dy: acc_dy.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+                            dx: raw_dx,
+                            dy: raw_dy,
                         });
-                        // Moving the parked cursor could push it over an edge, and this PC would
-                        // then take over the peer with the peer's own mouse.
+                        let (dx, dy) = if self.remote_controlling_us {
+                            self.dpi_scaler.scale_delta(raw_dx, raw_dy)
+                        } else {
+                            self.keep_early_movement(raw_dx, raw_dy);
+                            (0, 0)
+                        };
                         if !relayed
                             && (dx != 0 || dy != 0)
-                            && !self.returned_cursor
                             && let Err(err) = self
                                 .emulation
                                 .emit(EmulatedInputEvent::MouseMoveDelta { dx, dy })
@@ -1658,6 +1673,13 @@ impl SessionCoordinator {
                     tracing::warn!(%err, "warp cursor on screen edge enter skipped (UIPI)");
                 }
                 self.controlled_by_peer();
+                let (dx, dy) = self.take_early_movement();
+                let (dx, dy) = self.dpi_scaler.scale_delta(dx, dy);
+                if (dx, dy) != (0, 0) {
+                    let _ = self
+                        .emulation
+                        .emit(EmulatedInputEvent::MouseMoveDelta { dx, dy });
+                }
                 self.drag_held = true;
             }
             ControlMessage::SwitchEnter => {
@@ -1667,16 +1689,17 @@ impl SessionCoordinator {
             }
             ControlMessage::ScreenEdgeLeave => {
                 self.end_relay();
-                self.remote_controlling_us = false;
-                self.returned_cursor = false;
+                self.early_movement = None;
+                // When it had already handed the mouse back, the cursor waits or someone uses it.
+                let was_here = std::mem::take(&mut self.remote_controlling_us);
                 self.entered_at = None;
                 self.release_local_inbound_modifiers();
                 const WAY_ROUND: Duration = Duration::from_secs(1);
-                if self
+                let came_round = self
                     .came_home
                     .take()
-                    .is_none_or(|t| t.elapsed() > WAY_ROUND)
-                {
+                    .is_some_and(|t| t.elapsed() <= WAY_ROUND);
+                if was_here && !came_round {
                     self.park_local_cursor();
                 }
             }
@@ -2021,6 +2044,10 @@ impl Drop for SessionCoordinator {
         self.end_relay();
         let _ = self.capture.stop();
         self.release_local_inbound_modifiers();
+        // It would stay where it waited, at the other side of the screen.
+        if self.forwarding_active && !self.away_with_another() {
+            self.restore_cursor();
+        }
     }
 }
 

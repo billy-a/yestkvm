@@ -370,6 +370,10 @@ async fn coalesced_8000hz_mouse_burst_preserves_exact_delta_sum_over_encrypted_u
         .await;
     });
 
+    sess_host
+        .send_control(ControlMessage::ScreenEdgeEnter { x: 0, y: 0 })
+        .unwrap();
+
     // Simulate 160 raw 8000Hz reports over ~20ms (8 reports per ms).
     let mut expected_dx = 0i32;
     let mut expected_dy = 0i32;
