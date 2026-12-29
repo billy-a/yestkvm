@@ -755,7 +755,6 @@ fn apply_setup_snapshot(
     s.set_clipboard_text(options.clipboard_text);
     s.set_clipboard_images(options.clipboard_images);
     s.set_clipboard_files(options.clipboard_files);
-    s.set_drag_files(options.drag_files);
     s.set_peer_sound(options.play_peer_sound);
     s.set_send_microphone(options.send_microphone);
     s.set_send_gamepad(options.send_gamepad);

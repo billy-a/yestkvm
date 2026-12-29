@@ -2,9 +2,8 @@
 //! a paste that is running when the connection drops goes on after the reconnect.
 
 use crate::clipboard_files::{FileFetcher, FileManifest, FileServer, Outbox, RECONNECT_WAIT};
-use crate::file_drag::FileDragEvent;
 #[cfg(target_os = "windows")]
-use crate::{clipboard_virtual::VirtualClipboard, file_drag::FileDrag};
+use crate::clipboard_virtual::VirtualClipboard;
 use kvm_core::PeerId;
 use kvm_proto::ControlMessage;
 use std::collections::HashMap;
@@ -17,8 +16,6 @@ pub struct FileLink {
     fetcher: Arc<FileFetcher>,
     #[cfg(target_os = "windows")]
     clipboard: Option<VirtualClipboard>,
-    #[cfg(target_os = "windows")]
-    drag: Option<Arc<FileDrag>>,
     /// Counts sessions, so the timer of an earlier disconnect knows it is out of date.
     session: AtomicU64,
 }
@@ -47,8 +44,6 @@ impl FileLink {
             server: Arc::new(server),
             #[cfg(target_os = "windows")]
             clipboard: VirtualClipboard::new(Arc::clone(&fetcher)),
-            #[cfg(target_os = "windows")]
-            drag: FileDrag::new(Arc::clone(&fetcher)).map(Arc::new),
             fetcher,
             session: AtomicU64::new(0),
         }
@@ -60,21 +55,6 @@ impl FileLink {
 
     pub fn fetcher(&self) -> &Arc<FileFetcher> {
         &self.fetcher
-    }
-
-    #[cfg(target_os = "windows")]
-    pub fn drag(&self) -> Option<&Arc<FileDrag>> {
-        self.drag.as_ref()
-    }
-
-    pub async fn next_drag_event(&self) -> FileDragEvent {
-        #[cfg(target_os = "windows")]
-        if let Some(drag) = &self.drag
-            && let Ok(event) = drag.events().recv_async().await
-        {
-            return event;
-        }
-        std::future::pending().await
     }
 
     /// Puts files copied on the other PC on this PC's clipboard.
@@ -101,7 +81,7 @@ impl FileLink {
 
 impl Drop for FileLink {
     fn drop(&mut self) {
-        // Frees the OLE threads from a read, so they can stop.
+        // Frees the OLE thread from a read, so it can stop.
         self.close();
     }
 }

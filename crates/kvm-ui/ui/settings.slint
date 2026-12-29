@@ -785,7 +785,6 @@ export component SettingsWindow inherits Window {
     in-out property <bool> clipboard-text: true;
     in-out property <bool> clipboard-images: true;
     in-out property <bool> clipboard-files: true;
-    in-out property <bool> drag-files: true;
     in-out property <bool> peer-sound: false;
     in-out property <bool> send-microphone: false;
     in-out property <bool> send-gamepad: false;
@@ -2633,26 +2632,6 @@ export component SettingsWindow inherits Window {
                                     toggled => {
                                         root.clipboard-files = !root.clipboard-files;
                                         root.set-option("clipboard-files", root.clipboard-files ? "on" : "off");
-                                    }
-                                }
-                            }
-
-                            Rectangle {
-                                height: 1px;
-                                background: Theme.border-subtle;
-                            }
-
-                            OptionRow {
-                                title: "Drag files to the other PC";
-                                detail: root.is-elevated
-                                    ? "Not from this PC while it runs as administrator. Windows blocks it, use copy and paste"
-                                    : "Hold files at the linked screen edge, then drop them over there";
-                                WinToggle {
-                                    y: (parent.height - self.height) / 2;
-                                    checked: root.drag-files;
-                                    toggled => {
-                                        root.drag-files = !root.drag-files;
-                                        root.set-option("drag-files", root.drag-files ? "on" : "off");
                                     }
                                 }
                             }

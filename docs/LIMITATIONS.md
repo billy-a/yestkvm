@@ -6,7 +6,6 @@ What Yest KVM 1.0 can't do, or only does under conditions. [Feature status](FEAT
 
 - Ctrl+Alt+Del, the lock screen and administrator (UAC) prompts can't be controlled from the other PC. Use that PC's own keyboard.
 - Windows of programs that run as administrator, such as Task Manager, ignore the other PC's mouse and keyboard until you turn on Settings > Run as administrator on the PC where they run.
-- While Yest KVM runs as administrator, files can't be dragged from that PC. Copy and paste them instead.
 - Windows 10 and 11, 64-bit Intel and AMD only. On the N editions, install Microsoft's Media Feature Pack first.
 - There is no macOS or Linux version.
 
@@ -31,13 +30,14 @@ What Yest KVM 1.0 can't do, or only does under conditions. [Feature status](FEAT
 
 - Up to four other PCs, one at each edge of the screen.
 - Settings links one edge on the first monitor. With several monitors you can't choose which of them faces the other PC.
-- The cursor doesn't cross while a mouse button is held, so that a drag doesn't end on the wrong PC. Dragging files or a streamed window is the exception.
+- The cursor doesn't cross while a mouse button is held, so that a drag doesn't end on the wrong PC. Dragging a window to use it on the other PC is the exception.
 - The other PC uses its own keyboard layout and input method.
 - Games that take over the mouse can keep the cursor from crossing. Set a shortcut to switch PCs in Settings for that.
 
 ## Clipboard and files
 
 - Text and images up to 8 MB.
+- Files can't be dragged to the other PC. Copy and paste them.
 - Files are copied while you paste them, so the first PC has to stay on and connected. About 10 MB/s.
 - Up to 10,000 files and folders at once, with paths of up to 259 characters.
 - Pasting works in Explorer and in programs that accept files from the clipboard. Some programs only accept files that are already on the disk.

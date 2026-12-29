@@ -223,9 +223,8 @@ fn take_off_clipboard(object: Option<IDataObject>) {
     }
 }
 
-/// The other PC's files as an object that can go on the clipboard or be dragged. Create it on
-/// the OLE thread that will own it.
-pub(crate) fn virtual_files(manifest: FileManifest, fetcher: Arc<FileFetcher>) -> IDataObject {
+/// The other PC's files as a clipboard object. Create it on the OLE thread that will own it.
+fn virtual_files(manifest: FileManifest, fetcher: Arc<FileFetcher>) -> IDataObject {
     VirtualFiles {
         manifest,
         fetcher,

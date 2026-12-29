@@ -19,7 +19,7 @@ Pairing shows the same 6-digit code on both PCs, and both have to click Codes ma
 - Everything between the PCs is encrypted: Noise (X25519, ChaCha20-Poly1305) for the connection, and keys taken from it for mouse packets and video. Changed and repeated packets are dropped.
 - The private key and the keys of paired PCs are in Windows Credential Manager.
 - An unpaired PC only gets as far as the pairing question.
-- Only files that the user copied or dragged can be read by the other PC, and it can't choose a path.
+- Only files that the user copied can be read by the other PC, and it can't choose a path.
 - Text that a password manager marks as private is kept out of the clipboard history and cloud clipboard of the other PC.
 - Drivers are downloaded only after a click on Install. VB-CABLE and ViGEmBus must match a SHA-256 that is built into Yest KVM. The virtual monitor driver comes from WinGet.
 - There is no telemetry, account or server.

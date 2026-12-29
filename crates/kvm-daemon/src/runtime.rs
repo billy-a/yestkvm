@@ -5123,10 +5123,6 @@ async fn run_active_session(
         Arc::clone(file_link.server()),
         Arc::clone(file_link.fetcher()),
     );
-    #[cfg(target_os = "windows")]
-    if let Some(drag) = file_link.drag() {
-        coordinator.set_file_drag(Arc::clone(drag) as Arc<dyn crate::file_drag::FileDragPort>);
-    }
     coordinator.set_options(initial_config.options);
     let (device_ev_tx, device_ev_rx) = flume::unbounded::<ControlMessage>();
     coordinator.set_device_event_sender(device_ev_tx);
@@ -5716,9 +5712,6 @@ async fn run_active_session(
                 if let Err(err) = coordinator.send_control_message(file_msg) {
                     tracing::debug!(%err, "file copy message not sent");
                 }
-            }
-            event = file_link.next_drag_event() => {
-                coordinator.handle_file_drag(event);
             }
             Ok(device_msg) = device_ev_rx.recv_async() => {
                 devices.handle(device_msg);

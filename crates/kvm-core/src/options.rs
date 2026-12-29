@@ -54,8 +54,6 @@ pub struct Options {
     pub clipboard_text: bool,
     pub clipboard_images: bool,
     pub clipboard_files: bool,
-    /// Files dragged against the linked screen edge continue on the other PC.
-    pub drag_files: bool,
     /// Play the sound of the other PC here.
     pub play_peer_sound: bool,
     /// Let programs on the other PC use the microphone of this one.
@@ -77,7 +75,6 @@ impl Default for Options {
             clipboard_text: true,
             clipboard_images: true,
             clipboard_files: true,
-            drag_files: true,
             play_peer_sound: false,
             send_microphone: false,
             send_gamepad: false,
@@ -90,12 +87,11 @@ impl Default for Options {
 
 impl Options {
     /// Names [`Options::set`] takes, as used on the command line.
-    pub const NAMES: [&'static str; 11] = [
+    pub const NAMES: [&'static str; 10] = [
         "clipboard-direction",
         "clipboard-text",
         "clipboard-images",
         "clipboard-files",
-        "drag-files",
         "peer-sound",
         "send-microphone",
         "send-gamepad",
@@ -121,7 +117,6 @@ impl Options {
             "clipboard-text" => new.clipboard_text = on_off()?,
             "clipboard-images" => new.clipboard_images = on_off()?,
             "clipboard-files" => new.clipboard_files = on_off()?,
-            "drag-files" => new.drag_files = on_off()?,
             "peer-sound" => new.play_peer_sound = on_off()?,
             "send-microphone" => new.send_microphone = on_off()?,
             "send-gamepad" => new.send_gamepad = on_off()?,
@@ -146,7 +141,6 @@ impl Options {
             "clipboard-text" => on_off(self.clipboard_text),
             "clipboard-images" => on_off(self.clipboard_images),
             "clipboard-files" => on_off(self.clipboard_files),
-            "drag-files" => on_off(self.drag_files),
             "peer-sound" => on_off(self.play_peer_sound),
             "send-microphone" => on_off(self.send_microphone),
             "send-gamepad" => on_off(self.send_gamepad),
@@ -353,7 +347,7 @@ mod tests {
         }
         let before = options;
         assert!(options.set("lock-hotkey", "ctrl+alt+s").is_err());
-        assert!(options.set("drag-files", "maybe").is_err());
+        assert!(options.set("clipboard-files", "maybe").is_err());
         assert!(options.set("nope", "on").is_err());
         assert_eq!(options, before);
         options.set("switch-hotkey", "").unwrap();

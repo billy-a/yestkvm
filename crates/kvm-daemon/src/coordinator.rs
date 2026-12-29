@@ -1,6 +1,5 @@
 use crate::clipboard::{ClipboardProvider, ClipboardSyncEngine, MockClipboardProvider};
 use crate::clipboard_files::{FileFetcher, FileServer, MIME_FILES};
-use crate::file_drag::{FileDragEvent, FileDragPort};
 use crate::window_sync::UnifiedSwitcherEngine;
 use kvm_core::{
     DpiDeltaScaler, DpiScale, EdgeDetector, EdgeTransition, LockFreeDeltaCoalescer, ModifierKey,
@@ -51,13 +50,6 @@ pub struct SessionCoordinator {
     file_server: Option<Arc<FileServer>>,
     /// Pulls files copied on the other PC while they are pasted here.
     file_fetcher: Option<Arc<FileFetcher>>,
-    file_drag: Option<Arc<dyn FileDragPort>>,
-    /// Since when something is held at the linked edge, and whether it was checked for files.
-    file_edge: Option<(Instant, bool)>,
-    /// Edge where dragged files are leaving this PC.
-    file_exit: Option<(ScreenEdge, EdgeTransition)>,
-    /// Files from the peer are being dragged here.
-    dragging_peer_files: bool,
     options: Options,
     /// Corner where the cursor waits while the other PC has the mouse.
     parked: Option<(i32, i32)>,
@@ -202,10 +194,6 @@ impl SessionCoordinator {
             clipboard_provider,
             file_server: None,
             file_fetcher: None,
-            file_drag: None,
-            file_edge: None,
-            file_exit: None,
-            dragging_peer_files: false,
             options: Options::default(),
             parked: None,
             cursor_home,
@@ -261,11 +249,6 @@ impl SessionCoordinator {
     pub fn set_file_transfer(&mut self, server: Arc<FileServer>, fetcher: Arc<FileFetcher>) {
         self.file_server = Some(server);
         self.file_fetcher = Some(fetcher);
-    }
-
-    /// Turns on dragging files between the PCs. Needs [`Self::set_file_transfer`] as well.
-    pub fn set_file_drag(&mut self, port: Arc<dyn FileDragPort>) {
-        self.file_drag = Some(port);
     }
 
     pub fn set_options(&mut self, options: Options) {
@@ -923,92 +906,6 @@ impl SessionCoordinator {
         }
     }
 
-    /// Something held at the linked edge for 50 ms may be a file drag. Asks Windows once.
-    fn look_for_file_drag(&mut self, x: i32, y: i32) {
-        const HOLD: Duration = Duration::from_millis(50);
-        let Some(port) = &self.file_drag else { return };
-        let crossing = (self.options.drag_files
-            && !self.dragging_peer_files
-            && self.switcher.any_mouse_button_held())
-        .then(|| {
-            self.topology
-                .detect_edge_crossing_at(self.switcher.local_peer_id(), x, y, 3)
-        })
-        .flatten()
-        .filter(|(_, t)| t.target_peer == self.session.peer_id());
-        let Some(crossing) = crossing else {
-            self.file_edge = None;
-            return;
-        };
-        match &mut self.file_edge {
-            None => self.file_edge = Some((Instant::now(), false)),
-            Some((since, asked)) if !*asked && since.elapsed() >= HOLD => {
-                *asked = true;
-                self.file_exit = Some(crossing);
-                port.catch(x, y);
-            }
-            Some(_) => {}
-        }
-    }
-
-    pub fn handle_file_drag(&mut self, event: FileDragEvent) {
-        let left = |pressed| EmulatedInputEvent::MouseButton { button: 1, pressed };
-        match event {
-            FileDragEvent::Caught => {
-                // Dropped here; the drag goes on over there.
-                if self.file_exit.is_some() {
-                    let _ = self.emulation.emit(left(false));
-                }
-            }
-            FileDragEvent::Taken(paths) => {
-                let (Some((edge, transition)), Some(server)) =
-                    (self.file_exit.take(), self.file_server.clone())
-                else {
-                    return;
-                };
-                self.move_drag_to_peer(edge, &transition);
-                if self.forwarding_active {
-                    // The real button is still down, so the peer needs its release later.
-                    self.outbound_mouse_buttons.set_pressed(1, true);
-                }
-                server.offer_drag(paths);
-            }
-            FileDragEvent::Ready => {
-                if !self.drag_held || self.forwarding_active {
-                    self.stop_dragging_peer_files();
-                    return;
-                }
-                if self.remote_controlling_us {
-                    self.inbound_mouse_buttons.set_pressed(1, true);
-                }
-                let _ = self.emulation.emit(left(true));
-            }
-            FileDragEvent::Finished => self.dragging_peer_files = false,
-        }
-    }
-
-    /// The list of the files the peer's user is dragging here has arrived.
-    fn drag_peer_files(&mut self) {
-        let Some(manifest) = self.clipboard_engine.take_dragged_files() else {
-            return;
-        };
-        if let Some(port) = &self.file_drag
-            && self.drag_held
-            && !self.forwarding_active
-        {
-            self.dragging_peer_files = true;
-            port.start(manifest);
-        }
-    }
-
-    fn stop_dragging_peer_files(&mut self) {
-        if std::mem::take(&mut self.dragging_peer_files)
-            && let Some(port) = &self.file_drag
-        {
-            port.cancel();
-        }
-    }
-
     /// Gives the cursor back to the peer that is controlling this PC.
     fn return_cursor(&mut self, edge: ScreenEdge, transition: &EdgeTransition) {
         self.remote_controlling_us = false;
@@ -1030,13 +927,6 @@ impl SessionCoordinator {
 
     fn end_drag(&mut self) {
         self.drag_held = false;
-        if self.dragging_peer_files && !self.remote_controlling_us {
-            // The real release may have come just before the button was pressed for the drag.
-            let _ = self.emulation.emit(EmulatedInputEvent::MouseButton {
-                button: 1,
-                pressed: false,
-            });
-        }
         if let Some(tx) = &self.drag_release_tx {
             let _ = tx.try_send(());
         }
@@ -1164,7 +1054,6 @@ impl SessionCoordinator {
         if let Some(window) = self.dragged_window() {
             return self.process_window_drag(window, cursor_x, cursor_y);
         }
-        self.look_for_file_drag(cursor_x, cursor_y);
         // The peer's own movement decides when it goes back; see `check_return_edge`.
         if self.remote_controlling_us {
             self.drag_edge_since = None;
@@ -1704,9 +1593,7 @@ impl SessionCoordinator {
                 offset,
                 len,
             } => match &self.file_server {
-                Some(server)
-                    if self.options.drag_files || self.clipboard_engine.sends(MIME_FILES) =>
-                {
+                Some(server) if self.clipboard_engine.sends(MIME_FILES) => {
                     server.read(req_id, transfer_id, index, offset, len);
                 }
                 _ => {
@@ -1729,7 +1616,6 @@ impl SessionCoordinator {
                 {
                     tracing::warn!(%err, "failed applying remote clipboard message");
                 }
-                self.drag_peer_files();
             }
             ControlMessage::WindowListSnapshot { peer_id, windows } => {
                 let effective_peer = if peer_id == kvm_core::PeerId::from_bytes([0u8; 32]) {
@@ -1976,8 +1862,6 @@ impl SessionCoordinator {
     }
 
     fn release_local_inbound_modifiers(&mut self) {
-        // Letting go of the button below would drop them.
-        self.stop_dragging_peer_files();
         let held = self.inbound_modifiers.drain_all_held();
         if !held.is_empty()
             && let Err(e) = self.emulation.release_modifiers(&held)

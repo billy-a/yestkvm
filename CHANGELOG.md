@@ -11,7 +11,7 @@ What it does:
 
 - One mouse and keyboard for up to five Windows PCs. Move the cursor past the edge of the screen and you are on the
   next one.
-- Copy text, images and files on one PC and paste them on the other, or drag files across.
+- Copy text, images and files on one PC and paste them on the other.
 - Hear the other PC on this one, and share your microphone and gamepads with it.
 - Use a window of one PC on the other, and switch between the windows of both with Alt+Tab. Both are off until you turn
   them on.
@@ -32,6 +32,10 @@ What it does:
 
 ### Changed
 - The installer adds one "Yest KVM" entry with an icon to the Start menu instead of two entries.
+
+### Removed
+- Dragging files to the other PC, which the last betas had. Windows blocks it while Yest KVM runs as administrator, and
+  copy and paste does the same job.
 
 ### Fixed
 - The exe starts on a new Windows without the Visual C++ runtime.

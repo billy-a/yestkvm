@@ -8,7 +8,7 @@ Nothing below is sent to a PC until both sides have confirmed the pairing code. 
 
 - Mouse movement, clicks and keys, while you use that PC.
 - Text and images you copy, unless you turn the shared clipboard off or limit it in Settings. With several PCs connected, all of them get it. Text that a password manager marks as private is sent too, so that you can paste it there, but it stays out of that PC's clipboard history and is removed there when the password manager clears it.
-- Names of files you copy. The files are only read when they are pasted or dropped on the other PC.
+- Names of files you copy. The files are only read when they are pasted on the other PC.
 - Titles and icons of open windows and the layout of your screens. The shared Alt+Tab and the streaming list use them.
 - The picture of a window or screen, only while you stream it.
 - The sound of this PC, only while the user of the other PC has turned on hearing it.

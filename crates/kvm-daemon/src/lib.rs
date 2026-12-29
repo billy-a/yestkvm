@@ -5,7 +5,6 @@ pub mod clipboard_files;
 mod clipboard_virtual;
 pub mod coordinator;
 pub mod device_link;
-pub mod file_drag;
 pub mod file_link;
 
 pub mod p2p;

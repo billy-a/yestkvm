@@ -17,8 +17,6 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Wire MIME type of a [`FileManifest`] sent through `ClipboardOffer`.
 pub const MIME_FILES: &str = "application/x-yestkvm-files";
-/// Like [`MIME_FILES`], for files being dragged to the other PC. They don't touch its clipboard.
-pub const MIME_FILE_DRAG: &str = "application/x-yestkvm-file-drag";
 /// Bytes per `FileData`. Small enough that one message fits one encrypted TCP frame, so a key
 /// press never waits behind more than one frame of file data.
 pub const FILE_CHUNK: u32 = 56 * 1024;
@@ -266,7 +264,6 @@ impl Outbox {
 enum ServerJob {
     Offer {
         offer_id: u64,
-        mime: &'static str,
         paths: Vec<PathBuf>,
     },
     Read {
@@ -302,20 +299,7 @@ impl FileServer {
 
     /// Lists `paths` and sends the list as clipboard offer `offer_id`.
     pub fn offer(&self, offer_id: u64, paths: Vec<PathBuf>) {
-        self.send(ServerJob::Offer {
-            offer_id,
-            mime: MIME_FILES,
-            paths,
-        });
-    }
-
-    /// Lists files that are being dragged to the other PC.
-    pub fn offer_drag(&self, paths: Vec<PathBuf>) {
-        self.send(ServerJob::Offer {
-            offer_id: new_transfer_id(),
-            mime: MIME_FILE_DRAG,
-            paths,
-        });
+        self.send(ServerJob::Offer { offer_id, paths });
     }
 
     pub fn read(&self, req_id: u64, transfer_id: u64, index: u32, offset: u64, len: u32) {
@@ -377,11 +361,7 @@ fn serve_files(jobs: &flume::Receiver<ServerJob>, out: &Outbox, problems: &flume
     let mut open: Option<((u64, u32), File)> = None;
     while let Ok(job) = jobs.recv() {
         match job {
-            ServerJob::Offer {
-                offer_id,
-                mime,
-                paths,
-            } => {
+            ServerJob::Offer { offer_id, paths } => {
                 let (transfer, wire) = match prepare_offer(&paths) {
                     Ok(ready) => ready,
                     Err(err) => {
@@ -394,7 +374,7 @@ fn serve_files(jobs: &flume::Receiver<ServerJob>, out: &Outbox, problems: &flume
                 while transfers.len() > KEPT_TRANSFERS {
                     transfers.pop_front();
                 }
-                for msg in offer_messages(offer_id, mime, &wire) {
+                for msg in offer_messages(offer_id, MIME_FILES, &wire) {
                     out.send(msg);
                 }
             }

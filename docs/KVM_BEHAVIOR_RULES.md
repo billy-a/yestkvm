@@ -131,9 +131,9 @@ When remote streaming or Unified Alt+Tab is explicitly enabled:
 11. Never transfer clipboard content to untrusted or unpaired devices.
 12. Keep text that its program marked as private (password managers) out of the clipboard history and cloud clipboard of the other PC, and remove it there when that program clears it.
 
-### 7. Drag & Drop Rules
+### 7. File Transfer & Window Drag Rules
 
-1. Support file transfer between connected computers.
+1. Support file transfer between connected computers by copy and paste. Files held at the screen edge stay on their PC.
 2. Show transfer progress.
 3. Allow transfer cancellation.
 4. Handle interrupted transfers.
@@ -281,7 +281,7 @@ A UI toggle or control never counts as an implemented feature on its own.
 2. Supports mixed Windows DPI scaling (`DpiDeltaScaler` with sub-pixel remainder accumulation).
 3. Corner deadzones (8 px) and re-arm hysteresis (16 px) prevent bounce loops.
 4. Partial-edge transitions map proportionally across matching monitor edges.
-5. Edge switching is suppressed whenever any mouse button (`Left`, `Right`, `Middle`, `X1`, `X2`) is held, except for drag-to-stream (opt-in) and for files that Windows confirms are being dragged.
+5. Edge switching is suppressed whenever any mouse button (`Left`, `Right`, `Middle`, `X1`, `X2`) is held, except for drag-to-stream (opt-in).
 6. Inbound return-edge switching is suppressed while remote mouse buttons are held down.
 7. Explicit drag-to-edge stream requires sustained dwell (50 ms) on a linked edge with Left button held.
 8. Supports Cursor Lock to freeze control on the local PC.

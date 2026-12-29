@@ -1,7 +1,7 @@
 //! Cross-PC clipboard synchronization engine (UTF-8 text, PNG images and copied files) with
 //! echo-loop suppression, 16 KiB `Bulk` chunking, and 8 MiB payload safety bounds.
 
-use crate::clipboard_files::{FileManifest, MIME_FILE_DRAG, MIME_FILES};
+use crate::clipboard_files::{FileManifest, MIME_FILES};
 use kvm_core::Options;
 use kvm_proto::ControlMessage;
 use sha2::{Digest, Sha256};
@@ -278,7 +278,6 @@ pub struct ClipboardSyncEngine {
     last_applied_remote_hash: Option<[u8; 32]>,
     incoming: HashMap<u64, IncomingOffer>,
     file_offer: Option<(u64, Vec<PathBuf>)>,
-    dragged_files: Option<FileManifest>,
     /// The last thing sent was a [`ClipboardPayload::Secret`].
     secret_sent: bool,
     /// Clipboard sequence number right after a secret of the other PC was put there.
@@ -305,7 +304,6 @@ impl ClipboardSyncEngine {
             last_applied_remote_hash: None,
             incoming: HashMap::new(),
             file_offer: None,
-            dragged_files: None,
             secret_sent: false,
             secret_received: None,
             sent_count: 0,
@@ -375,11 +373,6 @@ impl ClipboardSyncEngine {
     /// Files copied on this PC that should be offered to the other PC as `offer_id`.
     pub fn take_file_offer(&mut self) -> Option<(u64, Vec<PathBuf>)> {
         self.file_offer.take()
-    }
-
-    /// Files being dragged here from the other PC, once their list is complete.
-    pub fn take_dragged_files(&mut self) -> Option<FileManifest> {
-        self.dragged_files.take()
     }
 
     /// Checks for local clipboard modifications and chunks changed payloads into `Bulk` messages.
@@ -482,16 +475,10 @@ impl ClipboardSyncEngine {
                     && mime != MIME_SECRET
                     && mime != MIME_IMAGE_PNG
                     && mime != MIME_FILES
-                    && mime != MIME_FILE_DRAG
                 {
                     return Err(format!("unsupported remote clipboard MIME: {mime}"));
                 }
-                let wanted = if mime == MIME_FILE_DRAG {
-                    self.options.drag_files
-                } else {
-                    self.receives(mime)
-                };
-                if !wanted {
+                if !self.receives(mime) {
                     return Ok(false);
                 }
                 self.incoming.insert(
@@ -531,10 +518,6 @@ impl ClipboardSyncEngine {
                     .incoming
                     .remove(offer_id)
                     .expect("offer verified present");
-                if finished.mime == MIME_FILE_DRAG {
-                    self.dragged_files = Some(FileManifest::decode(&finished.buffer)?);
-                    return Ok(false);
-                }
                 let payload = ClipboardPayload::decode_wire(&finished.mime, &finished.buffer)?;
                 let hash = payload.content_hash();
                 let secret_received = self.secret_received.take();
