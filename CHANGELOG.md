@@ -18,6 +18,7 @@ Release notes are taken from the section that matches the tag, so add one before
 ### Fixed
 - The mouse no longer stops for up to three seconds when the first window goes to the other PC on a laptop with two
   graphics cards. Yest KVM wakes the second card before Windows turns on the virtual monitor.
+- Resizing the window of an app that runs on the other PC no longer holds up the mouse when that app is slow.
 
 ## [1.0.1]
 

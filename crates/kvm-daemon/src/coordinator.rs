@@ -1,7 +1,7 @@
 use crate::clipboard::{ClipboardProvider, ClipboardSyncEngine, MockClipboardProvider};
 use crate::clipboard_files::{FileFetcher, FileServer, MIME_FILES};
 use crate::held_up::step;
-use crate::window_moves::in_background;
+use crate::window_moves::SentSizes;
 use crate::window_sync::UnifiedSwitcherEngine;
 use kvm_core::{
     DisplayOutputInfo, DpiDeltaScaler, DpiScale, EdgeDetector, EdgeTransition,
@@ -94,8 +94,7 @@ pub struct SessionCoordinator {
     viewer_sizes: HashMap<u64, ((i32, i32), bool)>,
     /// Display scale the peer wants for the apps on the virtual monitor.
     app_scale: Option<u32>,
-    /// Streamed windows on a real monitor that got the size of the viewer.
-    resized: HashMap<WindowId, kvm_stream::ResizedWindow>,
+    sent_sizes: SentSizes,
     /// Non-modifier keys a stream viewer is holding down, as `(scan_code, virtual_key)`.
     stream_keys: Vec<(u32, u32)>,
     viewer_return_tx: Option<flume::Sender<WindowId>>,
@@ -263,7 +262,7 @@ impl SessionCoordinator {
             outbound_streams: HashMap::new(),
             viewer_sizes: HashMap::new(),
             app_scale: None,
-            resized: HashMap::new(),
+            sent_sizes: SentSizes::default(),
             stream_keys: Vec::new(),
             viewer_return_tx: None,
             drag_held: false,
@@ -387,19 +386,16 @@ impl SessionCoordinator {
     pub fn unregister_outbound_stream(&mut self, stream_id: u64) {
         self.viewer_sizes.remove(&stream_id);
         if let Some(target) = self.outbound_streams.remove(&stream_id) {
-            if let StreamTarget::Window(window) = target
-                && let Some(resized) = self.take_resized(window)
-            {
-                in_background(move || kvm_stream::undo_resize(window.0, resized));
+            if let StreamTarget::Window(window) = target {
+                self.sent_sizes.undo(window);
             }
             self.hide_streamed_sources();
             self.release_stream_input();
         }
     }
 
-    /// Gives a window on a real monitor the size it had before it was streamed.
-    pub fn take_resized(&mut self, window: WindowId) -> Option<kvm_stream::ResizedWindow> {
-        self.resized.remove(&window)
+    pub fn sent_sizes(&self) -> SentSizes {
+        self.sent_sizes.clone()
     }
 
     /// Releases every key and button that stream viewers are holding on this PC.
@@ -420,9 +416,7 @@ impl SessionCoordinator {
         self.release_stream_input();
         self.outbound_streams.clear();
         self.viewer_sizes.clear();
-        for (window, resized) in self.resized.drain() {
-            in_background(move || kvm_stream::undo_resize(window.0, resized));
-        }
+        self.sent_sizes.undo_all();
         self.hide_streamed_sources();
         self.extended_display_active = false;
     }
@@ -1272,7 +1266,7 @@ impl SessionCoordinator {
                 && !*was_maximized
                 && kvm_stream::window_in_rects(window.0, &self.virtual_rects) == Some(true)
             {
-                let _ = kvm_stream::resize_sent_window(window.0, *size, &self.virtual_rects, None);
+                self.sent_sizes.set(*window, *size, &self.virtual_rects);
             }
             *was_maximized = maximized;
         }
@@ -1289,7 +1283,7 @@ impl SessionCoordinator {
             if let Some(StreamTarget::Window(window)) = self.outbound_streams.get(stream_id)
                 && kvm_stream::window_in_rects(window.0, &self.virtual_rects) == Some(true)
             {
-                let _ = kvm_stream::resize_sent_window(window.0, *size, &self.virtual_rects, None);
+                self.sent_sizes.set(*window, *size, &self.virtual_rects);
             }
         }
     }
@@ -2209,12 +2203,7 @@ impl SessionCoordinator {
             StreamInputEvent::Resize { width, height } => {
                 if let StreamTarget::Window(id) = target {
                     let size = (width.min(16_384) as i32, height.min(16_384) as i32);
-                    let before = self.resized.get(id).copied();
-                    if let Some(resized) =
-                        kvm_stream::resize_sent_window(id.0, size, &self.virtual_rects, before)
-                    {
-                        self.resized.insert(*id, resized);
-                    }
+                    self.sent_sizes.set(*id, size, &self.virtual_rects);
                 }
             }
             StreamInputEvent::Scale { percent } => self.app_scale = Some(percent),

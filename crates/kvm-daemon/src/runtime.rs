@@ -4129,7 +4129,7 @@ impl ActiveVideoStreams {
         {
             return false;
         }
-        let resized = coordinator.take_resized(window_id);
+        let sizes = coordinator.sent_sizes();
         let parked = self
             .parked
             .entry(window_id)
@@ -4140,9 +4140,7 @@ impl ActiveVideoStreams {
         let came_from = Arc::clone(&parked.came_from);
         self.start_move(window_id, Moving::Out { then }, move || {
             // Its own size is the one to come back to.
-            if let Some(resized) = resized {
-                kvm_stream::undo_resize(window_id.0, resized);
-            }
+            sizes.undo_now(window_id);
             let saved = kvm_stream::park_window(window_id.0, rect)?;
             // When moved again after the app slipped off, the first position is the real one.
             let _ = came_from.set(saved);
@@ -7210,6 +7208,65 @@ mod tests {
         streams.handle_moved(moved, &mut coordinator, &state);
         assert!(streams.parked.is_empty() && streams.moving.is_empty());
         assert!(streams.not_movable.contains(&window), "not tried again");
+        assert!(longest < Duration::from_millis(40), "took {longest:?}");
+    }
+
+    #[cfg(target_os = "windows")]
+    #[tokio::test]
+    #[ignore = "opens a real window; run alone: cargo test -p kvm-daemon --lib -- --ignored sizes_of_a_slow_app"]
+    async fn sizes_of_a_slow_app_do_not_hold_up_the_session() {
+        use crate::window_moves::{SentSizes, finished};
+        use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
+        use windows::Win32::UI::HiDpi::{
+            DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, PostMessageW, WM_CLOSE};
+        const DRAWS: Duration = Duration::from_millis(150);
+        let window = window_that_draws_slowly(DRAWS);
+        let hwnd = window.0 as usize;
+        // SAFETY: Only changes how this thread sees sizes: in real pixels.
+        unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+        let settled = || async move {
+            assert!(finished(Duration::from_secs(5)).await);
+            tokio::time::sleep(DRAWS * 4).await;
+            let mut r = RECT::default();
+            // SAFETY: Reads the place of the test's own window.
+            unsafe { GetWindowRect(HWND(hwnd as *mut _), &raw mut r) }.unwrap();
+            (r.right - r.left, r.bottom - r.top)
+        };
+        let sizes = SentSizes::default();
+        let own = settled().await;
+
+        // Someone drags the edge of the viewer.
+        let start = Instant::now();
+        for more in 0..60 {
+            sizes.set(window, (440 + more, 340 + more), &[]);
+        }
+        let mut longest = start.elapsed();
+        let dragged = settled().await;
+        assert!(start.elapsed() < DRAWS * 15, "every size was drawn");
+
+        // The stream ends and starts again before the app is done.
+        let start = Instant::now();
+        sizes.set(window, (600, 420), &[]);
+        sizes.undo(window);
+        sizes.set(window, (520, 380), &[]);
+        longest = longest.max(start.elapsed());
+        let again = settled().await;
+        let start = Instant::now();
+        sizes.undo_all();
+        longest = longest.max(start.elapsed());
+        let back = settled().await;
+
+        // SAFETY: Closes the test's own window.
+        unsafe { PostMessageW(Some(HWND(hwnd as *mut _)), WM_CLOSE, WPARAM(0), LPARAM(0)) }
+            .unwrap();
+        println!("{own:?} {dragged:?} {again:?} {back:?}, longest {longest:?}");
+        // The invisible border comes on top, and a scaled app can be a pixel off.
+        let border = (dragged.0 - 499, dragged.1 - 399);
+        assert!((0..40).contains(&border.0) && (0..40).contains(&border.1));
+        assert!(again.0.abs_diff(520 + border.0) <= 2 && again.1.abs_diff(380 + border.1) <= 2);
+        assert_eq!(back, own);
         assert!(longest < Duration::from_millis(40), "took {longest:?}");
     }
 
