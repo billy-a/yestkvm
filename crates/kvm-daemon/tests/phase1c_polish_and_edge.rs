@@ -2110,12 +2110,22 @@ async fn a_window_dragged_out_leaves_the_waiting_cursor_alone() {
             pressed: true,
         })
         .unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while wm_a.active_drag_window().is_none() {
+        assert!(tokio::time::Instant::now() < deadline, "no click");
+        step_for(&mut coord_a, 1).await;
+    }
     coord_b.coalescer().push_delta(90, -300);
-    let end = tokio::time::Instant::now() + Duration::from_millis(300);
-    while tokio::time::Instant::now() < end {
+    let mut looks_after = 0;
+    while looks_after < 50 {
         // As often as a session does.
         let _ = tokio::time::timeout(Duration::from_millis(4), coord_a.step()).await;
         let _ = coord_a.watch_cursor();
+        if coord_a.is_remote_controlling_us() {
+            assert!(tokio::time::Instant::now() < deadline, "the drag goes on");
+        } else if !coord_a.mouse_pending() {
+            looks_after += 1;
+        }
     }
 
     assert_eq!(wm_a.active_drag_window(), None, "PC-2 has the window now");
