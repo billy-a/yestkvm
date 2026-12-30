@@ -14,9 +14,16 @@ use windows::Win32::Devices::Display::{
     SDC_USE_SUPPLIED_DISPLAY_CONFIG, SetDisplayConfig,
 };
 use windows::Win32::Foundation::{
-    ERROR_ACCESS_DENIED, GetLastError, HWND, LPARAM, LRESULT, POINT, POINTL, RECT, WPARAM,
+    ERROR_ACCESS_DENIED, GetLastError, HMODULE, HWND, LPARAM, LRESULT, POINT, POINTL, RECT, WPARAM,
+};
+use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11_CREATE_DEVICE_FLAG, D3D11_SDK_VERSION, D3D11CreateDevice, ID3D11Device,
 };
 use windows::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
+use windows::Win32::Graphics::Dxgi::{
+    CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIFactory1,
+};
 use windows::Win32::Graphics::Gdi::{
     CDS_NORESET, CDS_TEST, CDS_TYPE, CDS_UPDATEREGISTRY, ChangeDisplaySettingsExW, DEVMODEW,
     DISP_CHANGE_SUCCESSFUL, DISPLAYCONFIG_PATH_ACTIVE, DM_DISPLAYFREQUENCY, DM_PELSHEIGHT,
@@ -297,6 +304,42 @@ fn wait_until(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
     }
 }
 
+/// Wakes the graphics cards and keeps them awake until the result is dropped. A layout change asks
+/// every card, and while Windows waits for one that sleeps (the second card of a laptop) no program
+/// can read or move the cursor. Waking it with a device first doesn't hold up anyone.
+#[must_use]
+fn wake_graphics_cards() -> Vec<ID3D11Device> {
+    // SAFETY: Lists the adapters and creates plain devices on them; all results are checked.
+    unsafe {
+        let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else {
+            return Vec::new();
+        };
+        (0..)
+            .map_while(|i| factory.EnumAdapters1(i).ok())
+            .filter(|card| {
+                card.GetDesc1()
+                    .is_ok_and(|d| d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0)
+            })
+            .filter_map(|card| {
+                let mut device = None;
+                D3D11CreateDevice(
+                    &card,
+                    D3D_DRIVER_TYPE_UNKNOWN,
+                    HMODULE::default(),
+                    D3D11_CREATE_DEVICE_FLAG(0),
+                    None,
+                    D3D11_SDK_VERSION,
+                    Some(&raw mut device),
+                    None,
+                    None,
+                )
+                .ok()?;
+                device
+            })
+            .collect()
+    }
+}
+
 /// Switches Windows to Extend when the virtual monitor is not already a separate desktop.
 fn ensure_extended() -> Result<(), String> {
     if has_extended_virtual(&active_paths()) {
@@ -472,6 +515,7 @@ pub fn scale_virtual_display(percent: u32) -> Result<u32, String> {
 pub fn extend_virtual_display(screen: Option<ViewingScreen>) -> Result<String, String> {
     let _topology = TOPOLOGY.lock().unwrap_or_else(|e| e.into_inner());
     let _dpi = DpiAware::enter();
+    let _awake = (!has_extended_virtual(&active_paths())).then(wake_graphics_cards);
     ensure_extended()?;
     let outputs = crate::probe_display_outputs();
     if let Err(err) = place_virtual(&outputs, screen.map(|s| (s.width, s.height))) {
@@ -1032,6 +1076,7 @@ pub fn detach_virtual_display() -> Result<(usize, usize), String> {
     if !active_paths().iter().any(path_is_virtual) {
         return Ok((0, 0));
     }
+    let _awake = wake_graphics_cards();
     let counts = evacuate_virtual_windows();
     // Window moves are posted asynchronously; give them time to land before the monitor goes.
     std::thread::sleep(Duration::from_millis(250));
@@ -1136,7 +1181,37 @@ pub fn watch_display_changes() -> flume::Receiver<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::Devices::Display::SDC_VALIDATE;
     use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
+
+    #[test]
+    #[ignore = "only says something while the second graphics card of this PC sleeps"]
+    fn the_cursor_is_not_held_up_while_windows_looks_at_the_layout() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let done = AtomicBool::new(false);
+        let longest = std::thread::scope(|s| {
+            let watch = s.spawn(|| {
+                let mut longest = Duration::ZERO;
+                while !done.load(Ordering::Relaxed) {
+                    let asked = Instant::now();
+                    let mut at = POINT::default();
+                    // SAFETY: Reads the cursor position into a local.
+                    unsafe { GetCursorPos(&raw mut at) }.unwrap();
+                    longest = longest.max(asked.elapsed());
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                longest
+            });
+            let awake = wake_graphics_cards();
+            println!("{} graphics cards", awake.len());
+            // SAFETY: Only asks whether the layout is possible, nothing changes.
+            unsafe { SetDisplayConfig(None, None, SDC_VALIDATE | SDC_TOPOLOGY_EXTEND) };
+            done.store(true, Ordering::Relaxed);
+            watch.join().unwrap()
+        });
+        println!("longest wait for the cursor: {longest:?}");
+        assert!(longest < Duration::from_millis(200), "{longest:?}");
+    }
 
     #[test]
     #[ignore = "opens a real window; run alone: cargo test -p kvm-stream -- --ignored minimize_and_show"]
