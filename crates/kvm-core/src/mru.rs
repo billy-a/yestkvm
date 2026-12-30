@@ -47,6 +47,15 @@ impl UnifiedWindowAggregator {
         }
     }
 
+    /// Sets the icon of a tracked window that has none yet. Returns whether it did.
+    pub fn set_icon_hash(&mut self, peer_id: PeerId, window_id: WindowId, hash: [u8; 32]) -> bool {
+        self.windows
+            .get_mut(&(peer_id, window_id))
+            .filter(|w| w.icon_hash.is_none())
+            .map(|w| w.icon_hash = Some(hash))
+            .is_some()
+    }
+
     /// Updates cached preview thumbnail hash on a tracked window if present.
     pub fn set_thumbnail_hash(&mut self, peer_id: PeerId, window_id: WindowId, hash: [u8; 32]) {
         if let Some(entry) = self.windows.get_mut(&(peer_id, window_id)) {

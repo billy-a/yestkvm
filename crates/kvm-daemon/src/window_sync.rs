@@ -5,11 +5,15 @@ use kvm_ipc::OverlayWindowItem;
 use kvm_proto::{ControlMessage, FocusOutcome, IconCache};
 use kvm_window_mgr::{FocusResult, IconBitmap, WindowManager};
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const ICON_CHUNK_SIZE: usize = 8 * 1024;
 const MAX_ICON_BLOB_BYTES: usize = 512 * 1024;
 const THUMB_MAGIC: &[u8; 4] = b"PNG\x01";
+
+/// Icons of windows, in the form of [`encode_icon_blob`].
+pub type FetchedIcons = Vec<(WindowId, Vec<u8>)>;
 
 #[derive(Default)]
 struct PendingIconTransfer {
@@ -22,11 +26,15 @@ struct PendingIconTransfer {
 /// and the active Unified Alt+Tab overlay selection state.
 pub struct UnifiedSwitcherEngine {
     local_peer_id: PeerId,
-    window_mgr: Box<dyn WindowManager>,
+    window_mgr: Arc<dyn WindowManager>,
     aggregator: UnifiedWindowAggregator,
     icon_cache: IconCache,
     thumbnail_cache: IconCache,
     known_window_icons: HashMap<WindowId, [u8; 32]>,
+    /// Windows whose icons another thread is getting now.
+    fetching_icons: HashSet<WindowId>,
+    icons_tx: flume::Sender<FetchedIcons>,
+    icons_rx: flume::Receiver<FetchedIcons>,
     known_window_thumbs: HashMap<WindowId, [u8; 32]>,
     mru_seq: u64,
     known_window_mru: HashMap<(PeerId, WindowId), u64>,
@@ -42,13 +50,17 @@ pub struct UnifiedSwitcherEngine {
 
 impl UnifiedSwitcherEngine {
     pub fn new(local_peer_id: PeerId, window_mgr: Box<dyn WindowManager>) -> Self {
+        let (icons_tx, icons_rx) = flume::unbounded();
         Self {
             local_peer_id,
-            window_mgr,
+            window_mgr: Arc::from(window_mgr),
             aggregator: UnifiedWindowAggregator::new(),
             icon_cache: IconCache::new(256),
             thumbnail_cache: IconCache::new(32),
             known_window_icons: HashMap::new(),
+            fetching_icons: HashSet::new(),
+            icons_tx,
+            icons_rx,
             known_window_thumbs: HashMap::new(),
             mru_seq: 1_000,
             known_window_mru: HashMap::new(),
@@ -262,7 +274,8 @@ impl UnifiedSwitcherEngine {
             .collect()
     }
 
-    /// Enumerates active local windows, caches any unseen icons via SHA-256, and updates MRU state.
+    /// Enumerates active local windows and updates MRU state. Icons not seen before come later, see
+    /// [`Self::fetched_icons`].
     pub fn refresh_local_windows(&mut self) -> Result<ControlMessage, String> {
         let mut windows = self
             .window_mgr
@@ -297,13 +310,6 @@ impl UnifiedSwitcherEngine {
                 && self.icon_cache.contains(&cached_hash)
             {
                 win.icon_hash = Some(cached_hash);
-                continue;
-            }
-            if let Ok(Some(bitmap)) = self.window_mgr.extract_icon(win.window_id) {
-                let blob = encode_icon_blob(&bitmap);
-                let hash = self.icon_cache.insert_and_hash(blob);
-                self.known_window_icons.insert(win.window_id, hash);
-                win.icon_hash = Some(hash);
             }
         }
 
@@ -322,10 +328,78 @@ impl UnifiedSwitcherEngine {
         if self.overlay.active {
             self.overlay.update_metadata_in_place(&self.aggregator);
         }
+        if self.fetching_icons.is_empty() {
+            self.fetch_icons(&HashSet::new());
+        }
 
         Ok(ControlMessage::WindowListSnapshot {
             peer_id: self.local_peer_id,
             windows,
+        })
+    }
+
+    /// Gets the icons of the local windows that have none, except `tried`, on another thread. A
+    /// window has to answer for its icon, and one that is still starting takes up to 50 ms for each
+    /// of three questions. The caller also moves the mouse.
+    fn fetch_icons(&mut self, tried: &HashSet<WindowId>) {
+        let wanted: Vec<WindowId> = self
+            .aggregator
+            .peer_windows(self.local_peer_id)
+            .into_iter()
+            .filter(|w| w.icon_hash.is_none() && !tried.contains(&w.window_id))
+            .map(|w| w.window_id)
+            .collect();
+        if wanted.is_empty() {
+            return;
+        }
+        let asked = wanted.iter().copied().collect();
+        let (window_mgr, tx) = (Arc::clone(&self.window_mgr), self.icons_tx.clone());
+        let started = std::thread::Builder::new()
+            .name("yestkvm-icons".into())
+            .spawn(move || {
+                let icons = wanted
+                    .into_iter()
+                    .filter_map(|id| {
+                        let bitmap = window_mgr.extract_icon(id).ok()??;
+                        Some((id, encode_icon_blob(&bitmap)))
+                    })
+                    .collect();
+                let _ = tx.send(icons);
+            });
+        if started.is_ok() {
+            self.fetching_icons = asked;
+        }
+    }
+
+    /// Icons for [`Self::apply_fetched_icons`].
+    pub const fn fetched_icons(&self) -> &flume::Receiver<FetchedIcons> {
+        &self.icons_rx
+    }
+
+    /// Puts icons on their windows. Returns the new window list if that changed it.
+    pub fn apply_fetched_icons(&mut self, icons: FetchedIcons) -> Option<ControlMessage> {
+        let mut changed = false;
+        for (id, blob) in icons {
+            let hash = IconCache::compute_hash(&blob);
+            if self.aggregator.set_icon_hash(self.local_peer_id, id, hash) {
+                self.icon_cache.insert_and_hash(blob);
+                self.known_window_icons.insert(id, hash);
+                changed = true;
+            }
+        }
+        // Windows that opened in the meantime.
+        let tried = std::mem::take(&mut self.fetching_icons);
+        self.fetch_icons(&tried);
+
+        if !changed {
+            return None;
+        }
+        if self.overlay.active {
+            self.overlay.update_metadata_in_place(&self.aggregator);
+        }
+        Some(ControlMessage::WindowListSnapshot {
+            peer_id: self.local_peer_id,
+            windows: self.aggregator.peer_windows(self.local_peer_id),
         })
     }
 
@@ -656,7 +730,72 @@ pub fn decode_icon_blob(blob: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kvm_window_mgr::WindowMgrError;
     use kvm_window_mgr::mock::MockWindowManager;
+
+    /// Windows that take a while to answer for their icon.
+    struct SlowIcons(Arc<MockWindowManager>);
+
+    impl WindowManager for SlowIcons {
+        fn list_windows(&self) -> Result<Vec<WindowInfo>, WindowMgrError> {
+            self.0.list_windows()
+        }
+        fn extract_icon(&self, _: WindowId) -> Result<Option<IconBitmap>, WindowMgrError> {
+            std::thread::sleep(Duration::from_millis(150));
+            Ok(Some(IconBitmap {
+                width: 1,
+                height: 1,
+                rgba: vec![7; 4],
+            }))
+        }
+        fn focus_window(&self, id: WindowId) -> Result<FocusResult, WindowMgrError> {
+            self.0.focus_window(id)
+        }
+    }
+
+    #[test]
+    fn a_new_app_does_not_hold_up_the_mouse_until_its_icon_is_there() {
+        let peer = PeerId::from_bytes([1u8; 32]);
+        let window = |id| WindowInfo {
+            peer_id: peer,
+            peer_name: "PC-1".into(),
+            window_id: WindowId(id),
+            app_name: "Paint".into(),
+            title: "Untitled".into(),
+            icon_hash: None,
+            thumbnail_hash: None,
+            is_elevated: false,
+            last_active_ms: id,
+        };
+        let windows = Arc::new(MockWindowManager::new(vec![window(1), window(2)]));
+        let mut engine =
+            UnifiedSwitcherEngine::new(peer, Box::new(SlowIcons(Arc::clone(&windows))));
+        let refresh = |engine: &mut UnifiedSwitcherEngine| {
+            let start = Instant::now();
+            engine.refresh_local_windows().unwrap();
+            assert!(start.elapsed() < Duration::from_millis(50), "waited");
+        };
+        refresh(&mut engine);
+        // Opens while the icons of the others are on their way.
+        windows.set_windows(vec![window(1), window(2), window(3)]);
+        refresh(&mut engine);
+
+        for with_icon in [2, 3] {
+            let icons = engine
+                .fetched_icons()
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+            let Some(ControlMessage::WindowListSnapshot { windows, .. }) =
+                engine.apply_fetched_icons(icons)
+            else {
+                panic!("the peer is not told");
+            };
+            let count = windows.iter().filter(|w| w.icon_hash.is_some()).count();
+            assert_eq!((count, windows.len()), (with_icon, 3));
+        }
+        refresh(&mut engine);
+        assert!(engine.fetching_icons.is_empty(), "asked again");
+    }
 
     #[test]
     fn open_overlay_freezes_order_and_selection_across_snapshots() {

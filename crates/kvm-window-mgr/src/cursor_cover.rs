@@ -11,10 +11,10 @@ use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, W
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateCursor, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, GetSystemMetrics,
     GetWindowRect, HWND_TOPMOST, IsWindowVisible, KillTimer, LWA_ALPHA, MSG, PostMessageW,
-    RegisterClassW, SM_CXCURSOR, SM_CYCURSOR, SW_HIDE, SWP_NOACTIVATE, SWP_SHOWWINDOW,
-    SetLayeredWindowAttributes, SetTimer, SetWindowPos, ShowWindow, ShowWindowAsync, WM_APP,
-    WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_POPUP, WindowFromPoint,
+    RegisterClassW, SM_CXCURSOR, SM_CYCURSOR, SW_HIDE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE,
+    SWP_SHOWWINDOW, SetLayeredWindowAttributes, SetTimer, SetWindowPos, ShowWindow,
+    ShowWindowAsync, WM_APP, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WindowFromPoint,
 };
 use windows::core::w;
 
@@ -43,7 +43,7 @@ pub fn cover_cursor(place: Option<(i32, i32)>) {
     let Some(hwnd) = COVER.get_or_init(open).map(to_hwnd) else {
         return;
     };
-    // SAFETY: Moves our own window, whose thread only ever waits for messages.
+    // SAFETY: Moves our own window without waiting for its thread.
     unsafe {
         if IsWindowVisible(hwnd).as_bool() && WindowFromPoint(POINT { x, y }) == hwnd {
             return;
@@ -56,7 +56,7 @@ pub fn cover_cursor(place: Option<(i32, i32)>) {
             y - REACH,
             size,
             size,
-            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_ASYNCWINDOWPOS,
         );
         let _ = PostMessageW(Some(hwnd), WM_COVERS, WPARAM(0), LPARAM(0));
     }

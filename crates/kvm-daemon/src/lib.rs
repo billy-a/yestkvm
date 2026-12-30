@@ -6,6 +6,7 @@ mod clipboard_virtual;
 pub mod coordinator;
 pub mod device_link;
 pub mod file_link;
+mod held_up;
 pub mod log_file;
 
 pub mod p2p;

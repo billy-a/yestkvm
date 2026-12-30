@@ -58,12 +58,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, EnumWindows, GA_ROOTOWNER, GCLP_HICON, GCLP_HICONSM, GWL_EXSTYLE,
     GetAncestor, GetClassLongPtrW, GetClientRect, GetCursorInfo, GetCursorPos, GetForegroundWindow,
     GetIconInfo, GetLastActivePopup, GetMessageW, GetSystemMetrics, GetWindowLongPtrW,
-    GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, HCURSOR, HICON, HWND_TOP, ICON_BIG,
-    ICON_SMALL, ICON_SMALL2, ICONINFO, IsIconic, IsWindow, IsWindowVisible, IsZoomed, LoadCursorW,
-    MSG, PM_NOREMOVE, PW_RENDERFULLCONTENT, PeekMessageW, PostThreadMessageW, SM_MOUSEPRESENT,
-    SMTO_ABORTIFHUNG, SW_RESTORE, SW_SHOW, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_NOZORDER, SendMessageTimeoutW, SetForegroundWindow, SetWindowPos, ShowWindow,
-    ShowWindowAsync, TranslateMessage, WM_CANCELMODE, WM_GETICON, WM_NULL, WM_QUIT,
+    GetWindowRect, GetWindowThreadProcessId, HCURSOR, HICON, HWND_TOP, ICON_BIG, ICON_SMALL,
+    ICON_SMALL2, ICONINFO, InternalGetWindowText, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
+    LoadCursorW, MSG, PM_NOREMOVE, PW_RENDERFULLCONTENT, PeekMessageW, PostThreadMessageW,
+    SM_MOUSEPRESENT, SMTO_ABORTIFHUNG, SW_RESTORE, SW_SHOW, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageTimeoutW, SetForegroundWindow, SetWindowPos,
+    ShowWindow, ShowWindowAsync, TranslateMessage, WM_CANCELMODE, WM_GETICON, WM_NULL, WM_QUIT,
     WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
 use windows::core::{BOOL, PCWSTR, PWSTR};
@@ -1121,8 +1121,9 @@ fn inspect_alt_tab_candidate(hwnd: HWND) -> Option<(String, String, bool)> {
 
 fn read_window_title(hwnd: HWND) -> String {
     let mut buf = [0u16; 512];
+    // `GetWindowTextW` asks our own windows and waits until their thread answers.
     // SAFETY: Writes UTF-16 title bounded by `buf.len()`.
-    let len = unsafe { GetWindowTextW(hwnd, &mut buf) };
+    let len = unsafe { InternalGetWindowText(hwnd, &mut buf) };
     if len <= 0 {
         return String::new();
     }

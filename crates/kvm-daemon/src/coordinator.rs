@@ -1,12 +1,13 @@
 use crate::clipboard::{ClipboardProvider, ClipboardSyncEngine, MockClipboardProvider};
 use crate::clipboard_files::{FileFetcher, FileServer, MIME_FILES};
+use crate::held_up::step;
 use crate::window_moves::in_background;
 use crate::window_sync::UnifiedSwitcherEngine;
 use kvm_core::{
-    DpiDeltaScaler, DpiScale, EdgeDetector, EdgeTransition, LockFreeDeltaCoalescer, ModifierKey,
-    ModifierState, MonitorLink, MonitorRect, MonitorTopology, MouseButtonState, NetworkQuality,
-    Options, PeerId, PeerProblem, ScreenEdge, StreamCursor, StreamInputEvent, StreamTarget,
-    WindowId,
+    DisplayOutputInfo, DpiDeltaScaler, DpiScale, EdgeDetector, EdgeTransition,
+    LockFreeDeltaCoalescer, ModifierKey, ModifierState, MonitorLink, MonitorRect, MonitorTopology,
+    MouseButtonState, NetworkQuality, Options, PeerId, PeerProblem, ScreenEdge, StreamCursor,
+    StreamInputEvent, StreamTarget, WindowId,
 };
 use kvm_input_capture::hub::{Seat, SharedCursor};
 use kvm_input_capture::logic::vk_to_modifier;
@@ -562,8 +563,10 @@ impl SessionCoordinator {
     /// The cursor waits at `place` for the mouse to come back, or is in use again.
     fn wait_at(&mut self, place: Option<(i32, i32)>) {
         self.parked = place;
+        step("hiding the cursor");
         // Before the cursor gets there, or it would show up at the edge for a moment.
         self.switcher.cover_cursor(place);
+        step("after hiding the cursor");
     }
 
     fn park_local_cursor(&mut self) {
@@ -579,9 +582,11 @@ impl SessionCoordinator {
         self.wait_at(self.topology.park_place(self.switcher.local_peer_id()));
         self.cursor.lock().expect("cursor poisoned").waits_at = self.parked;
         if let Some((px, py)) = self.parked {
+            step("parking the cursor");
             let _ = self
                 .emulation
                 .emit(EmulatedInputEvent::MouseMoveAbs { x: px, y: py });
+            step("after parking the cursor");
         }
     }
 
@@ -916,28 +921,36 @@ impl SessionCoordinator {
 
     /// Enumerates local active windows and transmits an updated `WindowListSnapshot` to the peer.
     pub fn sync_local_windows(&mut self) -> Result<(), String> {
+        step("the window list");
         let snapshot = self.switcher.refresh_local_windows()?;
         let _ = self.session.send_control(snapshot);
         Ok(())
     }
 
-    /// Enumerates local physical displays and broadcasts `MonitorTopologySync` to the peer.
-    pub fn sync_local_monitors(&mut self) -> Result<Vec<MonitorRect>, String> {
-        let mut monitors = self.switcher.list_local_monitors()?;
+    /// Looks at the monitors of this PC and tells the peer. Waits when Windows is changing them.
+    pub fn sync_local_monitors(&mut self) -> Result<(), String> {
+        let monitors = self.switcher.list_local_monitors()?;
+        self.set_local_monitors(monitors, &kvm_stream::probe_display_outputs());
+        Ok(())
+    }
+
+    /// Takes over the monitors of this PC and tells the peer.
+    pub fn set_local_monitors(
+        &mut self,
+        mut monitors: Vec<MonitorRect>,
+        outputs: &[DisplayOutputInfo],
+    ) {
         // The virtual monitor belongs to the stream, not to the KVM edge layout.
-        let virtual_outputs: Vec<_> = kvm_stream::probe_display_outputs()
-            .into_iter()
-            .filter(|o| o.is_virtual)
-            .collect();
+        let virtual_outputs: Vec<_> = outputs.iter().filter(|o| o.is_virtual).collect();
         self.set_virtual_rects(
             virtual_outputs
                 .iter()
                 .map(|o| (o.x, o.y, o.x + o.width, o.y + o.height))
                 .collect(),
         );
-        let virtual_ids: Vec<String> = virtual_outputs.into_iter().map(|o| o.monitor_id).collect();
-        if monitors.iter().any(|m| !virtual_ids.contains(&m.id)) {
-            monitors.retain(|m| !virtual_ids.contains(&m.id));
+        let is_virtual = |m: &MonitorRect| virtual_outputs.iter().any(|o| o.monitor_id == m.id);
+        if monitors.iter().any(|m| !is_virtual(m)) {
+            monitors.retain(|m| !is_virtual(m));
         }
         let local_peer = self.switcher.local_peer_id();
         self.topology
@@ -947,9 +960,8 @@ impl SessionCoordinator {
             .session
             .send_control(ControlMessage::MonitorTopologySync {
                 peer_id: local_peer,
-                monitors: monitors.clone(),
+                monitors,
             });
-        Ok(monitors)
     }
 
     /// Polls local clipboard changes and sends chunked `Bulk` frames if modified.
@@ -1509,13 +1521,26 @@ impl SessionCoordinator {
     pub async fn step(&mut self) -> Result<Option<String>, String> {
         tokio::select! {
             ev = self.capture_rx.recv_async() => {
+                step("input of this PC");
                 match ev {
                     Ok(captured) => self.handle_captured(captured)?,
                     Err(_) => return Ok(Some("local input capture stopped".into())),
                 }
                 Ok(None)
             }
+            Ok(icons) = self.switcher.fetched_icons().recv_async() => {
+                step("icons");
+                if let Some(snapshot) = self.switcher.apply_fetched_icons(icons) {
+                    let _ = self.session.send_control(snapshot);
+                    if self.switcher.overlay().active {
+                        self.emit_overlay_update();
+                    }
+                }
+                // A step is one event of the mouse, the keyboard or the peer.
+                Box::pin(self.step()).await
+            }
             net_ev = self.session.events().recv_async() => {
+                step("movement from the other PC");
                 match net_ev {
                     Ok(SessionEvent::FastDelta(dgram)) => {
                         self.last_input_activity = Instant::now();
@@ -1783,6 +1808,7 @@ impl SessionCoordinator {
     }
 
     fn handle_remote_control(&mut self, msg: ControlMessage) -> Result<(), String> {
+        step("a message from the other PC");
         match msg {
             ControlMessage::KeyEvent {
                 scan_code,

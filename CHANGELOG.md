@@ -68,6 +68,8 @@ What it does:
   after a short stop no longer freezes them for seconds, while the sharp text of what was on the screen before was sent.
 - An app that hangs no longer takes the mouse with it when you switch to it with Alt+Tab, or when its window goes to or
   comes back from the other PC. Nor does one that takes a moment to draw itself there.
+- Opening an app no longer stops the mouse for up to a third of a second. Yest KVM asked the app for its icon and waited,
+  while the app was still starting. It also waited for its own window, for as long as that was busy.
 - Copying a screenshot, or something from an app that takes a while to hand it over such as Excel, no longer stops the
   mouse for that time. A copy made while another app was using the clipboard is no longer missed.
 - Apps streamed from a PC with an AMD graphics card showed every change one picture late, so the last letter you typed

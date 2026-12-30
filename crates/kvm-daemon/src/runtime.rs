@@ -1,5 +1,6 @@
 use crate::device_link::DeviceLink;
 use crate::file_link::{FileLink, FileLinks};
+use crate::held_up::{self, step};
 use crate::p2p::{
     DirectLinkCapability, DirectP2pEndpoints, DirectP2pManager, format_p2p_status_summary,
     generate_p2p_pin, is_p2p_ip, probe_local_p2p_capability,
@@ -1004,7 +1005,12 @@ enum DaemonCommand {
         stream_id: Option<u64>,
         reply: oneshot::Sender<usize>,
     },
-    ResyncMonitors,
+    /// The monitors of this PC changed. They come along because asking for them waits while Windows
+    /// is changing them.
+    ResyncMonitors {
+        monitors: Vec<MonitorRect>,
+        outputs: Vec<DisplayOutputInfo>,
+    },
     /// Closes every app shown from the virtual monitor and returns the number brought back.
     ReturnParkedWindows {
         reply: oneshot::Sender<usize>,
@@ -3763,39 +3769,44 @@ async fn stop_and_detach(state: &SharedState) -> Result<String, String> {
 
 /// Re-reads displays and the virtual monitor state, then updates the KVM monitor layout.
 async fn refresh_display_state(state: &SharedState) -> (usize, VddState) {
-    let (outputs, vdd) = tokio::task::spawn_blocking(|| (probe_display_outputs(), vdd_state()))
-        .await
-        .unwrap_or_default();
+    let (local, name) = {
+        let guard = state.lock().expect("ipc snapshot mutex");
+        (guard.local_peer_id, guard.config.display_name.clone())
+    };
+    let (outputs, vdd, monitors) = tokio::task::spawn_blocking(move || {
+        let monitors = create_platform_window_mgr(local, &name).list_monitors();
+        (probe_display_outputs(), vdd_state(), monitors.ok())
+    })
+    .await
+    .unwrap_or_default();
     let count = outputs.len();
     let sessions = {
         let mut guard = state.lock().expect("ipc snapshot mutex");
         guard.vdd_state = vdd;
-        guard.display_outputs = outputs;
-        if guard.cmd_tx.is_none() {
-            let local = guard.local_peer_id;
-            let virtual_ids: Vec<String> = guard
-                .display_outputs
+        guard.display_outputs.clone_from(&outputs);
+        if guard.cmd_tx.is_none()
+            && let Some(monitors) = &monitors
+        {
+            guard.monitors = monitors
                 .iter()
-                .filter(|o| o.is_virtual)
-                .map(|o| o.monitor_id.clone())
+                .filter(|m| !outputs.iter().any(|o| o.is_virtual && o.monitor_id == m.id))
+                .map(|monitor| PeerMonitorItem {
+                    peer_id: local,
+                    monitor: monitor.clone(),
+                })
                 .collect();
-            if let Ok(monitors) =
-                create_platform_window_mgr(local, &guard.config.display_name).list_monitors()
-            {
-                guard.monitors = monitors
-                    .into_iter()
-                    .filter(|m| !virtual_ids.contains(&m.id))
-                    .map(|monitor| PeerMonitorItem {
-                        peer_id: local,
-                        monitor,
-                    })
-                    .collect();
-            }
         }
         guard.all_sessions()
     };
-    for tx in sessions {
-        let _ = tx.send(DaemonCommand::ResyncMonitors).await;
+    if let Some(monitors) = monitors {
+        for tx in sessions {
+            let _ = tx
+                .send(DaemonCommand::ResyncMonitors {
+                    monitors: monitors.clone(),
+                    outputs: outputs.clone(),
+                })
+                .await;
+        }
     }
     (count, vdd)
 }
@@ -4486,11 +4497,11 @@ impl ActiveVideoStreams {
     }
 
     /// Re-reads monitor rectangles so input keeps landing correctly after a layout change.
-    fn refresh_display_rects(&mut self, coordinator: &mut SessionCoordinator) {
-        if self.display_paths.is_empty() {
-            return;
-        }
-        let outputs = probe_display_outputs();
+    fn refresh_display_rects(
+        &mut self,
+        outputs: &[DisplayOutputInfo],
+        coordinator: &mut SessionCoordinator,
+    ) {
         for (stream_id, path) in &self.display_paths {
             if let Some(o) = outputs.iter().find(|o| &o.device_path == path) {
                 coordinator.register_outbound_stream(
@@ -5343,10 +5354,12 @@ async fn watched<T>(session: impl Future<Output = T>) -> T {
     let mut session = std::pin::pin!(session);
     std::future::poll_fn(|cx| {
         let start = Instant::now();
+        held_up::start();
         let result = session.as_mut().poll(cx);
         let took = start.elapsed();
         if took > TOO_LONG {
-            tracing::warn!(?took, "something held up the mouse");
+            let (step, step_took) = held_up::longest();
+            tracing::warn!(?took, step, ?step_took, "something held up the mouse");
         }
         result
     })
@@ -5373,9 +5386,12 @@ async fn run_active_session(
         ..
     } = app;
     let local_peer_id = *local_peer_id;
+    step("the start: thread priority");
     let _boost = SessionBoost::shared();
+    step("the start: Wi-Fi mode");
     #[cfg(target_os = "windows")]
     let _wifi_guard = WifiLowLatencyGuard::new();
+    step("the start: saving the PC");
 
     let remote_peer_id = session.peer_id();
     let remote_name = session.peer_name().to_string();
@@ -5451,6 +5467,7 @@ async fn run_active_session(
         guard.p2p_local_cap.clone()
     };
     persist_state_prefs(&app.state);
+    step("the start: input and clipboard");
 
     let session = Arc::new(session);
     let for_background = Arc::clone(&session);
@@ -5536,9 +5553,11 @@ async fn run_active_session(
     if let Err(err) = coordinator.sync_local_windows() {
         tracing::warn!(%err, "initial local window sync failed");
     }
+    step("the start: monitors");
     if let Err(err) = coordinator.sync_local_monitors() {
         tracing::warn!(%err, "initial local monitor sync failed");
     }
+    step("the start: the rest");
     sync_ipc_snapshot(
         ipc_state,
         &coordinator,
@@ -5693,6 +5712,7 @@ async fn run_active_session(
                 }
             }
             Ok(p2p_msg) = p2p_ev_rx.recv_async() => {
+                step("a message about the connection");
                 match p2p_msg {
                     ControlMessage::WakeAdapters { adapters } => {
                         app.lock().peers.set_wake_adapters(remote_peer_id, adapters);
@@ -5910,6 +5930,7 @@ async fn run_active_session(
                 }
             }
             Some(cmd) = cmd_rx.recv() => {
+                step("a command");
                 match cmd {
                     DaemonCommand::ResyncP2pCapability => {
                         let cap = {
@@ -6056,10 +6077,10 @@ async fn run_active_session(
                         devices.hold_drivers(hold);
                         let _ = reply.send(());
                     }
-                    DaemonCommand::ResyncMonitors => {
+                    DaemonCommand::ResyncMonitors { monitors, outputs } => {
                         coordinator.note_display_change();
-                        let _ = coordinator.sync_local_monitors();
-                        video_streams.refresh_display_rects(&mut coordinator);
+                        coordinator.set_local_monitors(monitors, &outputs);
+                        video_streams.refresh_display_rects(&outputs, &mut coordinator);
                     }
                     DaemonCommand::ReturnParkedWindows { reply } => {
                         let returned = video_streams.return_parked_windows(&mut coordinator);
@@ -6095,6 +6116,7 @@ async fn run_active_session(
                 }
             }
             Ok(device_msg) = device_ev_rx.recv_async() => {
+                step("sound, microphone and gamepads");
                 devices.handle(device_msg);
             }
             Ok(problem) = problem_rx.recv_async() => {
@@ -6102,6 +6124,7 @@ async fn run_active_session(
                 ipc_state.lock().expect("ipc snapshot mutex").last_error = Some(problem);
             }
             Ok(stream_msg) = stream_ev_rx.recv_async() => {
+                step("a message about a stream");
                 video_streams.handle_control(stream_msg, &mut coordinator, ipc_state);
                 sync_ipc_snapshot(
                     ipc_state,
@@ -6113,6 +6136,7 @@ async fn run_active_session(
                 );
             }
             Ok((drag_wid, cx, cy)) = drag_stream_rx.recv_async() => {
+                step("sending a dragged app");
                 // Dragged again while already shown on the peer: reopen it at the cursor.
                 video_streams.stop_window(drag_wid, &mut coordinator);
                 let mode = StreamSpawnMode::DragAtCursor {
@@ -6124,9 +6148,11 @@ async fn run_active_session(
                 }
             }
             Ok(moved) = video_streams.moved_rx.recv_async() => {
+                step("a moved app");
                 video_streams.handle_moved(moved, &mut coordinator, ipc_state);
             }
             Ok(viewer) = viewer_return_rx.recv_async() => {
+                step("returning an app");
                 video_streams.return_viewer(viewer, &mut coordinator);
             }
             Ok(()) = drag_release_rx.recv_async() => {
@@ -6136,6 +6162,7 @@ async fn run_active_session(
                 video_streams.exit_all_viewer_fullscreen();
             }
             Some(stream_ev) = video_streams.async_rx.recv() => {
+                step("starting a stream");
                 video_streams.handle_async(stream_ev, &mut coordinator, ipc_state);
                 sync_ipc_snapshot(
                     ipc_state,
@@ -6147,6 +6174,7 @@ async fn run_active_session(
                 );
             }
             Ok((stream_id, event)) = video_streams.input_rx.recv_async() => {
+                step("input for an app from the other PC");
                 coordinator.send_stream_input(stream_id, event);
             }
             Ok(request) = video_streams.request_rx.recv_async() => {
@@ -6158,6 +6186,7 @@ async fn run_active_session(
                 });
             }
             Ok((stream_id, reason)) = video_streams.ended_rx.recv_async() => {
+                step("ending a stream");
                 video_streams.handle_ended(stream_id, reason, &mut coordinator, ipc_state);
                 sync_ipc_snapshot(
                     ipc_state,
@@ -6169,21 +6198,27 @@ async fn run_active_session(
                 );
             }
             Some(captured_thumbs) = thumb_rx.recv() => {
+                step("previews");
                 thumb_in_flight = false;
                 coordinator.apply_local_thumbnails(captured_thumbs);
             }
             _ = clipboard_tick.tick() => {
+                step("the clipboard");
                 if let Err(err) = coordinator.sync_clipboard_now() {
                     tracing::debug!(%err, "clipboard poll skipped");
                 }
             }
             _ = edge_tick.tick(), if !coordinator.topology().links().is_empty() && !coordinator.is_forwarding_active() => {
+                step("where the cursor is");
                 if let Some((x, y)) = coordinator.switcher().cursor_pos() {
+                    step("the screen edge");
                     let _ = coordinator.process_local_cursor_pos(x, y);
                 }
             }
             _ = cursor_tick.tick(), if coordinator.has_pointed_stream() => {
+                step("the cursor of a stream");
                 coordinator.sync_stream_cursor();
+                step("the size of streamed apps");
                 coordinator.keep_viewer_sizes();
             }
             Ok(()) = window_changes.recv_async() => windows_dirty = true,
@@ -6207,12 +6242,14 @@ async fn run_active_session(
                 }
             }
             _ = awake_tick.tick() => {
+                step("keeping the screen on");
                 if kvm_input_capture::idle_for() < awake_tick.period() {
                     let keep_others = app.lock().config.options.keep_awake;
                     coordinator.keep_awake(keep_others || !video_streams.receivers.is_empty());
                 }
             }
             _ = ipc_sync_tick.tick() => {
+                step("the main PC and the edge");
                 if !replaced.is_empty() {
                     tracing::info!(peer = %remote_name, "a new connection takes over");
                     coordinator.close_session();
@@ -6244,13 +6281,17 @@ async fn run_active_session(
                 if let Some(drivers) = own_drivers {
                     devices.set_own_drivers(drivers);
                 }
+                step("the lock screen check");
                 coordinator.leave_unusable_pc();
+                step("the state for the window");
                 {
                     let mut state = ipc_state.lock().expect("ipc snapshot mutex");
                     state.peer_drivers = devices.peer_drivers();
                     state.peer_problem = coordinator.peer_problem();
                 }
+                step("the waiting cursor");
                 coordinator.keep_cursor_parked();
+                step("gamepads");
                 devices.set_gamepad_active(
                     coordinator.is_forwarding_active()
                         || video_streams
@@ -6258,12 +6299,17 @@ async fn run_active_session(
                             .keys()
                             .any(|w| coordinator.switcher().is_foreground_window(*w)),
                 );
+                step("apps on the virtual monitor");
                 video_streams.sync_parked_windows(&mut coordinator);
+                step("the taskbar");
                 video_streams.follow_sent_app_picked_here(&mut coordinator);
+                step("viewers");
                 coordinator.set_viewer_windows(&video_streams.viewer_windows());
                 video_streams.sync_viewer_icons(&coordinator);
+                step("scales");
                 video_streams.sync_viewer_scales(&coordinator);
                 video_streams.sync_virtual_scale(&coordinator);
+                step("the state for the window");
                 sync_ipc_snapshot(
                     ipc_state,
                     &coordinator,
@@ -6488,7 +6534,7 @@ fn handle_daemon_command(
         | DaemonCommand::OpenPeerWindow { .. }
         | DaemonCommand::StartDisplayStream { .. }
         | DaemonCommand::StopWindowStream { .. }
-        | DaemonCommand::ResyncMonitors
+        | DaemonCommand::ResyncMonitors { .. }
         | DaemonCommand::ReturnParkedWindows { .. } => {}
     }
 }
