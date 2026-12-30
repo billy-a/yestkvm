@@ -1,3 +1,5 @@
+#[cfg(target_os = "windows")]
+mod cursor_cover;
 pub mod macos_logic;
 pub mod mock;
 
@@ -211,6 +213,10 @@ pub trait WindowManager: Send + Sync {
     fn cursor_pos(&self) -> Option<(i32, i32)> {
         None
     }
+
+    /// Hides the cursor while it is at `place`, where it waits for the mouse to come back from
+    /// another PC. `None` shows it again.
+    fn cover_cursor(&self, _place: Option<(i32, i32)>) {}
 
     /// The cursor currently shown on this PC.
     fn cursor_shape(&self) -> Option<StreamCursor> {

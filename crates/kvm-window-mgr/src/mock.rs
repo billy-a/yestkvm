@@ -18,12 +18,21 @@ pub struct MockWindowManager {
     cursor_shape: Mutex<Option<StreamCursor>>,
     monitors: Mutex<Vec<MonitorRect>>,
     cursor: Mutex<Option<(i32, i32)>>,
+    cursor_cover: Mutex<Option<(i32, i32)>>,
     mouse_button_held: Mutex<bool>,
     input_blocked: Mutex<bool>,
     kept_awake: Mutex<Vec<bool>>,
 }
 
 impl MockWindowManager {
+    /// Where the cursor is hidden while it waits there.
+    pub fn cursor_cover(&self) -> Option<(i32, i32)> {
+        *self
+            .cursor_cover
+            .lock()
+            .expect("mock cursor mutex poisoned")
+    }
+
     pub fn new(initial: Vec<WindowInfo>) -> Self {
         Self {
             windows: Mutex::new(initial),
@@ -38,6 +47,7 @@ impl MockWindowManager {
             cursor_shape: Mutex::new(None),
             monitors: Mutex::new(Vec::new()),
             cursor: Mutex::new(None),
+            cursor_cover: Mutex::new(None),
             mouse_button_held: Mutex::new(false),
             input_blocked: Mutex::new(false),
             kept_awake: Mutex::default(),
@@ -227,6 +237,13 @@ impl WindowManager for MockWindowManager {
 
     fn cursor_pos(&self) -> Option<(i32, i32)> {
         *self.cursor.lock().expect("mock cursor mutex poisoned")
+    }
+
+    fn cover_cursor(&self, place: Option<(i32, i32)>) {
+        *self
+            .cursor_cover
+            .lock()
+            .expect("mock cursor mutex poisoned") = place;
     }
 
     fn cursor_shape(&self) -> Option<StreamCursor> {

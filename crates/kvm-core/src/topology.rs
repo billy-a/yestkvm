@@ -116,8 +116,8 @@ impl MonitorTopology {
         })
     }
 
-    /// Where the cursor of `peer_id` waits while the mouse is on another PC. At the right edge only
-    /// a sliver of it shows. The corners are taken: the taskbar shows "Show desktop" at the bottom
+    /// Where the cursor of `peer_id` waits while the mouse is on another PC. It is hidden there, and
+    /// where that fails only a sliver of it shows at the right edge. The corners are taken: the taskbar shows "Show desktop" at the bottom
     /// and a maximized window its close button at the top.
     pub fn park_place(&self, peer_id: PeerId) -> Option<(i32, i32)> {
         let mon = self.primary_monitor(peer_id)?;

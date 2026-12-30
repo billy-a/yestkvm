@@ -199,6 +199,10 @@ impl UnifiedSwitcherEngine {
         self.window_mgr.cursor_pos()
     }
 
+    pub fn cover_cursor(&self, place: Option<(i32, i32)>) {
+        self.window_mgr.cover_cursor(place);
+    }
+
     pub fn cursor_shape(&self) -> Option<StreamCursor> {
         self.window_mgr.cursor_shape()
     }

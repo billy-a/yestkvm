@@ -656,6 +656,10 @@ impl WindowManager for WindowsWindowManager {
         cursor_pos()
     }
 
+    fn cover_cursor(&self, place: Option<(i32, i32)>) {
+        crate::cursor_cover::cover_cursor(place);
+    }
+
     fn cursor_shape(&self) -> Option<StreamCursor> {
         let mut info = CURSORINFO {
             cbSize: std::mem::size_of::<CURSORINFO>() as u32,

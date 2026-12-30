@@ -431,7 +431,7 @@ impl SessionCoordinator {
         }
         if self.forwarding_active && !active {
             self.release_remote_modifiers_and_leave();
-            self.parked = None;
+            self.wait_at(None);
         }
         if active {
             // Only one PC controls the other; a stale flag here would block the screen edge.
@@ -547,6 +547,13 @@ impl SessionCoordinator {
         }
     }
 
+    /// The cursor waits at `place` for the mouse to come back, or is in use again.
+    fn wait_at(&mut self, place: Option<(i32, i32)>) {
+        self.parked = place;
+        // Before the cursor gets there, or it would show up at the edge for a moment.
+        self.switcher.cover_cursor(place);
+    }
+
     fn park_local_cursor(&mut self) {
         if self.parked.is_none() {
             // With another PC in between it is still parked from before.
@@ -557,7 +564,7 @@ impl SessionCoordinator {
                     .filter(|(x, y)| !self.on_virtual_monitor(*x, *y));
             }
         }
-        self.parked = self.topology.park_place(self.switcher.local_peer_id());
+        self.wait_at(self.topology.park_place(self.switcher.local_peer_id()));
         self.cursor.lock().expect("cursor poisoned").waits_at = self.parked;
         if let Some((px, py)) = self.parked {
             let _ = self
@@ -584,7 +591,12 @@ impl SessionCoordinator {
         let viewer_uses_it = self
             .pointed_stream
             .is_some_and(|id| self.outbound_streams.contains_key(&id));
-        if near((px, py), (x, y), ROUNDING_PX) || viewer_uses_it {
+        if viewer_uses_it {
+            return;
+        }
+        if near((px, py), (x, y), ROUNDING_PX) {
+            // Something else may have come to the front there.
+            self.switcher.cover_cursor(self.parked);
             return;
         }
         let centred = self
@@ -600,7 +612,7 @@ impl SessionCoordinator {
         } else if !centred {
             // In the centre it may be Windows, whose word about the monitors comes later.
             // Someone is using the mouse of this PC.
-            self.parked = None;
+            self.wait_at(None);
         }
     }
 
@@ -1369,7 +1381,7 @@ impl SessionCoordinator {
 
     /// The peer's mouse and keyboard work on this PC from now on.
     fn controlled_by_peer(&mut self) {
-        self.parked = None;
+        self.wait_at(None);
         self.forwarding_active = false;
         self.pump.set_paused(true);
         self.capture.set_forwarding_active(false);

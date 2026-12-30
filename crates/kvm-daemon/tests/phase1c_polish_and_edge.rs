@@ -273,6 +273,10 @@ impl ClipboardProvider for SharedClipboard {
 struct SharedWindowMgr(Arc<MockWindowManager>);
 
 impl WindowManager for SharedWindowMgr {
+    fn cover_cursor(&self, place: Option<(i32, i32)>) {
+        self.0.cover_cursor(place);
+    }
+
     fn list_windows(&self) -> Result<Vec<kvm_core::WindowInfo>, WindowMgrError> {
         self.0.list_windows()
     }
@@ -1708,7 +1712,9 @@ async fn the_switch_hotkey_moves_control_over_and_back_without_moving_the_cursor
     step_for(&mut coord_b, &wm_b, 4).await;
     assert!(coord_a.is_forwarding_active() && coord_b.is_remote_controlling_us());
     assert_eq!(wm_a.cursor_pos(), Some((1919, 810)), "parked");
+    assert_eq!(wm_a.cursor_cover(), Some((1919, 810)), "and hidden");
     assert_eq!(wm_b.cursor_pos(), Some((960, 540)));
+    assert_eq!(wm_b.cursor_cover(), None);
 
     coord_a.coalescer().push_delta(-40, 60);
     step_for(&mut coord_b, &wm_b, 4).await;
@@ -1717,6 +1723,8 @@ async fn the_switch_hotkey_moves_control_over_and_back_without_moving_the_cursor
     assert!(!coord_a.is_forwarding_active() && !coord_b.is_remote_controlling_us());
     assert_eq!(wm_a.cursor_pos(), Some((300, 200)));
     assert_eq!(wm_b.cursor_pos(), Some((1919, 810)), "parked");
+    assert_eq!(wm_a.cursor_cover(), None);
+    assert_eq!(wm_b.cursor_cover(), Some((1919, 810)), "and hidden");
 
     coord_a.switch_pc();
     step_for(&mut coord_b, &wm_b, 4).await;
@@ -1796,8 +1804,10 @@ async fn a_waiting_cursor_that_windows_moved_goes_back_to_its_place() {
     assert_eq!(wm_b.cursor_pos(), place);
 
     // Someone who uses the mouse of PC-2 keeps the cursor.
+    assert_eq!(wm_b.cursor_cover(), place);
     wm_b.set_cursor_pos(Some((400, 300)));
     coord_b.keep_cursor_parked();
+    assert_eq!(wm_b.cursor_cover(), None);
     wm_b.set_cursor_pos(centre);
     coord_b.keep_cursor_parked();
     assert_eq!(wm_b.cursor_pos(), centre);
@@ -2098,6 +2108,14 @@ async fn play(seed: u64, turns: u32, bad_network: bool) -> (u32, Vec<String>) {
             if coord_b.is_forwarding_active() && hidden(after.0) {
                 report("the cursor is hidden");
             }
+            let on_pc1 = coord_b.is_forwarding_active();
+            let covers = [&wm_a, &wm_b].map(|wm| wm.cursor_cover().is_some());
+            if covers[usize::from(!on_pc1)] {
+                report("the cursor in use is covered");
+            }
+            if on_pc1 && !covers[1] {
+                report("the waiting cursor of PC-2 shows");
+            }
         }
         let moved = before
             .0
@@ -2115,12 +2133,16 @@ async fn play(seed: u64, turns: u32, bad_network: bool) -> (u32, Vec<String>) {
 /// More of it: `SEEDS=40 cargo test -p kvm-daemon only_the_hand -- --nocapture`
 async fn play_often(bad_network: bool) {
     let seeds = std::env::var("SEEDS").ok().and_then(|n| n.parse().ok());
-    for seed in 1..=seeds.unwrap_or(1) {
+    let seeds = seeds.unwrap_or(1);
+    let mut total = 0;
+    for seed in 1..=seeds {
         let (crossings, wrong) = play(seed, 100, bad_network).await;
         println!("seed {seed}: {crossings} crossings");
         assert!(wrong.is_empty(), "seed {seed}:\n{}", wrong.join("\n"));
-        assert!(crossings >= 2, "seed {seed}: {crossings} crossings");
+        total += crossings;
     }
+    // The hand of a single seed may hardly get to the edge.
+    assert!(u64::from(total) > seeds, "{total} crossings");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
