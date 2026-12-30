@@ -1501,6 +1501,23 @@ fn build_setup_state(state: &IpcSnapshotState, store: &dyn SecretStore) -> Setup
     }
 }
 
+/// Another copy of Yest KVM can still have the endpoint: one that was just closed first puts its
+/// windows back. Without it the window and Alt+Tab would get nothing, so wait for it.
+async fn bind_ipc_server(endpoint: &str) -> IpcServer {
+    let mut told = false;
+    loop {
+        match IpcServer::bind(endpoint) {
+            Ok(server) => return server,
+            Err(err) if !told => {
+                tracing::warn!(%err, endpoint, "local IPC endpoint is taken, waiting for it");
+                told = true;
+            }
+            Err(_) => {}
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
 fn spawn_local_ipc_server(
     ipc_state: Arc<Mutex<IpcSnapshotState>>,
     store: Arc<Mutex<Box<dyn SecretStore>>>,
@@ -1509,13 +1526,7 @@ fn spawn_local_ipc_server(
     shutdown: Arc<Notify>,
 ) {
     tokio::spawn(async move {
-        let mut server = match IpcServer::bind(DEFAULT_IPC_ENDPOINT) {
-            Ok(srv) => srv,
-            Err(err) => {
-                tracing::error!(%err, endpoint = DEFAULT_IPC_ENDPOINT, "failed to bind local IPC server");
-                return;
-            }
-        };
+        let mut server = bind_ipc_server(DEFAULT_IPC_ENDPOINT).await;
         tracing::info!(
             endpoint = DEFAULT_IPC_ENDPOINT,
             "local IPC server listening"
@@ -6598,6 +6609,31 @@ pub fn is_own_window(app_name: &str, title: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Someone quits Yest KVM and opens it again while the first one is still closing.
+    #[tokio::test]
+    async fn the_window_gets_its_endpoint_when_another_copy_closes_late() {
+        #[cfg(windows)]
+        let endpoint = format!(r"\\.\pipe\yestkvm-test-{}", std::process::id());
+        #[cfg(not(windows))]
+        let endpoint = format!("/tmp/yestkvm-test-{}.sock", std::process::id());
+        let closing = IpcServer::bind(endpoint.as_str()).unwrap();
+        let opened = tokio::spawn({
+            let endpoint = endpoint.clone();
+            async move { bind_ipc_server(&endpoint).await }
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        // Elsewhere a second one can take the endpoint right away.
+        assert!(cfg!(not(windows)) || !opened.is_finished());
+
+        drop(closing);
+        let mut server = tokio::time::timeout(Duration::from_secs(10), opened)
+            .await
+            .expect("it never got the endpoint")
+            .unwrap();
+        let (accepted, client) = tokio::join!(server.accept(), IpcClient::connect(&endpoint));
+        assert!(accepted.is_ok() && client.is_ok());
+    }
 
     #[test]
     fn own_window_is_recognised_when_the_exe_is_renamed() {

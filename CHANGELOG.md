@@ -106,6 +106,8 @@ What it does:
   it no longer applies, for example when the PC is connected after all, and a PC that doesn't answer comes with what to
   check.
 - A PC in the list could be offered with an IPv6 address, which Yest KVM doesn't use, so connecting to it failed.
+- Quitting Yest KVM and opening it again right away works. While the first one was still closing, the new one came up
+  with an empty window and without Alt+Tab over both PCs until the next start.
 - The exe starts on a new Windows without the Visual C++ runtime.
 - Copied files with names that end in a dot or space, which Windows can't handle, are refused.
 
