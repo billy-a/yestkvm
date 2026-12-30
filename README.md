@@ -33,6 +33,8 @@
 
 If you have two PCs on your desk, you do not need two keyboards. Yest KVM lets one mouse and keyboard control both, and up to four other PCs if you have more. It is free and open source, there is no account and no cloud server, and traffic between the PCs is encrypted.
 
+It is also very light: a download of 7 to 8 MB and a single exe of about 17 MB. Task Manager shows about 40 MB of memory and 1 to 2% of the processor on a laptop while one of its apps is used on the other PC, and less when nothing is. There is no browser engine inside and no background service, and settings and logs stay under 5 MB.
+
 Alt+Tab can list the windows of both PCs, each with a preview and the name of its PC. Pick one on the other PC and the mouse and keyboard go there with you. It is off at first, because it replaces the Alt+Tab of Windows. Turn it on in Settings.
 
 Copy text or an image on one PC and you can paste it on the other. Files and folders work too, in Explorer and in apps that accept files from the clipboard. You can also hear the other PC on this one, and share your microphone and gamepad with it. Those two need a free driver on the other PC, VB-CABLE or ViGEmBus. Settings there has a button to install or remove each. Until then the switch to share stays off and says which PC is missing what.

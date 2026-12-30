@@ -17,6 +17,8 @@ What it does:
 - Hear the other PC on this one, and share your microphone and gamepads with it.
 - Use a window of one PC on the other while it keeps running where it is. Off until you turn it on.
 - Everything stays on your network and is encrypted. No account, no server, no telemetry.
+- Very light: a download of 7 to 8 MB, one exe of about 17 MB, and about 40 MB of memory while an app is used on the
+  other PC.
 
 [Limitations](https://github.com/billy-a/yestkvm/blob/main/docs/LIMITATIONS.md) lists what it can't do.
 
