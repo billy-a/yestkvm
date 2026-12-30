@@ -155,4 +155,19 @@ fn the_public_release_can_be_read() {
     let list = Source::GitHub.latest(LIST).unwrap();
     println!("{}", String::from_utf8_lossy(&list));
     assert!(check(&Source::GitHub, "999.0.0").unwrap().is_none());
+
+    // A file as large as the installer, through the servers that GitHub sends it from.
+    let place = "download/v1.0.1";
+    let list = Source::GitHub.read(LIST, place, &mut |_, _| {}).unwrap();
+    let list = String::from_utf8(list).unwrap();
+    let file = "yestkvm-1.0.1-windows-x86_64.zip";
+    let hash = list.lines().find_map(|l| l.strip_suffix(file)).unwrap();
+    let mut last = (0, None);
+    let data = Source::GitHub.read(file, place, &mut |have, all| {
+        assert!(have >= last.0);
+        last = (have, all);
+    });
+    let data = data.unwrap();
+    assert_eq!(last, (data.len(), Some(data.len())));
+    assert_eq!(Some(Sha256::digest(&data).into()), parse_hash(hash.trim()));
 }
