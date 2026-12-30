@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 pub const WINDOW: Duration = Duration::from_millis(250);
 /// Never below this, or text gets unreadable. Frames are skipped instead.
 const LOWEST_KBPS: u32 = 1_000;
-/// How long a rate that was too much stays suspicious.
-const REMEMBER: Duration = Duration::from_secs(15);
+/// How long to stay below a rate that was too much before trying it again.
+const REMEMBER: Duration = Duration::from_secs(5);
 
 /// What the sender did since the last look.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
@@ -76,18 +76,15 @@ impl RateControl {
             // takes far more than the video.
             (sent * 4 / 5).min(self.current)
         } else if waiting < 0.15 && sent >= self.current / 2 {
-            // A still window says nothing about the network, so only a busy one goes up.
-            if self
-                .too_much
-                .is_some_and(|(kbps, _)| self.current > kbps * 6 / 5)
-            {
-                // It takes more than it did.
-                self.too_much = None;
-            }
-            let near = self
-                .too_much
-                .is_some_and(|(kbps, _)| self.current >= kbps * 4 / 5);
-            self.current + self.current / if near { 40 } else { 4 }
+            // A still window says nothing about the network, so only a busy one goes up. Close to
+            // what was too much, frames would wait in line, so it stays a little below that until
+            // it is time to try again. An encoder can need less than its bitrate, so what was sent
+            // counts.
+            let faster = self.current + self.current / 4;
+            self.too_much.map_or(faster, |(kbps, _)| {
+                let room = f64::from(kbps) * 0.9 / f64::from(sent.max(1));
+                faster.min((f64::from(self.current) * room.max(1.0)) as u32)
+            })
         } else {
             self.current
         }
@@ -118,12 +115,24 @@ mod tests {
 
     /// A network that takes `kbps`, used at the current bitrate for `secs`.
     fn run(control: &mut RateControl, now: &mut Instant, kbps: u32, secs: u64) -> Vec<u32> {
+        run_with(control, now, kbps, secs, 100)
+    }
+
+    /// The same with an encoder that needs only `percent` of the bitrate it may use.
+    fn run_with(
+        control: &mut RateControl,
+        now: &mut Instant,
+        kbps: u32,
+        secs: u64,
+        percent: u32,
+    ) -> Vec<u32> {
         let mut rates = Vec::new();
         for _ in 0..secs * 4 {
             *now += WINDOW;
             assert!(control.due(*now));
-            let sent = control.kbps().min(kbps);
-            let waited = if control.kbps() > kbps {
+            let made = control.kbps() * percent / 100;
+            let sent = made.min(kbps);
+            let waited = if made > kbps {
                 WINDOW * 9 / 10
             } else {
                 Duration::ZERO
@@ -150,6 +159,18 @@ mod tests {
 
         let back = run(&mut control, &mut now, 100_000, 6);
         assert_eq!(*back.last().unwrap(), 12_000);
+    }
+
+    #[test]
+    fn an_encoder_below_its_bitrate_does_not_hide_the_limit() {
+        let mut now = Instant::now();
+        let mut control = RateControl::new(12_000, now);
+        let slow = run_with(&mut control, &mut now, 4_000, 20, 55);
+        let sent = |rate: &u32| rate * 55 / 100;
+        let average = slow.iter().map(sent).sum::<u32>() / slow.len() as u32;
+        assert!((3_200..4_200).contains(&average), "{average}: {slow:?}");
+        let stuck = slow.iter().filter(|r| sent(r) > 4_000).count();
+        assert!(stuck * 10 < slow.len(), "stuck {stuck} times: {slow:?}");
     }
 
     #[test]
