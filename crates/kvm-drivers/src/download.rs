@@ -1,4 +1,4 @@
-//! A file from the internet with a known hash.
+//! Files from the internet.
 
 use crate::elevated::wide;
 use sha2::{Digest, Sha256};
@@ -77,69 +77,91 @@ impl Source {
     }
 
     fn get(&self) -> Result<Vec<u8>> {
-        let (host, path) = (wide(self.host), wide(self.path));
-        // SAFETY: The strings and handles outlive every call that uses them.
-        unsafe {
-            let session = Handle::new(WinHttpOpen(
-                w!("yestkvm"),
-                WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-                PCWSTR::null(),
-                PCWSTR::null(),
-                0,
-            ))?;
-            WinHttpSetTimeouts(
-                session.0,
-                ONE_MINUTE_MS,
-                ONE_MINUTE_MS,
-                ONE_MINUTE_MS,
-                ONE_MINUTE_MS,
-            )?;
-            let server = Handle::new(WinHttpConnect(
-                session.0,
-                PCWSTR(host.as_ptr()),
-                INTERNET_DEFAULT_HTTPS_PORT,
-                0,
-            ))?;
-            let request = Handle::new(WinHttpOpenRequest(
-                server.0,
-                w!("GET"),
-                PCWSTR(path.as_ptr()),
-                PCWSTR::null(),
-                PCWSTR::null(),
-                std::ptr::null(),
-                WINHTTP_FLAG_SECURE,
-            ))?;
-            WinHttpSendRequest(request.0, None, None, 0, 0, 0)?;
-            WinHttpReceiveResponse(request.0, std::ptr::null_mut())?;
-            let (mut status, mut size) = (0u32, 4u32);
-            WinHttpQueryHeaders(
+        get(self.host, self.path, &mut |_, _| {})
+    }
+}
+
+/// Reads `https://host/path`. `progress` gets the bytes that are there and how many it will be, if
+/// the server says so.
+pub fn get(
+    host: &str,
+    path: &str,
+    progress: &mut dyn FnMut(usize, Option<usize>),
+) -> Result<Vec<u8>> {
+    let (host, path) = (wide(host), wide(path));
+    // SAFETY: The strings and handles outlive every call that uses them.
+    unsafe {
+        let session = Handle::new(WinHttpOpen(
+            w!("yestkvm"),
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            PCWSTR::null(),
+            PCWSTR::null(),
+            0,
+        ))?;
+        WinHttpSetTimeouts(
+            session.0,
+            ONE_MINUTE_MS,
+            ONE_MINUTE_MS,
+            ONE_MINUTE_MS,
+            ONE_MINUTE_MS,
+        )?;
+        let server = Handle::new(WinHttpConnect(
+            session.0,
+            PCWSTR(host.as_ptr()),
+            INTERNET_DEFAULT_HTTPS_PORT,
+            0,
+        ))?;
+        let request = Handle::new(WinHttpOpenRequest(
+            server.0,
+            w!("GET"),
+            PCWSTR(path.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            std::ptr::null(),
+            WINHTTP_FLAG_SECURE,
+        ))?;
+        WinHttpSendRequest(request.0, None, None, 0, 0, 0)?;
+        WinHttpReceiveResponse(request.0, std::ptr::null_mut())?;
+        let (mut status, mut size) = (0u32, 4u32);
+        WinHttpQueryHeaders(
+            request.0,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            PCWSTR::null(),
+            Some((&raw mut status).cast()),
+            &raw mut size,
+            std::ptr::null_mut(),
+        )?;
+        if status != 200 {
+            return Err(std::io::Error::other(format!("the server answered {status}")).into());
+        }
+        let (mut length, mut size) = (0u32, 4u32);
+        let length = WinHttpQueryHeaders(
+            request.0,
+            WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER,
+            PCWSTR::null(),
+            Some((&raw mut length).cast()),
+            &raw mut size,
+            std::ptr::null_mut(),
+        )
+        .ok()
+        .map(|()| length as usize);
+        let mut data = Vec::new();
+        let mut chunk = vec![0u8; 64 * 1024];
+        loop {
+            let mut read = 0u32;
+            WinHttpReadData(
                 request.0,
-                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                PCWSTR::null(),
-                Some((&raw mut status).cast()),
-                &raw mut size,
-                std::ptr::null_mut(),
+                chunk.as_mut_ptr().cast(),
+                chunk.len() as u32,
+                &raw mut read,
             )?;
-            if status != 200 {
-                return Err(std::io::Error::other(format!("the server answered {status}")).into());
+            if read == 0 {
+                return Ok(data);
             }
-            let mut data = Vec::new();
-            let mut chunk = vec![0u8; 64 * 1024];
-            loop {
-                let mut read = 0u32;
-                WinHttpReadData(
-                    request.0,
-                    chunk.as_mut_ptr().cast(),
-                    chunk.len() as u32,
-                    &raw mut read,
-                )?;
-                if read == 0 {
-                    return Ok(data);
-                }
-                data.extend_from_slice(&chunk[..read as usize]);
-                if data.len() > MOST_BYTES {
-                    return Err(std::io::Error::other("the file is too large").into());
-                }
+            data.extend_from_slice(&chunk[..read as usize]);
+            progress(data.len(), length);
+            if data.len() > MOST_BYTES {
+                return Err(std::io::Error::other("the file is too large").into());
             }
         }
     }

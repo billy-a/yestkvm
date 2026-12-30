@@ -4,7 +4,10 @@
 
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::os::windows::io::AsRawHandle;
-use windows::Win32::Foundation::{CloseHandle, GlobalFree, HANDLE, HGLOBAL, HWND, POINT};
+use std::sync::atomic::{AtomicBool, Ordering};
+use windows::Win32::Foundation::{
+    CloseHandle, GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, POINT, WPARAM,
+};
 use windows::Win32::Graphics::Dwm::{
     DWM_BB_ENABLE, DWM_BLURBEHIND, DWMWA_CAPTION_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
     DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmEnableBlurBehindWindow, DwmSetWindowAttribute,
@@ -31,7 +34,10 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, MDT_EFFECTIVE_DPI,
     SetProcessDpiAwarenessContext,
 };
-use windows::Win32::UI::Shell::{ITaskbarList, TaskbarList};
+use windows::Win32::UI::Shell::{
+    DefSubclassProc, ITaskbarList, NIF_INFO, NIIF_RESPECT_QUIET_TIME, NIIF_USER, NIM_MODIFY,
+    NIN_BALLOONUSERCLICK, NOTIFYICONDATAW, SetWindowSubclass, Shell_NotifyIconW, TaskbarList,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateIconIndirect, GWL_EXSTYLE, GetCursorPos, GetForegroundWindow, GetWindowLongPtrW, HICON,
     HWND_TOPMOST, ICON_BIG, ICON_SMALL, ICONINFO, IsWindowVisible, SW_HIDE, SW_RESTORE,
@@ -49,6 +55,68 @@ pub fn attach_parent_console_if_present() {
     // SAFETY: Best-effort attach to parent console; fails harmlessly when launched from Explorer or piped.
     unsafe {
         let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+    }
+}
+
+/// What `tray-icon` asks Windows to send for everything that happens to its icon. It passes on
+/// clicks on the icon, but not on a notification.
+const TRAY_MESSAGE: u32 = 6002;
+static NOTICE_CLICKED: AtomicBool = AtomicBool::new(false);
+
+unsafe extern "system" fn see_notice_click(
+    window: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _id: usize,
+    _data: usize,
+) -> LRESULT {
+    if message == TRAY_MESSAGE && lparam.0 as u32 == NIN_BALLOONUSERCLICK {
+        NOTICE_CLICKED.store(true, Ordering::Release);
+    }
+    // SAFETY: Hands the message on unchanged.
+    unsafe { DefSubclassProc(window, message, wparam, lparam) }
+}
+
+/// Lets [`take_notice_click`] see clicks on the notifications of the icon that `window` belongs to.
+pub fn watch_notice_clicks(window: isize) {
+    // SAFETY: The window was made on this thread and the function lives as long as the program.
+    unsafe {
+        let _ = SetWindowSubclass(HWND(window as *mut _), Some(see_notice_click), 1, 0);
+    }
+}
+
+pub fn take_notice_click() -> bool {
+    NOTICE_CLICKED.swap(false, Ordering::AcqRel)
+}
+
+fn copy_text<const N: usize>(text: &str) -> [u16; N] {
+    let mut copied = [0; N];
+    for (to, from) in copied[..N - 1].iter_mut().zip(text.encode_utf16()) {
+        *to = from;
+    }
+    copied
+}
+
+/// Shows a Windows notification from the icon that `window` belongs to.
+pub fn show_tray_notice(window: isize, title: &str, text: &str) {
+    let mut notice = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: HWND(window as *mut _),
+        uFlags: NIF_INFO,
+        szInfoTitle: copy_text(title),
+        szInfo: copy_text(text),
+        dwInfoFlags: NIIF_USER | NIIF_RESPECT_QUIET_TIME,
+        ..Default::default()
+    };
+    // `tray-icon` counts its icons from 1, together with their names, and doesn't tell the number.
+    let shown = (1..=4).any(|id| {
+        notice.uID = id;
+        // SAFETY: Windows only reads the filled-in struct.
+        unsafe { Shell_NotifyIconW(NIM_MODIFY, &raw const notice) }.as_bool()
+    });
+    if !shown {
+        tracing::info!("Windows did not take the notification");
     }
 }
 

@@ -13,6 +13,7 @@ members = [
     "crates/kvm-gamepad",
     "crates/kvm-drivers",
     "crates/kvm-daemon",
+    "crates/kvm-update",
     "crates/kvm-ui",
     "crates/kvm-cli",
 ]
@@ -39,6 +40,7 @@ kvm-audio = { path = "crates/kvm-audio" }
 kvm-gamepad = { path = "crates/kvm-gamepad" }
 kvm-drivers = { path = "crates/kvm-drivers" }
 kvm-daemon = { path = "crates/kvm-daemon" }
+kvm-update = { path = "crates/kvm-update" }
 kvm-cli = { path = "crates/kvm-cli" }
 
 chacha20poly1305 = "0.11.0"
@@ -51,6 +53,7 @@ postcard = { version = "1.2.0", default-features = false, features = ["use-std"]
 raw-window-handle = "0.6.2"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
+semver = "1.0.28"
 sha2 = "0.11.3"
 slint = { version = "1.19.1", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-software", "raw-window-handle-06"] }
 slint-build = "1.19.1"
@@ -97,7 +100,9 @@ windows = { version = "0.101.0", features = [
     "Win32_Networking_WinHttp",
     "Win32_Networking_WinSock",
     "Win32_Security",
+    "Win32_Security_Authorization",
     "Win32_Security_Credentials",
+    "Win32_Security_Cryptography",
     "Win32_Storage_FileSystem",
     "Win32_Storage_Xps",
     "Win32_System_ApplicationInstallationAndServicing",

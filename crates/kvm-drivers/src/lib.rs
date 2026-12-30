@@ -119,6 +119,24 @@ impl Driver {
     }
 }
 
+/// Reads `https://host/path`. `progress` gets the bytes that are there and how many it will be, if
+/// the server says so.
+pub fn download(
+    host: &str,
+    path: &str,
+    progress: &mut dyn FnMut(usize, Option<usize>),
+) -> Result<Vec<u8>, String> {
+    #[cfg(target_os = "windows")]
+    {
+        download::get(host, path, progress).map_err(|e| e.message())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (host, path, progress);
+        Err("Only Windows is supported.".into())
+    }
+}
+
 /// Whether Windows Firewall keeps other PCs from connecting to this one. `public` says that Windows
 /// calls the network they are on public.
 pub fn firewall_blocks_us(public: bool) -> Result<bool, String> {

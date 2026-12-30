@@ -2984,6 +2984,7 @@ dependencies = [
  "kvm-drivers",
  "kvm-ipc",
  "kvm-stream",
+ "kvm-update",
  "png",
  "raw-window-handle",
  "serde_json",
@@ -2995,6 +2996,16 @@ dependencies = [
  "tray-icon",
  "windows 0.101.0",
  "winresource",
+]
+
+[[package]]
+name = "kvm-update"
+version = "1.0.1"
+dependencies = [
+ "kvm-drivers",
+ "semver",
+ "sha2",
+ "windows 0.101.0",
 ]
 
 [[package]]

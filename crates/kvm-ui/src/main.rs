@@ -3,7 +3,10 @@
 slint::include_modules!();
 
 mod elevation;
+mod prefs;
+mod quit_signal;
 mod tray;
+mod updates;
 #[cfg(target_os = "windows")]
 mod win32_overlay;
 
@@ -345,6 +348,9 @@ fn problem_label(problem: PeerProblem) -> &'static str {
     }
 }
 
+/// How the installer opens Yest KVM after an update.
+const UPDATED_ARG: &str = "--updated";
+
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum LaunchMode {
     Version,
@@ -374,10 +380,12 @@ pub(crate) fn classify_launch_mode(args: &[String]) -> LaunchMode {
     if args.iter().any(|a| a == "--check") {
         return LaunchMode::Check;
     }
-    if args
-        .iter()
-        .all(|a| matches!(a.as_str(), "--tray" | "--minimized" | "--settings"))
-    {
+    if args.iter().all(|a| {
+        matches!(
+            a.as_str(),
+            "--tray" | "--minimized" | "--settings" | UPDATED_ARG
+        )
+    }) {
         let start_minimized = args.iter().any(|a| a == "--tray" || a == "--minimized")
             && !args.iter().any(|a| a == "--settings");
         return LaunchMode::Gui { start_minimized };
@@ -526,6 +534,18 @@ fn open_system_network_settings() {
         let _ = Command::new("open")
             .arg("x-apple.systempreferences:com.apple.Network-Settings.extension")
             .spawn();
+    }
+}
+
+/// Opens a web page. Going through Explorer keeps the browser from running as administrator when
+/// Yest KVM does.
+fn open_page(page: &str) {
+    #[cfg(windows)]
+    let program = "explorer.exe";
+    #[cfg(not(windows))]
+    let program = "open";
+    if let Err(err) = Command::new(program).arg(page).spawn() {
+        tracing::warn!(%err, page, "could not open the page");
     }
 }
 
@@ -2290,6 +2310,7 @@ fn main() {
     if matches!(existing_instance.as_deref(), Some("shown")) {
         return;
     }
+    quit_signal::mark_running();
     let (mut isolated_daemon, daemon_spawn_err) = if existing_instance.is_none() {
         match spawn_isolated_daemon_child() {
             Ok(guard) => (Some(guard), None),
@@ -2313,6 +2334,14 @@ fn main() {
     }
     settings.set_run_as_admin(elevation::run_as_admin_wanted());
     settings.set_is_elevated(elevation::is_elevated());
+    settings.set_update_installs(kvm_update::installed_here());
+    settings.set_update_check(updates::wanted());
+    if args.iter().any(|a| a == UPDATED_ARG) {
+        // Stays until it is closed.
+        settings.set_banner_message(
+            format!("Yest KVM is now version {VERSION}. Update the other PC too.").into(),
+        );
+    }
     settings.window().on_close_requested({
         let weak_s = settings.as_weak();
         let vis = Arc::clone(&settings_visible);
@@ -2442,6 +2471,8 @@ fn main() {
         Arc::clone(&cache),
         Arc::clone(&settings_visible),
     );
+
+    let updates = updates::Updates::start(weak_settings.clone(), Arc::clone(&cache));
 
     let ipc_cmd_tx = cmd_tx.clone();
     let ipc_settings = weak_settings.clone();
@@ -2680,6 +2711,30 @@ fn main() {
             }
         }
     });
+
+    settings.on_toggle_update_check({
+        let updates = updates.clone();
+        move |wanted| {
+            updates::set_wanted(wanted);
+            if wanted {
+                updates.check();
+            }
+        }
+    });
+
+    settings.on_check_for_updates({
+        let updates = updates.clone();
+        move || updates.check()
+    });
+
+    settings.on_install_update({
+        let updates = updates.clone();
+        move || updates.install()
+    });
+
+    settings.on_open_page(|page| open_page(&page));
+
+    settings.on_hide_update(|version| updates::hide(&version));
 
     settings.on_set_mouse_scale({
         let tx = cmd_tx.clone();
@@ -3116,8 +3171,27 @@ fn main() {
                     );
                     handle.sync_p2p(guard.desired_p2p.0, guard.desired_p2p.1);
                 }
+                if let Some(news) = updates.news() {
+                    handle.offer_update(&news.version, news.is_new);
+                }
                 while let Some(action) = handle.poll_action() {
                     match action {
+                        TrayAction::Update => {
+                            vis.store(true, Ordering::Release);
+                            let _ = tx.send(UiCommand::RefreshSetupState);
+                            if let Some(s) = weak_s.upgrade() {
+                                if s.get_update().version.is_empty() {
+                                    updates.check();
+                                }
+                                s.set_update_hidden(false);
+                                s.invoke_scroll_to_top();
+                                let _ = s.show();
+                                #[cfg(target_os = "windows")]
+                                if let Some(hwnd) = win32_overlay::extract_hwnd(s.window()) {
+                                    win32_overlay::bring_window_to_front(hwnd);
+                                }
+                            }
+                        }
                         TrayAction::ToggleWindow => {
                             let currently_vis = vis.load(Ordering::Acquire);
                             if currently_vis {
@@ -3215,6 +3289,10 @@ fn main() {
         },
     );
 
+    quit_signal::on_quit(|| {
+        tracing::info!("the installer asked to quit");
+        let _ = slint::quit_event_loop();
+    });
     slint::run_event_loop_until_quit().expect("run Slint event loop");
     drop(tray_timer);
     drop(poll_timer);
@@ -3642,6 +3720,87 @@ mod tests {
         assert!(closed_at.is_some());
     }
 
+    /// Renders the notice about a newer version to `target/update-*.png` for a look and clicks on
+    /// it.
+    #[test]
+    #[ignore = "writes images; run alone: cargo test -p kvm-ui -- --ignored render_update"]
+    fn render_update_preview() {
+        let window = offscreen_window();
+        let ui = SettingsWindow::new().unwrap();
+        ui.set_network_profile("Private".into());
+        ui.show().unwrap();
+        let state = |step: &str, percent, error: &str| UpdateState {
+            version: "1.1.0".into(),
+            current: "1.0.1".into(),
+            page: "https://example.com/1.1.0".into(),
+            step: step.into(),
+            percent,
+            error: error.into(),
+        };
+        let failed = "The server name or address could not be resolved";
+        for (name, update, installs) in [
+            ("available", state("", 0, ""), true),
+            ("portable", state("", 0, ""), false),
+            ("downloading", state("downloading", 42, ""), true),
+            ("installing", state("installing", 100, ""), true),
+            ("failed", state("", 0, failed), true),
+        ] {
+            ui.set_update(update);
+            ui.set_update_installs(installs);
+            write_window_png(&window, 740, 300, &format!("update-{name}"));
+        }
+        ui.set_active_tab(2);
+        write_window_png(&window, 980, 2300, "update-settings");
+        ui.set_active_tab(0);
+
+        // What a click on every spot of the strip does, from the right.
+        let clicked = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let note = |what: &str| {
+            let (clicked, what) = (Rc::clone(&clicked), what.to_string());
+            move || {
+                let mut clicked = clicked.borrow_mut();
+                if clicked.last() != Some(&what) {
+                    clicked.push(what.clone());
+                }
+            }
+        };
+        ui.on_install_update(note("install"));
+        ui.on_open_page({
+            let note = note("page");
+            move |page| {
+                assert_eq!(page, "https://example.com/1.1.0");
+                note();
+            }
+        });
+        ui.on_hide_update({
+            let note = note("close");
+            move |version| {
+                assert_eq!(version, "1.1.0");
+                note();
+            }
+        });
+        let sweep = |update: UpdateState, installs| {
+            use slint::platform::{PointerEventButton, WindowEvent};
+            ui.set_update(update);
+            ui.set_update_installs(installs);
+            write_window_png(&window, 740, 300, "update-clicked");
+            clicked.borrow_mut().clear();
+            for x in (300..720).rev().step_by(4) {
+                ui.set_update_hidden(false);
+                let position = slint::LogicalPosition::new(x as f32, 122.0);
+                let button = PointerEventButton::Left;
+                let window = ui.window();
+                window.dispatch_event(WindowEvent::PointerMoved { position });
+                window.dispatch_event(WindowEvent::PointerPressed { position, button });
+                window.dispatch_event(WindowEvent::PointerReleased { position, button });
+            }
+            clicked.borrow().clone()
+        };
+        assert_eq!(sweep(state("", 0, ""), true), ["close", "install", "page"]);
+        assert_eq!(sweep(state("", 0, ""), false), ["close", "page"]);
+        assert!(sweep(state("downloading", 42, ""), true).is_empty());
+    }
+
     /// Renders the Diagnostics page to `target/diagnostics-*.png` for a look.
     #[test]
     #[ignore = "writes images; run alone: cargo test -p kvm-ui -- --ignored render_diagnostics"]
@@ -3920,6 +4079,12 @@ mod tests {
         );
         assert_eq!(
             classify_launch_mode(&["--settings".into()]),
+            LaunchMode::Gui {
+                start_minimized: false
+            }
+        );
+        assert_eq!(
+            classify_launch_mode(&["--updated".into()]),
             LaunchMode::Gui {
                 start_minimized: false
             }

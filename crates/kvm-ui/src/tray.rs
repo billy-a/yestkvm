@@ -114,6 +114,8 @@ pub enum TrayAction {
     ToggleWindow,
     OpenSettings,
     OpenDiagnostics,
+    /// Shows the newer version, or looks for one.
+    Update,
     ShowOverlay,
     SetUnifiedAltTab(bool),
     SetClipboard(bool),
@@ -134,6 +136,7 @@ pub struct TrayHandle {
     auto_dpi_item: CheckMenuItem,
     cursor_lock_item: CheckMenuItem,
     p2p_item: CheckMenuItem,
+    update_item: MenuItem,
     quit_id: MenuId,
     last_status: std::cell::Cell<TrayStatus>,
     last_checks: std::cell::Cell<(bool, bool, bool, bool)>,
@@ -192,6 +195,7 @@ impl TrayHandle {
         let auto_dpi_item = CheckMenuItem::new("Auto DPI Mouse Scaling", true, false, None);
         let cursor_lock_item = CheckMenuItem::new("Lock Cursor to This PC", true, false, None);
         let p2p_item = CheckMenuItem::new("Direct Wi-Fi P2P Link", false, false, None);
+        let update_item = MenuItem::new("Check for Updates", true, None);
         let quit = MenuItem::new("Quit Yest KVM", true, None);
 
         let open_settings_id = open_settings.id().clone();
@@ -211,6 +215,7 @@ impl TrayHandle {
             &cursor_lock_item,
             &p2p_item,
             &PredefinedMenuItem::separator(),
+            &update_item,
             &quit,
         ])
         .map_err(|e| format!("append tray menu items: {e}"))?;
@@ -222,6 +227,8 @@ impl TrayHandle {
             .with_icon(icon)
             .build()
             .map_err(|e| format!("build system tray icon: {e}"))?;
+        #[cfg(target_os = "windows")]
+        crate::win32_overlay::watch_notice_clicks(tray.window_handle() as isize);
 
         Ok(Self {
             tray,
@@ -233,6 +240,7 @@ impl TrayHandle {
             auto_dpi_item,
             cursor_lock_item,
             p2p_item,
+            update_item,
             quit_id,
             last_status: std::cell::Cell::new(TrayStatus::Standby),
             last_checks: std::cell::Cell::new((false, true, false, false)),
@@ -276,6 +284,21 @@ impl TrayHandle {
         self.cursor_lock_item.set_checked(cursor_locked);
     }
 
+    /// Offers a newer version in the menu and, when `notify` is set, in a Windows notification.
+    pub fn offer_update(&self, version: &str, notify: bool) {
+        self.update_item.set_text(format!("Update to {version}..."));
+        #[cfg(target_os = "windows")]
+        if notify {
+            crate::win32_overlay::show_tray_notice(
+                self.tray.window_handle() as isize,
+                &format!("Yest KVM {version} is available"),
+                "Click here to update.",
+            );
+        }
+        #[cfg(not(target_os = "windows"))]
+        let _ = notify;
+    }
+
     /// Enables/disables and checks the Direct P2P menu item based on dual-PC hardware support.
     pub fn sync_p2p(&self, can_toggle: bool, checked: bool) {
         let next = (can_toggle, checked);
@@ -304,7 +327,15 @@ impl TrayHandle {
             }
         }
 
+        #[cfg(target_os = "windows")]
+        if crate::win32_overlay::take_notice_click() {
+            return Some(TrayAction::Update);
+        }
+
         while let Ok(event) = MenuEvent::receiver().try_recv() {
+            if event.id == *self.update_item.id() {
+                return Some(TrayAction::Update);
+            }
             if event.id == self.open_settings_id {
                 return Some(TrayAction::OpenSettings);
             }

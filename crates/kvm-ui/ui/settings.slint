@@ -589,6 +589,124 @@ component QualityChoice inherits Rectangle {
     }
 }
 
+// A newer version. "step" is empty until the user starts the update.
+export struct UpdateState {
+    version: string,
+    current: string,
+    page: string,
+    step: string,
+    percent: int,
+    error: string,
+}
+
+component UpdateStrip inherits Rectangle {
+    in property <UpdateState> update;
+    // Whether the installer put Yest KVM here, so that a newer one can replace it.
+    in property <bool> installs: true;
+    callback install();
+    callback open-page();
+    callback close();
+
+    min-height: 38px;
+    border-radius: 6px;
+    background: Theme.accent-subtle;
+    border-width: 1px;
+    border-color: Theme.accent-border;
+    clip: true;
+
+    if root.update.step == "downloading": Rectangle {
+        x: 0px;
+        y: parent.height - self.height;
+        height: 3px;
+        width: parent.width * root.update.percent / 100;
+        background: Theme.accent;
+    }
+
+    HorizontalLayout {
+        Rectangle {
+            width: 3px;
+            background: Theme.accent;
+        }
+
+        HorizontalLayout {
+            horizontal-stretch: 1;
+            padding-left: 11px;
+            padding-right: 6px;
+            spacing: 8px;
+
+            VerticalLayout {
+                horizontal-stretch: 1;
+                alignment: center;
+                padding-top: 7px;
+                padding-bottom: 7px;
+                spacing: 1px;
+                Text {
+                    text: root.update.step == "downloading"
+                        ? "Downloading Yest KVM " + root.update.version + ", " + root.update.percent + "%"
+                        : root.update.step == "installing"
+                        ? "Yest KVM closes now and opens again as " + root.update.version
+                        : "Yest KVM " + root.update.version + " is available. You have " + root.update.current + ".";
+                    color: Theme.ink-primary;
+                    font-size: 12px;
+                    font-weight: 600;
+                    overflow: elide;
+                }
+                if root.update.error != "": Text {
+                    text: "The update did not work: " + root.update.error;
+                    color: Theme.danger;
+                    font-size: 11px;
+                    wrap: word-wrap;
+                }
+            }
+
+            if root.update.step == "": WinButton {
+                y: (parent.height - self.height) / 2;
+                height: 26px;
+                label: "What's new";
+                variant: "ghost";
+                clicked => { root.open-page(); }
+            }
+
+            if root.update.step == "": WinButton {
+                y: (parent.height - self.height) / 2;
+                height: 26px;
+                label: !root.installs ? "Download" : (root.update.error != "" ? "Try again" : "Update and restart");
+                variant: "primary";
+                clicked => {
+                    if (root.installs) {
+                        root.install();
+                    } else {
+                        root.open-page();
+                    }
+                }
+            }
+
+            if root.update.step == "": Rectangle {
+                y: (parent.height - self.height) / 2;
+                width: 22px;
+                height: 22px;
+                border-radius: 4px;
+                background: close-area.has-hover ? Theme.bg-surface : transparent;
+                accessible-role: button;
+                accessible-label: "Close this message";
+                accessible-action-default => { root.close(); }
+
+                IconClose {
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    size: 11px;
+                    color: Theme.accent;
+                }
+
+                close-area := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.close(); }
+                }
+            }
+        }
+    }
+}
+
 component OptionRow inherits HorizontalLayout {
     in property <string> title;
     in property <string> detail;
@@ -813,6 +931,13 @@ export component SettingsWindow inherits Window {
     in-out property <bool> cursor-locked: false;
     in-out property <bool> run-as-admin: false;
     in property <bool> is-elevated: false;
+    in property <UpdateState> update;
+    in-out property <bool> update-hidden: false;
+    in property <bool> update-installs: true;
+    in property <bool> update-checking: false;
+    // How the last check by hand went, if it found nothing.
+    in property <string> update-result: "";
+    in-out property <bool> update-check: true;
     in-out property <int> mouse-sensitivity-pct: 100;
     in-out property <string> sensitivity-input-text: "100";
     in property <bool> p2p-local-supported: false;
@@ -860,6 +985,9 @@ export component SettingsWindow inherits Window {
     changed active-tab => {
         content-flick.content-y = 0px;
     }
+    public function scroll-to-top() {
+        content-flick.content-y = 0px;
+    }
     in-out property <string> device-filter: "";
 
     in property <bool> has-connected-peer: false;
@@ -904,6 +1032,11 @@ export component SettingsWindow inherits Window {
     callback set-mouse-scale-text(bool, string);
     callback toggle-cursor-locked(bool);
     callback toggle-run-as-admin(bool);
+    callback toggle-update-check(bool);
+    callback check-for-updates();
+    callback install-update();
+    callback open-page(string);
+    callback hide-update(/* version */ string);
     callback toggle-direct-p2p(bool);
     callback scan-direct-link();
     callback set-window-streaming(bool, bool, string);
@@ -1272,6 +1405,18 @@ export component SettingsWindow inherits Window {
                                 }
                             }
                         }
+                    }
+                }
+
+                // Stays while the update runs, also after the X.
+                if root.update.version != "" && (!root.update-hidden || root.update.step != ""): UpdateStrip {
+                    update: root.update;
+                    installs: root.update-installs;
+                    install => { root.install-update(); }
+                    open-page => { root.open-page(root.update.page); }
+                    close => {
+                        root.update-hidden = true;
+                        root.hide-update(root.update.version);
                     }
                 }
 
@@ -3391,6 +3536,43 @@ export component SettingsWindow inherits Window {
                                         driver: root.monitor-driver;
                                         clicked => { root.change-driver("monitor", false); }
                                     }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if root.active-tab == 2: VerticalLayout {
+                    spacing: 12px;
+
+                    SectionHeading { text: "UPDATES"; }
+
+                    Rectangle {
+                        border-radius: 6px;
+                        background: Theme.bg-surface;
+                        border-width: 1px;
+                        border-color: Theme.border-subtle;
+
+                        OptionRow {
+                            title: "Look for updates once a day";
+                            detail: root.update.version != ""
+                                ? "Yest KVM " + root.update.version + " is available"
+                                : root.update-result != ""
+                                ? root.update-result
+                                : "Asks GitHub which version is the latest. Nothing is installed until you say so";
+                            WinButton {
+                                y: (parent.height - self.height) / 2;
+                                label: root.update-checking ? "Checking..." : "Check now";
+                                variant: "secondary";
+                                disabled: root.update-checking || root.update.step != "";
+                                clicked => { root.check-for-updates(); }
+                            }
+                            WinToggle {
+                                y: (parent.height - self.height) / 2;
+                                checked: root.update-check;
+                                toggled => {
+                                    root.update-check = !root.update-check;
+                                    root.toggle-update-check(root.update-check);
                                 }
                             }
                         }

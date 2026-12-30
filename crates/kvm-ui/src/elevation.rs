@@ -2,7 +2,7 @@
 //! admin windows such as Task Manager (UIPI). When the option is on, Yest KVM restarts itself
 //! elevated through the standard administrator prompt.
 
-use std::path::PathBuf;
+use crate::prefs;
 use std::time::Duration;
 
 /// Added to the arguments of the elevated copy, so it never asks again in a loop.
@@ -11,34 +11,13 @@ pub const ELEVATED_ARG: &str = "--elevated";
 /// administrator while running.
 pub const AFTER_PID_PREFIX: &str = "--after-pid=";
 
-fn app_prefs_path() -> Option<PathBuf> {
-    std::env::var_os("LOCALAPPDATA")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(|dir| PathBuf::from(dir).join("yestkvm").join("app.json"))
-}
-
 /// Whether the user turned on "Run as administrator".
 pub fn run_as_admin_wanted() -> bool {
-    app_prefs_path()
-        .and_then(|path| std::fs::read_to_string(path).ok())
-        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
-        .and_then(|v| v.get("run_as_admin").and_then(serde_json::Value::as_bool))
-        .unwrap_or(false)
+    prefs::get("run_as_admin").is_some_and(|wanted| wanted == true)
 }
 
 pub fn set_run_as_admin_wanted(wanted: bool) -> Result<(), String> {
-    let path = app_prefs_path().ok_or("no folder for settings")?;
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
-    }
-    let mut prefs = std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
-        .filter(serde_json::Value::is_object)
-        .unwrap_or_else(|| serde_json::json!({}));
-    prefs["run_as_admin"] = serde_json::Value::Bool(wanted);
-    let text = serde_json::to_string_pretty(&prefs).map_err(|e| e.to_string())?;
-    std::fs::write(&path, text).map_err(|e| format!("write {}: {e}", path.display()))
+    prefs::set("run_as_admin", wanted)
 }
 
 /// Splits off `--elevated` and `--after-pid=` from the launch arguments.
