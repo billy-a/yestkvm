@@ -87,28 +87,36 @@ jobs:
           Copy-Item target/release/yestkvm.exe, LICENSE, PRIVACY.md, README.md dist/stage/
           Compress-Archive -Path dist/stage/* -DestinationPath "dist/yestkvm-$env:RELEASE_VERSION-windows-x86_64.zip" -Force
 
-      - name: Build per-user MSI installer
+      # Inno Setup 6 is part of the runner image.
+      - name: Build the installer
         shell: pwsh
         run: |
-          dotnet tool install --global wix --version 4.0.6
-          $env:PATH = "$env:USERPROFILE\.dotnet\tools;$env:PATH"
-          # MSI versions are numeric only, so drop a suffix such as -beta.1.
-          wix build packaging/wix/yestkvm.wxs `
-            -arch x64 `
-            -d Version=$($env:RELEASE_VERSION.Split("-")[0]) `
-            -d BinDir=target\release `
-            -d RootDir=. `
-            -o "dist/yestkvm-$env:RELEASE_VERSION-windows-x86_64.msi"
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /Q "/DVersion=$env:RELEASE_VERSION" packaging\inno\yestkvm.iss
+          if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed: $LASTEXITCODE" }
 
-      - name: Install and uninstall the MSI
+      - name: Install it over 1.0.1 and uninstall it
         shell: pwsh
         run: |
-          $msi = (Resolve-Path "dist/yestkvm-$env:RELEASE_VERSION-windows-x86_64.msi").Path
-          $exe = "$env:LOCALAPPDATA\Programs\yestkvm\yestkvm.exe"
-          $p = Start-Process msiexec -ArgumentList "/i `"$msi`" /qn" -Wait -PassThru
-          if ($p.ExitCode -ne 0 -or -not (Test-Path $exe)) { throw "install failed: $($p.ExitCode)" }
+          function Invoke-Setup($program, $arguments) {
+            $p = Start-Process $program -ArgumentList $arguments -Wait -PassThru
+            if ($p.ExitCode -ne 0) { throw "$program $arguments failed: $($p.ExitCode)" }
+          }
+          $folder = "$env:LOCALAPPDATA\Programs\yestkvm"
+          $silent = "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART"
+          $msi = "$env:RUNNER_TEMP\old.msi"
+          Invoke-WebRequest https://github.com/billy-a/yestkvm/releases/download/v1.0.1/yestkvm-1.0.1-windows-x86_64.msi -OutFile $msi
+          if ((Get-FileHash $msi).Hash -ne "AEB25496C779472CAF8A8D9A98BE2CBFC3C8E1979D157FD5D05FCAABCA484582") { throw "not the MSI of 1.0.1" }
+          Invoke-Setup msiexec "/i `"$msi`" /qn"
+
+          Invoke-Setup (Resolve-Path "dist/yestkvm-$env:RELEASE_VERSION-windows-x86_64-setup.exe").Path $silent
+          $printed = (& "$folder\yestkvm.exe" --version | Out-String).Trim()
+          if ($printed -notmatch [regex]::Escape($env:RELEASE_VERSION)) { throw "installed '$printed'" }
+          # The MSI is gone, so removing it again finds nothing.
           $p = Start-Process msiexec -ArgumentList "/x `"$msi`" /qn" -Wait -PassThru
-          if ($p.ExitCode -ne 0 -or (Test-Path $exe)) { throw "uninstall failed: $($p.ExitCode)" }
+          if ($p.ExitCode -ne 1605) { throw "the MSI of 1.0.1 is still installed: $($p.ExitCode)" }
+
+          Invoke-Setup "$folder\unins000.exe" $silent
+          if (Test-Path "$folder\yestkvm.exe") { throw "still there after uninstalling" }
 
       - name: Upload Windows artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -117,7 +125,7 @@ jobs:
           if-no-files-found: error
           path: |
             dist/*.zip
-            dist/*.msi
+            dist/*-setup.exe
 
   macos:
     name: Build macOS ARM64 Release (developer preview)

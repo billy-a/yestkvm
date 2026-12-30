@@ -1,6 +1,6 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.28.0.schema.json
 PackageIdentifier: billy-a.YestKVM
-PackageVersion: 1.0.1
+PackageVersion: 1.1.0
 PackageLocale: en-US
 Publisher: Yest KVM contributors
 PublisherUrl: https://github.com/billy-a/yestkvm
@@ -21,6 +21,6 @@ Tags:
   - kvm
   - mouse
   - software-kvm
-ReleaseNotesUrl: https://github.com/billy-a/yestkvm/releases/tag/v1.0.1
+ReleaseNotesUrl: https://github.com/billy-a/yestkvm/releases/tag/v1.1.0
 ManifestType: defaultLocale
 ManifestVersion: 1.28.0

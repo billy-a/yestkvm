@@ -16,10 +16,13 @@
   #define Name "Yest KVM Test"
   #define Id "yestkvm-test"
   #define Folder "yestkvm-test"
+  #define MsiCode "{8B7F4A21-3C90-4E52-91D6-7F2A8C4E1B99}"
 #else
   #define Name "Yest KVM"
   #define Id "{{44ED82D9-961A-4EF1-AD76-C2F6F73B12C5}"
   #define Folder "yestkvm"
+  ; Yest KVM 1.0 came as an MSI.
+  #define MsiCode "{8B7F4A21-3C90-4E52-91D6-7F2A8C4E1B03}"
 #endif
 #define Numbers Pos("-", Version) > 0 ? Copy(Version, 1, Pos("-", Version) - 1) : Version
 #define Site "https://github.com/billy-a/yestkvm"
@@ -89,6 +92,8 @@ Name: "{userdesktop}\{#Name}"; Filename: "{app}\yestkvm.exe"; Tasks: desktopicon
 [Run]
 Filename: "{app}\yestkvm.exe"; Description: "Open {#Name}"; Flags: nowait postinstall skipifsilent
 Filename: "{app}\yestkvm.exe"; Parameters: "--updated"; Flags: nowait; Check: IsUpdate
+; WinGet installs without any window. Open it again next to the clock if it was open.
+Filename: "{app}\yestkvm.exe"; Parameters: "--tray"; Flags: nowait skipifnotsilent; Check: WasOpen and not IsUpdate
 
 [UninstallDelete]
 Type: filesandordirs; Name: "{localappdata}\yestkvm\updates"
@@ -99,11 +104,10 @@ const
   RunningMutex = '{#Folder}-running';
   QuitEvent = '{#Folder}-quit';
   EVENT_MODIFY_STATE = 2;
-  { Yest KVM 1.0 came as an MSI. }
-  MsiUpgradeCode = '{8B7F4A21-3C90-4E52-91D6-7F2A8C4E1B03}';
+  MsiUpgradeCode = '{#MsiCode}';
 
 var
-  Finished: Boolean;
+  Finished, AskedToQuit: Boolean;
 
 function OpenEvent(Access: DWORD; Inherit: BOOL; Name: String): THandle;
   external 'OpenEventW@kernel32.dll stdcall';
@@ -120,6 +124,11 @@ begin
   Result := ExpandConstant('{param:update|0}') = '1';
 end;
 
+function WasOpen: Boolean;
+begin
+  Result := AskedToQuit;
+end;
+
 { Whether Yest KVM is closed, after asking it to quit if it is open. }
 function QuitApp: Boolean;
 var
@@ -133,6 +142,7 @@ begin
     end;
     Event := OpenEvent(EVENT_MODIFY_STATE, False, QuitEvent);
     if Event <> 0 then begin
+      AskedToQuit := True;
       SetEvent(Event);
       CloseHandle(Event);
     end;

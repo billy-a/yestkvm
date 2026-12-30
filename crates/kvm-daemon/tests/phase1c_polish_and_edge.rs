@@ -900,12 +900,13 @@ fn release_packaging_manifests_are_valid_and_pre_signpath_safe() {
     assert_eq!(bins.len(), 1);
     assert!(bins.iter().any(|v| v == "yestkvm.exe"));
 
-    let wix = std::fs::read_to_string(root.join("packaging/wix/yestkvm.wxs")).unwrap();
-    assert!(wix.contains("yestkvm.exe"));
-    assert!(wix.contains("Scope=\"perUser\""));
-    assert!(!wix.contains("ServiceInstall"));
-    assert!(!wix.contains("NT AUTHORITY\\SYSTEM"));
-    assert!(!wix.contains("uiAccess=\"true\""));
+    let inno = std::fs::read_to_string(root.join("packaging/inno/yestkvm.iss")).unwrap();
+    assert!(inno.contains("PrivilegesRequired=lowest"));
+    let id = "{44ED82D9-961A-4EF1-AD76-C2F6F73B12C5}";
+    assert!(inno.contains(&format!("\"{{{id}\"")));
+    let winget = root.join("packaging/winget/billy-a.YestKVM.installer.yaml");
+    let winget = std::fs::read_to_string(winget).unwrap();
+    assert!(winget.contains(&format!("ProductCode: \"{id}_is1\"")));
 
     let info_plist = std::fs::read_to_string(root.join("packaging/macos/Info.plist")).unwrap();
     assert!(info_plist.contains("<string>yestkvm</string>"));

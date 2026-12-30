@@ -4,9 +4,7 @@
 *.pdb
 
 # Windows installers & signing artifacts
-*.msi
-*.wixobj
-*.wixpdb
+/dist
 SHA256SUMS.txt
 
 # OS & editor files

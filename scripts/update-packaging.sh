@@ -6,10 +6,10 @@ ver="$1"
 cd "$(dirname "$0")/.."
 sums="$(gh release download "v$ver" -R billy-a/yestkvm -p SHA256SUMS.txt -O -)"
 hash_of() {
-  awk -v name="yestkvm-$ver-windows-x86_64.$1" '$2 == name { print $1 }' <<< "$sums" | grep -E '^[0-9a-f]{64}$'
+  awk -v name="yestkvm-$ver-windows-x86_64$1" '$2 == name { print $1 }' <<< "$sums" | grep -E '^[0-9a-f]{64}$'
 }
-zip="$(hash_of zip)"
-msi="$(hash_of msi)"
+zip="$(hash_of .zip)"
+setup="$(hash_of -setup.exe)"
 date="$(gh release view "v$ver" -R billy-a/yestkvm --json publishedAt -q '.publishedAt[:10]')"
 
 sed -i -E \
@@ -19,8 +19,8 @@ sed -i -E \
   packaging/scoop/yestkvm.json
 sed -i -E \
   -e "s/^(PackageVersion: ).*/\1$ver/" \
-  -e "s#download/v[^/]*/yestkvm-.*\.msi#download/v$ver/yestkvm-$ver-windows-x86_64.msi#" \
-  -e "s/^( *InstallerSha256: ).*/\1${msi^^}/" \
+  -e "s#download/v[^/]*/yestkvm-.*\.exe#download/v$ver/yestkvm-$ver-windows-x86_64-setup.exe#" \
+  -e "s/^( *InstallerSha256: ).*/\1${setup^^}/" \
   -e "s/^(ReleaseDate: ).*/\1$date/" \
   -e "s#releases/tag/v.*#releases/tag/v$ver#" \
   packaging/winget/*.yaml
