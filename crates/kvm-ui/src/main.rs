@@ -790,8 +790,7 @@ fn apply_setup_snapshot(
         snap.dpi_scaling_enabled,
         snap.cursor_locked,
     );
-    let can_p2p =
-        has_peer && snap.p2p_local_supported && snap.p2p_remote_supported && !snap.p2p_connecting;
+    let can_p2p = has_peer && snap.p2p_local_supported && snap.p2p_remote_supported;
     let p2p_checked = snap.p2p_active || snap.p2p_enabled;
     cache.desired_p2p = (can_p2p, p2p_checked);
 
@@ -1618,6 +1617,14 @@ async fn send_ipc_command(
             }
         }
         UiCommand::SetDirectP2p(enabled) => {
+            if enabled {
+                // One PC that lets the other one in is enough, so go on without it too.
+                match tokio::task::spawn_blocking(kvm_drivers::allow_direct_link).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => tracing::warn!(err, "firewall rule for direct Wi-Fi"),
+                    Err(err) => tracing::warn!(%err, "firewall rule for direct Wi-Fi"),
+                }
+            }
             if let Ok(mut client) = IpcClient::connect(DEFAULT_IPC_ENDPOINT).await {
                 match client.request(&IpcRequest::SetDirectP2p { enabled }).await {
                     Ok(IpcResponse::Config(cfg)) => {
@@ -1636,9 +1643,9 @@ async fn send_ipc_command(
                                 s.set_banner_is_error(false);
                                 s.set_banner_message(
                                     if enabled {
-                                        "Connecting over Wi-Fi Direct..."
+                                        "Connecting over direct Wi-Fi..."
                                     } else {
-                                        "Switching back to LAN..."
+                                        "Direct Wi-Fi is off."
                                     }
                                     .into(),
                                 );
@@ -3729,6 +3736,14 @@ mod tests {
         write_window_png(&window, 980, 2200, "settings-wide");
         ui.set_run_as_admin(true);
         ui.set_start_with_windows(true);
+        ui.set_has_connected_peer(true);
+        ui.set_p2p_local_supported(true);
+        ui.set_p2p_remote_supported(true);
+        ui.set_p2p_connecting(true);
+        ui.set_p2p_enabled(true);
+        ui.set_p2p_status_text(
+            "Try 1 of 3. The connection you have stays until the new one works.".into(),
+        );
         write_window_png(&window, 740, 2200, "settings-narrow");
     }
 

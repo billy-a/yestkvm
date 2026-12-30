@@ -3,6 +3,7 @@ use kvm_core::{
     StreamInputEvent, StreamSpawnMode, StreamTarget, WakeAdapter, WindowId, WindowInfo,
 };
 use serde::{Deserialize, Serialize};
+use std::net::{Ipv4Addr, SocketAddrV4};
 use thiserror::Error;
 
 /// Wire protocol version exchanged in the 2-byte TCP handshake preamble.
@@ -366,6 +367,62 @@ pub enum ControlMessage {
     VideoCodecs {
         hevc: bool,
     },
+    /// Setting up a direct Wi-Fi link: the PC where it was turned on tells the other one what to do.
+    DirectLinkStep {
+        id: u64,
+        step: LinkStep,
+    },
+    /// Answer to the `DirectLinkStep` with the same `id`.
+    DirectLinkResult {
+        id: u64,
+        answer: LinkAnswer,
+    },
+}
+
+/// What one PC does for a direct Wi-Fi link.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum LinkStep {
+    /// Tell about the Wi-Fi here. Always the first step.
+    Look,
+    /// Open a Wi-Fi network of its own, next to the one it is on.
+    OpenNetwork { name: String, password: String },
+    /// Join that network. Refused by a PC whose Wi-Fi is in use.
+    JoinNetwork { name: String, password: String },
+    /// Be found by a Wi-Fi Direct search.
+    BeFound { pin: String },
+    /// Search for the PC with this name and pair with it over Wi-Fi Direct.
+    Find { device_name: String, pin: String },
+    /// Try whether the other PC can be reached over the new link.
+    Reach { from: Ipv4Addr, to: SocketAddrV4 },
+    /// It works: leave the network and go on over the link.
+    Switch {
+        own: Ipv4Addr,
+        peer: SocketAddrV4,
+        /// Whether this PC connects, because the firewall of the other one may not let it in.
+        dial: bool,
+    },
+    /// Close what the steps before opened. `finished` when nothing more will be tried.
+    Stop { finished: bool },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum LinkAnswer {
+    Done,
+    Wifi {
+        /// Not connected to a network, so it can join another one.
+        free: bool,
+        /// The name a Wi-Fi Direct search shows.
+        device_name: String,
+        /// Where this PC listens.
+        port: u16,
+    },
+    Linked {
+        own: Ipv4Addr,
+        peer: Ipv4Addr,
+    },
+    Failed(String),
+    /// The user there turned it off.
+    Cancelled,
 }
 
 impl ControlMessage {
@@ -389,6 +446,8 @@ impl ControlMessage {
             | Self::DirectLinkOffer { .. }
             | Self::DirectLinkAnswer { .. }
             | Self::DirectLinkTeardown
+            | Self::DirectLinkStep { .. }
+            | Self::DirectLinkResult { .. }
             | Self::WindowStreamStop { .. }
             | Self::WindowStreamKeyframeReq { .. }
             | Self::WindowStreamInput { .. }

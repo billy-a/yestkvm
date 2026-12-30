@@ -17,6 +17,9 @@ use windows::Win32::System::Variant::VARIANT;
 use windows::core::{BSTR, Interface, Result};
 
 const RULE_NAME: &str = "Yest KVM";
+const DIRECT_RULE_NAME: &str = "Yest KVM (direct Wi-Fi)";
+/// The addresses Windows gives out on a network it opens itself.
+const DIRECT_NETWORK: &str = "192.168.137.0/24";
 /// Networks the user trusts. A public one is never opened.
 const TRUSTED: i32 = NET_FW_PROFILE2_PRIVATE.0 | NET_FW_PROFILE2_DOMAIN.0;
 const PROFILES: [NET_FW_PROFILE_TYPE2; 3] = [
@@ -65,8 +68,19 @@ fn policy() -> Result<INetFwPolicy2> {
     unsafe { CoCreateInstance(&NetFwPolicy2, None, CLSCTX_INPROC_SERVER) }
 }
 
-/// Enabled rules for incoming connections to `exe`.
+/// Enabled rules for incoming connections to `exe`, without the one for direct links.
 fn rules_for(policy: &INetFwPolicy2, exe: &Path) -> Result<Vec<INetFwRule>> {
+    let mut rules = all_rules_for(policy, exe)?;
+    rules.retain(|rule| !is_direct_rule(rule));
+    Ok(rules)
+}
+
+fn is_direct_rule(rule: &INetFwRule) -> bool {
+    // SAFETY: Plain property read.
+    unsafe { rule.Name() }.is_ok_and(|name| name == DIRECT_RULE_NAME)
+}
+
+fn all_rules_for(policy: &INetFwPolicy2, exe: &Path) -> Result<Vec<INetFwRule>> {
     let exe = exe.to_string_lossy();
     let mut found = Vec::new();
     // SAFETY: Reads the rules through the enumerator the policy gives out.
@@ -129,6 +143,89 @@ fn guards(policy: &INetFwPolicy2, profile: NET_FW_PROFILE_TYPE2) -> Result<bool>
     unsafe {
         Ok(policy.get_FirewallEnabled(profile)?.as_bool()
             && policy.get_DefaultInboundAction(profile)? == NET_FW_ACTION_BLOCK)
+    }
+}
+
+/// Whether Windows Firewall keeps the other PC of a direct Wi-Fi link out. Windows calls the
+/// network of the link public.
+pub fn blocks_direct_link() -> Result<bool> {
+    let _com = Com::enter();
+    let exe = std::env::current_exe()?;
+    let policy = policy()?;
+    if !guards(&policy, NET_FW_PROFILE2_PUBLIC)? {
+        return Ok(false);
+    }
+    let mut rules = Vec::new();
+    // SAFETY: Plain property reads.
+    unsafe {
+        for rule in all_rules_for(&policy, &exe)? {
+            rules.push(Rule {
+                allows: rule.Action()? == NET_FW_ACTION_ALLOW,
+                profiles: rule.Profiles()?,
+            });
+        }
+    }
+    Ok(is_blocked(&rules, NET_FW_PROFILE2_PUBLIC.0))
+}
+
+/// Lets the other PC of a direct Wi-Fi link reach this program. Asks for administrator rights.
+pub fn allow_direct_link() -> std::result::Result<(), String> {
+    let code = crate::elevated::run("drivers elevated firewall-direct")?;
+    crate::elevated::read_exit_code(code).map(|_| ())
+}
+
+/// The half of [`allow_direct_link`] that runs as administrator. Other public networks stay
+/// blocked: Windows blocks what no rule allows, and the new rule is for one network only.
+pub fn allow_direct_link_elevated() -> Result<bool> {
+    let _com = Com::enter();
+    let exe = std::env::current_exe()?;
+    let policy = policy()?;
+    if !guards(&policy, NET_FW_PROFILE2_PUBLIC)? {
+        return Ok(false);
+    }
+    let mut there = false;
+    // SAFETY: Changes rules of this program only.
+    unsafe {
+        for rule in all_rules_for(&policy, &exe)? {
+            if is_direct_rule(&rule) {
+                there = true;
+            } else if rule.Action()? == NET_FW_ACTION_BLOCK {
+                // It would win against the new rule.
+                match rule.Profiles()? & (TRUSTED | NET_FW_PROFILE2_PUBLIC.0) {
+                    public if public == NET_FW_PROFILE2_PUBLIC.0 => {
+                        rule.SetEnabled(false.into())?;
+                    }
+                    profiles if profiles & NET_FW_PROFILE2_PUBLIC.0 != 0 => {
+                        rule.SetProfiles(profiles & !NET_FW_PROFILE2_PUBLIC.0)?;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if !there {
+            let rule = direct_rule(&exe)?;
+            policy.Rules()?.Add(&rule)?;
+        }
+    }
+    Ok(false)
+}
+
+fn direct_rule(exe: &Path) -> Result<INetFwRule> {
+    // SAFETY: Fills in a new rule, which does nothing until it is added.
+    unsafe {
+        let rule: INetFwRule = CoCreateInstance(&NetFwRule, None, CLSCTX_INPROC_SERVER)?;
+        rule.SetName(&BSTR::from(DIRECT_RULE_NAME))?;
+        rule.SetDescription(&BSTR::from(
+            "Lets the other PC connect to Yest KVM over a direct Wi-Fi link between the two.",
+        ))?;
+        rule.SetApplicationName(&BSTR::from(exe.to_string_lossy().as_ref()))?;
+        rule.SetDirection(NET_FW_RULE_DIR_IN)?;
+        rule.SetAction(NET_FW_ACTION_ALLOW)?;
+        rule.SetLocalAddresses(&BSTR::from(DIRECT_NETWORK))?;
+        rule.SetRemoteAddresses(&BSTR::from(DIRECT_NETWORK))?;
+        rule.SetProfiles(TRUSTED | NET_FW_PROFILE2_PUBLIC.0)?;
+        rule.SetEnabled(true.into())?;
+        Ok(rule)
     }
 }
 
@@ -203,6 +300,21 @@ mod tests {
         assert!(!is_blocked(&[], 0), "no firewall");
     }
 
+    #[test]
+    fn the_rule_for_direct_links_is_for_that_network_only() {
+        let _com = Com::enter();
+        let rule = direct_rule("C:\\Apps\\yestkvm.exe".as_ref()).unwrap();
+        // SAFETY: Plain property reads.
+        unsafe {
+            for network in [rule.LocalAddresses(), rule.RemoteAddresses()] {
+                let network = String::from_utf16_lossy(&network.unwrap());
+                assert!(network.starts_with("192.168.137.0/"), "{network}");
+            }
+            assert_eq!(rule.Action().unwrap(), NET_FW_ACTION_ALLOW);
+        }
+        assert!(is_direct_rule(&rule));
+    }
+
     /// `cargo test -p kvm-drivers -- --ignored --nocapture lists_the_rules`
     #[test]
     #[ignore = "reads the firewall of this PC; set EXE to the program to look for"]
@@ -223,5 +335,6 @@ mod tests {
         }
         println!("{} rules in {:?}", rules.len(), start.elapsed());
         println!("this test is blocked: {:?}", blocks_us(false));
+        println!("on a direct link: {:?}", blocks_direct_link());
     }
 }

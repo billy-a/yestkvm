@@ -2081,6 +2081,8 @@ impl SessionCoordinator {
             | ControlMessage::DirectLinkOffer { .. }
             | ControlMessage::DirectLinkAnswer { .. }
             | ControlMessage::DirectLinkTeardown
+            | ControlMessage::DirectLinkStep { .. }
+            | ControlMessage::DirectLinkResult { .. }
             | ControlMessage::WakeAdapters { .. }
             | ControlMessage::SessionEnd) => {
                 self.ended_by_peer |= msg == ControlMessage::SessionEnd;

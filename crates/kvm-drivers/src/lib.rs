@@ -164,8 +164,24 @@ pub fn allow_through_firewall() -> Result<(), String> {
     }
 }
 
-/// The part of [`Driver::install`], [`Driver::uninstall`] and [`allow_through_firewall`] that needs
-/// administrator rights.
+/// Makes sure Windows Firewall lets in the other PC of a direct Wi-Fi link. Asks for administrator
+/// rights when a rule is missing, and waits for the answer.
+pub fn allow_direct_link() -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        if firewall::blocks_direct_link().map_err(|e| e.message())? {
+            firewall::allow_direct_link()?;
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Err("Only Windows is supported.".into())
+    }
+}
+
+/// The part of [`Driver::install`], [`Driver::uninstall`], [`allow_through_firewall`] and
+/// [`allow_direct_link`] that needs administrator rights.
 /// Returns the exit code of the process it runs in.
 pub fn run_elevated_part(args: &[String]) -> i32 {
     #[cfg(target_os = "windows")]
@@ -177,6 +193,7 @@ pub fn run_elevated_part(args: &[String]) -> i32 {
             ["uninstall", "microphone"] => microphone::uninstall_elevated(),
             ["uninstall", "gamepad"] => gamepad::uninstall_elevated(),
             ["firewall"] => firewall::allow_us_elevated(),
+            ["firewall-direct"] => firewall::allow_direct_link_elevated(),
             _ => return 2,
         };
         elevated::exit_code(result)

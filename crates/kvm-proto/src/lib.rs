@@ -13,8 +13,8 @@ pub use hybrid::{
 pub use icon_cache::IconCache;
 pub use messages::{
     ControlMessage, ControlPriority, FastDatagram, FocusOutcome, HANDSHAKE_MODE_IK_PINNED,
-    HANDSHAKE_MODE_VIDEO_STREAM, HANDSHAKE_MODE_XX_PAIRING, NOISE_PATTERN_PAIRING,
-    NOISE_PATTERN_SESSION, PROTOCOL_VERSION, ProtoError, ReplayGuard,
+    HANDSHAKE_MODE_VIDEO_STREAM, HANDSHAKE_MODE_XX_PAIRING, LinkAnswer, LinkStep,
+    NOISE_PATTERN_PAIRING, NOISE_PATTERN_SESSION, PROTOCOL_VERSION, ProtoError, ReplayGuard,
 };
 pub use pairing::{Decision, PairingCode, PairingPolicy};
 pub use transport::{TransportError, TransportSession};

@@ -28,7 +28,8 @@ What Yest KVM 1.0 can't do, or only does under conditions. [Feature status](FEAT
 - Networks that keep devices apart, such as guest Wi-Fi, block it. On a network that Windows calls Public, the firewall usually blocks it too.
 - PCs in different subnets don't find each other by themselves. Type the IP address.
 - Over Wi-Fi the cursor can stutter when the network is busy. A cable is better.
-- Direct Wi-Fi needs an adapter that supports Wi-Fi Direct on both PCs.
+- Direct Wi-Fi needs an adapter that supports Wi-Fi Direct on both PCs, and Mobile hotspot has to be off. It works best when the Wi-Fi of one PC is not connected to a network, for example because that PC is on a cable. When both are on Wi-Fi, the PCs have to find each other with a Wi-Fi Direct search, which some cards can't do.
+- While direct Wi-Fi is on, the card that is also on your own network does two jobs, so the internet of that PC can get slower. It doesn't make a connection over a good cable faster.
 
 ## Mouse, keyboard and screens
 

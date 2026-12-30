@@ -2763,7 +2763,7 @@ export component SettingsWindow inherits Window {
                                     horizontal-stretch: 1;
                                     spacing: 1px;
                                     Text {
-                                        text: root.p2p-active ? "Direct Wi-Fi P2P active" : (root.p2p-connecting ? "Connecting over Wi-Fi Direct..." : "Adapter & link status");
+                                        text: root.p2p-active ? "Direct Wi-Fi P2P active" : (root.p2p-connecting ? "Connecting over direct Wi-Fi..." : "Adapter & link status");
                                         color: Theme.ink-primary;
                                         font-size: 13px;
                                         font-weight: 500;
@@ -2808,7 +2808,7 @@ export component SettingsWindow inherits Window {
                                         font-weight: 500;
                                     }
                                     Text {
-                                        text: "Connects both PCs directly over Wi-Fi without dropping your current internet Wi-Fi";
+                                        text: "Connects both PCs without the router in between. Works best when one of them is on a network cable.";
                                         color: Theme.ink-secondary;
                                         font-size: 11px;
                                         overflow: elide;
@@ -2817,7 +2817,7 @@ export component SettingsWindow inherits Window {
 
                                 WinToggle {
                                     y: (parent.height - self.height) / 2;
-                                    enabled: root.has-connected-peer && root.p2p-local-supported && root.p2p-remote-supported && !root.p2p-connecting;
+                                    enabled: root.has-connected-peer && root.p2p-local-supported && root.p2p-remote-supported;
                                     checked: root.p2p-active || root.p2p-enabled;
                                     toggled => {
                                         root.p2p-enabled = !root.p2p-enabled;

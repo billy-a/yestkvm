@@ -16,7 +16,13 @@ Release notes are taken from the section that matches the tag, so add one before
   end. The old one disappeared without a word. It replaces 1.0 and asks a running Yest KVM to quit by itself. From now
   on the file is a `setup.exe` instead of an `.msi`.
 
+- Direct Wi-Fi has a new way to connect. The PC whose Wi-Fi is not in use, for example because it is on a cable, joins
+  a network that the other one opens for the two of them. Nothing has to be found by a search any more. When both are
+  on Wi-Fi it still searches, longer than before and in both directions. It needs this version on both PCs.
+
 ### Fixed
+- Direct Wi-Fi leaves your connection alone until the new one has proven to work, says what it is trying and what went
+  wrong, and can be cancelled on both PCs. When Windows Firewall would block it, it asks to open that network only.
 - The mouse no longer stops for up to three seconds when the first window goes to the other PC on a laptop with two
   graphics cards. Yest KVM wakes the second card before Windows turns on the virtual monitor.
 - Opening Yest KVM while it is already open shows its window, without a second icon and without asking for

@@ -234,7 +234,12 @@ impl HybridListener {
         stream.set_nodelay(true)?;
         configure_low_latency_tcp_stream(&stream);
         let mut preamble = [0u8; 2];
-        in_time(async { Ok(stream.read_exact(&mut preamble).await?) }).await?;
+        let read = in_time(async { Ok(stream.read_exact(&mut preamble).await) }).await?;
+        // The other PC only wanted to know whether it gets through.
+        if matches!(&read, Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof) {
+            return Ok(None);
+        }
+        read?;
         if preamble[0] != PROTOCOL_VERSION {
             return Err(TransportError::Encryption(format!(
                 "unsupported protocol version {}",
