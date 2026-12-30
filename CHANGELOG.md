@@ -2,6 +2,12 @@
 
 Release notes are taken from the section that matches the tag, so add one before tagging.
 
+## [Unreleased]
+
+### Fixed
+- When its port is still in use at the start, for example by a copy that is just closing, Yest KVM opens it as soon as
+  it is free. Before, no PC could connect until the next start.
+
 ## [1.0.0]
 
 The first stable version. Use 1.0.0 on all PCs. A beta that is already paired still connects, but pairing needs 1.0.0

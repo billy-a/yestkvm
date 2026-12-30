@@ -2983,8 +2983,12 @@ impl App {
         .await
     }
 
-    /// Accepts and makes connections until the app ends, with one session per PC.
-    async fn serve_peers(self: &Arc<Self>) {
+    /// Opens the port for the other PCs, or waits until it is free: a copy of Yest KVM that was
+    /// just closed can still have it. `None` when the app ends first.
+    async fn listen(&self) -> Option<HybridListener> {
+        const CLOSING: Duration = Duration::from_secs(3);
+        let start = Instant::now();
+        let mut told = false;
         // From outside, a test would make Windows ask about its firewall.
         let ip = if cfg!(test) {
             Ipv4Addr::LOCALHOST
@@ -2992,32 +2996,47 @@ impl App {
             Ipv4Addr::UNSPECIFIED
         };
         let any = |port| SocketAddr::new(IpAddr::V4(ip), port);
-        let listener = match HybridListener::bind(
-            any(self.args.listen_port),
-            any(self.args.udp_port),
-            self.keypair.clone(),
-            &self.args.display_name,
-            self.config,
-        )
-        .await
-        {
-            Ok(l) => Arc::new(l),
-            Err(err) => {
-                tracing::error!(%err, port = self.args.listen_port, "failed to bind HybridListener");
-                {
+        while !self.stopping() {
+            let bound = HybridListener::bind(
+                any(self.args.listen_port),
+                any(self.args.udp_port),
+                self.keypair.clone(),
+                &self.args.display_name,
+                self.config,
+            )
+            .await;
+            match bound {
+                Ok(listener) => {
+                    if told {
+                        self.lock().last_error = None;
+                    }
+                    return Some(listener);
+                }
+                Err(err) if !told && start.elapsed() >= CLOSING => {
+                    let port = self.args.listen_port;
+                    tracing::error!(%err, port, "can't listen, trying again until it works");
                     let mut guard = self.lock();
                     guard.last_error = Some(format!(
-                        "Failed to bind TCP {} / UDP {}: {err}",
-                        self.args.listen_port, self.args.udp_port
+                        "Port {port} is used by another program, so no PC can connect. Yest KVM \
+                         may be open twice."
                     ));
-                    guard.connection_status =
-                        "Port is busy. Another copy of Yest KVM may already be running.".into();
+                    guard.connection_status = format!("Waiting for port {port}.");
+                    told = true;
                 }
-                if !self.stopping() {
-                    self.shutdown.notified().await;
-                }
-                return;
+                Err(_) => {}
             }
+            tokio::select! {
+                () = self.shutdown.notified() => {}
+                () = tokio::time::sleep(Duration::from_millis(250)) => {}
+            }
+        }
+        None
+    }
+
+    /// Accepts and makes connections until the app ends, with one session per PC.
+    async fn serve_peers(self: &Arc<Self>) {
+        let Some(listener) = self.listen().await.map(Arc::new) else {
+            return;
         };
 
         let (standby_tx, mut standby_rx) = mpsc::channel::<StandbyCommand>(16);
@@ -7577,6 +7596,33 @@ mod tests {
         };
         a.until(|a| a.peers() == ["B", "C"]).await;
         for pc in [a, b, c] {
+            pc.stop().await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_busy_port_is_used_as_soon_as_it_is_free() {
+        let a = TestPc::start("A").await;
+        a.app.shutdown_flag.store(true, Ordering::Release);
+        let b = TestPc::start("B").await;
+        a.runs.await.unwrap();
+        a.app.shutdown_flag.store(false, Ordering::Release);
+        a.app.lock().standby_tx = None;
+
+        let other_program = std::net::TcpListener::bind(a.addr).unwrap();
+        let serving = Arc::clone(&a.app);
+        let a = TestPc {
+            app: a.app,
+            addr: a.addr,
+            runs: tokio::spawn(async move { serving.serve_peers().await }),
+        };
+        a.until(|a| a.app.lock().last_error.is_some()).await;
+        drop(other_program);
+        a.until(|a| a.app.lock().standby_tx.is_some()).await;
+        assert_eq!(a.app.lock().last_error, None);
+        b.connect(&a).await;
+        b.until(|b| b.peers() == ["A"]).await;
+        for pc in [a, b] {
             pc.stop().await;
         }
     }
