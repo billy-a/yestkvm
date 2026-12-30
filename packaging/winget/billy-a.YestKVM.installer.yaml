@@ -12,6 +12,6 @@ ProductCode: "{44ED82D9-961A-4EF1-AD76-C2F6F73B12C5}_is1"
 Installers:
   - Architecture: x64
     InstallerUrl: https://github.com/billy-a/yestkvm/releases/download/v1.1.0/yestkvm-1.1.0-windows-x86_64-setup.exe
-    InstallerSha256: 0000000000000000000000000000000000000000000000000000000000000000
+    InstallerSha256: 1BC59C56C059C35820CF3F2D47F97BB1EAE15871B4568FACEC07D32A33FAA598
 ManifestType: installer
 ManifestVersion: 1.28.0

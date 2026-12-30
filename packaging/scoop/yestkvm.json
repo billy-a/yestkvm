@@ -1,12 +1,12 @@
 {
-  "version": "1.0.1",
+  "version": "1.1.0",
   "description": "One mouse and keyboard for the Windows PCs on your desk",
   "homepage": "https://github.com/billy-a/yestkvm",
   "license": "GPL-3.0-or-later",
   "architecture": {
     "64bit": {
-      "url": "https://github.com/billy-a/yestkvm/releases/download/v1.0.1/yestkvm-1.0.1-windows-x86_64.zip",
-      "hash": "690fff52110139838648e12aa39d30afabd8136539fd2551f6efbcacc797f5f6"
+      "url": "https://github.com/billy-a/yestkvm/releases/download/v1.1.0/yestkvm-1.1.0-windows-x86_64.zip",
+      "hash": "b8ebbd893fcee71268b752c1a1542c85970308066bc65a3fa3f6b191eefbcfdb"
     }
   },
   "bin": [
