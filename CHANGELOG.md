@@ -2,7 +2,7 @@
 
 Release notes are taken from the section that matches the tag, so add one before tagging.
 
-## [Unreleased]
+## [1.1.0]
 
 ### Added
 - Yest KVM tells you when there is a new version, in its window and once in a Windows notification. Click Update and
@@ -15,7 +15,6 @@ Release notes are taken from the section that matches the tag, so add one before
 - A new installer. It shows what it does, lets you pick the folder and a desktop shortcut, and opens Yest KVM at the
   end. The old one disappeared without a word. It replaces 1.0 and asks a running Yest KVM to quit by itself. From now
   on the file is a `setup.exe` instead of an `.msi`.
-
 - Direct Wi-Fi has a new way to connect. The PC whose Wi-Fi is not in use, for example because it is on a cable, joins
   a network that the other one opens for the two of them. Nothing has to be found by a search any more. When both are
   on Wi-Fi it still searches, longer than before and in both directions. It needs this version on both PCs.
