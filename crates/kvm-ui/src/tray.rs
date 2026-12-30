@@ -284,13 +284,26 @@ impl TrayHandle {
         self.cursor_lock_item.set_checked(cursor_locked);
     }
 
+    #[cfg(target_os = "windows")]
+    pub fn window(&self) -> isize {
+        self.tray.window_handle() as isize
+    }
+
+    /// Adds the icon again if Windows did not take it at the start.
+    pub fn bring_back(&self) {
+        #[cfg(target_os = "windows")]
+        if crate::win32_overlay::bring_back_tray_icon(self.window()) {
+            tracing::debug!("added the tray icon again");
+        }
+    }
+
     /// Offers a newer version in the menu and, when `notify` is set, in a Windows notification.
     pub fn offer_update(&self, version: &str, notify: bool) {
         self.update_item.set_text(format!("Update to {version}..."));
         #[cfg(target_os = "windows")]
         if notify {
             crate::win32_overlay::show_tray_notice(
-                self.tray.window_handle() as isize,
+                self.window(),
                 &format!("Yest KVM {version} is available"),
                 "Click here to update.",
             );

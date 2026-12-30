@@ -40,12 +40,12 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateIconIndirect, GWL_EXSTYLE, GetCursorPos, GetForegroundWindow, GetWindowLongPtrW, HICON,
-    HWND_TOPMOST, ICON_BIG, ICON_SMALL, ICONINFO, IsWindowVisible, SW_HIDE, SW_RESTORE,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
-    SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_SETICON,
-    WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    HWND_TOPMOST, ICON_BIG, ICON_SMALL, ICONINFO, IsWindowVisible, RegisterWindowMessageW, SW_HIDE,
+    SW_RESTORE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SWP_SHOWWINDOW, SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    WM_SETICON, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
-use windows::core::BOOL;
+use windows::core::{BOOL, w};
 
 const CF_UNICODETEXT_FMT: u32 = 13;
 
@@ -109,15 +109,40 @@ pub fn show_tray_notice(window: isize, title: &str, text: &str) {
         dwInfoFlags: NIIF_USER | NIIF_RESPECT_QUIET_TIME,
         ..Default::default()
     };
-    // `tray-icon` counts its icons from 1, together with their names, and doesn't tell the number.
-    let shown = (1..=4).any(|id| {
-        notice.uID = id;
-        // SAFETY: Windows only reads the filled-in struct.
-        unsafe { Shell_NotifyIconW(NIM_MODIFY, &raw const notice) }.as_bool()
-    });
-    if !shown {
+    if !change_tray_icon(&mut notice) {
         tracing::info!("Windows did not take the notification");
     }
+}
+
+/// Whether the icon of `change.hWnd` is there and Windows changed it.
+fn change_tray_icon(change: &mut NOTIFYICONDATAW) -> bool {
+    // `tray-icon` counts its icons from 1, together with their names, and doesn't tell the number.
+    (1..=4).any(|id| {
+        change.uID = id;
+        // SAFETY: Windows only reads the filled-in struct.
+        unsafe { Shell_NotifyIconW(NIM_MODIFY, change) }.as_bool()
+    })
+}
+
+/// Adds the icon that `window` belongs to again if it is missing. Right after sign-in the taskbar
+/// can be too busy to take it. Returns whether it was missing.
+pub fn bring_back_tray_icon(window: isize) -> bool {
+    let hwnd = HWND(window as *mut _);
+    let mut nothing = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        ..Default::default()
+    };
+    let missing = !change_tray_icon(&mut nothing);
+    if missing {
+        // `tray-icon` adds its icon when Windows says that there is a new taskbar.
+        // SAFETY: A message without pointers to a window of this thread.
+        unsafe {
+            let new_taskbar = RegisterWindowMessageW(w!("TaskbarCreated"));
+            SendMessageW(hwnd, new_taskbar, None, None);
+        }
+    }
+    missing
 }
 
 /// Enables per-monitor DPI v2 awareness prior to window creation.
@@ -668,6 +693,30 @@ pub fn create_kill_on_close_job(child: &std::process::Child) -> Option<ChildJobG
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[ignore = "adds a tray icon; run alone: cargo test -p kvm-ui -- --ignored lost_tray_icon"]
+    fn a_lost_tray_icon_comes_back() {
+        let tray = crate::tray::TrayHandle::create().unwrap();
+        let window = tray.window();
+        assert!(!super::bring_back_tray_icon(window), "it is there");
+        let lost = (1..=4).filter(|id| {
+            let icon = super::NOTIFYICONDATAW {
+                cbSize: std::mem::size_of::<super::NOTIFYICONDATAW>() as u32,
+                hWnd: super::HWND(window as *mut _),
+                uID: *id,
+                ..Default::default()
+            };
+            // SAFETY: Removes the test's own icon.
+            unsafe {
+                use windows::Win32::UI::Shell::{NIM_DELETE, Shell_NotifyIconW};
+                Shell_NotifyIconW(NIM_DELETE, &raw const icon).as_bool()
+            }
+        });
+        assert_eq!(lost.count(), 1);
+        assert!(super::bring_back_tray_icon(window), "it was missing");
+        assert!(!super::bring_back_tray_icon(window), "it is back");
+    }
+
     use super::scale_logical_to_physical;
 
     #[test]

@@ -7,7 +7,6 @@ What may come after 1.0, in no fixed order and without dates. [Feature status](F
 - Signed releases through SignPath Foundation, so that SmartScreen stops warning. See the [checklist](SIGNPATH_CHECKLIST.md).
 - Yest KVM in the public WinGet repository.
 - Choosing which monitor faces the other PC, and more than one edge per PC.
-- An option to start with Windows.
 
 ## After signing
 

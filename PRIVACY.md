@@ -22,7 +22,7 @@ Yest KVM announces the name of the PC, its address and a device ID, so that your
 
 ## What it downloads
 
-- Once a day it asks github.com which version of Yest KVM is the latest. The request says nothing about you or your PC. Turn it off in Settings > Updates.
+- Once a day it asks github.com which version of Yest KVM is the latest. The request says nothing about you or your PC. Turn it off in Settings > Startup and updates.
 - A new version from github.com, only when you click Update and restart.
 - Drivers, only when you click Install: the virtual display driver through Windows Package Manager (WinGet), VB-CABLE from vb-audio.com and ViGEmBus from github.com.
 
@@ -31,6 +31,7 @@ Those sites see your IP address, as with any download.
 ## What is stored on your PC
 
 - Settings, and the names and addresses of paired PCs, in `%LOCALAPPDATA%\yestkvm`.
+- With Start with Windows turned on, an entry in the list of programs that Windows opens after you sign in.
 - The private key of this PC and the public keys of paired PCs, in Windows Credential Manager.
 - A log of what Yest KVM did, in `%LOCALAPPDATA%\yestkvm\logs`: when it connected, when the mouse went to another PC and where, and what went wrong. It has names and addresses of your PCs and names of apps, but no keys you typed, no clipboard contents and no window titles. It keeps the last few megabytes and is never sent anywhere.
 
@@ -42,7 +43,7 @@ A program that shares a keyboard has to see every key, so it is fair to ask how.
 
 ## Removing it
 
-1. Remove the drivers you installed with it. Settings has an Uninstall button for each.
+1. Remove the drivers you installed with it. Settings has an Uninstall button for each. With the portable version, also turn off Start with Windows there if you turned it on.
 2. Quit Yest KVM from the tray icon.
 3. Uninstall it in Windows Settings > Apps, or delete the folder of the portable version.
 4. Delete `%LOCALAPPDATA%\yestkvm`, and the entries that start with `yestkvm:` in Credential Manager > Windows Credentials.

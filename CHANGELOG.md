@@ -6,9 +6,10 @@ Release notes are taken from the section that matches the tag, so add one before
 
 ### Added
 - Yest KVM tells you when there is a new version, in its window and once in a Windows notification. Click Update and
-  restart and it installs it and opens again. It looks once a day; Settings > Updates turns that off or looks right
-  away. With the zip or Scoop you still download it yourself.
+  restart and it installs it and opens again. It looks once a day; Settings > Startup and updates turns that off
+  or looks right away. With the zip or Scoop you still download it yourself.
 - An update is only installed if it was signed with the key of this project, which is not on GitHub.
+- Settings > Start with Windows opens Yest KVM next to the clock after you sign in. It is off until you turn it on.
 
 ### Changed
 - A new installer. It shows what it does, lets you pick the folder and a desktop shortcut, and opens Yest KVM at the
@@ -18,6 +19,8 @@ Release notes are taken from the section that matches the tag, so add one before
 ### Fixed
 - The mouse no longer stops for up to three seconds when the first window goes to the other PC on a laptop with two
   graphics cards. Yest KVM wakes the second card before Windows turns on the virtual monitor.
+- Opening Yest KVM while it is already open shows its window, without a second icon and without asking for
+  administrator rights again.
 - Resizing the window of an app that runs on the other PC no longer holds up the mouse when that app is slow.
 
 ## [1.0.1]

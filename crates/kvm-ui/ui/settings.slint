@@ -930,6 +930,7 @@ export component SettingsWindow inherits Window {
     in-out property <bool> dpi-scaling-enabled: false;
     in-out property <bool> cursor-locked: false;
     in-out property <bool> run-as-admin: false;
+    in-out property <bool> start-with-windows: false;
     in property <bool> is-elevated: false;
     in property <UpdateState> update;
     in-out property <bool> update-hidden: false;
@@ -1032,6 +1033,7 @@ export component SettingsWindow inherits Window {
     callback set-mouse-scale-text(bool, string);
     callback toggle-cursor-locked(bool);
     callback toggle-run-as-admin(bool);
+    callback toggle-start-with-windows(bool);
     callback toggle-update-check(bool);
     callback check-for-updates();
     callback install-update();
@@ -3545,7 +3547,7 @@ export component SettingsWindow inherits Window {
                 if root.active-tab == 2: VerticalLayout {
                     spacing: 12px;
 
-                    SectionHeading { text: "UPDATES"; }
+                    SectionHeading { text: "STARTUP AND UPDATES"; }
 
                     Rectangle {
                         border-radius: 6px;
@@ -3553,26 +3555,48 @@ export component SettingsWindow inherits Window {
                         border-width: 1px;
                         border-color: Theme.border-subtle;
 
-                        OptionRow {
-                            title: "Look for updates once a day";
-                            detail: root.update.version != ""
-                                ? "Yest KVM " + root.update.version + " is available"
-                                : root.update-result != ""
-                                ? root.update-result
-                                : "Asks GitHub which version is the latest. Nothing is installed until you say so";
-                            WinButton {
-                                y: (parent.height - self.height) / 2;
-                                label: root.update-checking ? "Checking..." : "Check now";
-                                variant: "secondary";
-                                disabled: root.update-checking || root.update.step != "";
-                                clicked => { root.check-for-updates(); }
+                        VerticalLayout {
+                            OptionRow {
+                                title: "Start with Windows";
+                                detail: root.run-as-admin
+                                    ? "Opens next to the clock after you sign in, once you allow the administrator prompt"
+                                    : "Opens next to the clock after you sign in";
+                                WinToggle {
+                                    y: (parent.height - self.height) / 2;
+                                    checked: root.start-with-windows;
+                                    toggled => {
+                                        root.start-with-windows = !root.start-with-windows;
+                                        root.toggle-start-with-windows(root.start-with-windows);
+                                    }
+                                }
                             }
-                            WinToggle {
-                                y: (parent.height - self.height) / 2;
-                                checked: root.update-check;
-                                toggled => {
-                                    root.update-check = !root.update-check;
-                                    root.toggle-update-check(root.update-check);
+
+                            Rectangle {
+                                height: 1px;
+                                background: Theme.border-subtle;
+                            }
+
+                            OptionRow {
+                                title: "Look for updates once a day";
+                                detail: root.update.version != ""
+                                    ? "Yest KVM " + root.update.version + " is available"
+                                    : root.update-result != ""
+                                    ? root.update-result
+                                    : "Asks GitHub which version is the latest. Nothing is installed until you say so";
+                                WinButton {
+                                    y: (parent.height - self.height) / 2;
+                                    label: root.update-checking ? "Checking..." : "Check now";
+                                    variant: "secondary";
+                                    disabled: root.update-checking || root.update.step != "";
+                                    clicked => { root.check-for-updates(); }
+                                }
+                                WinToggle {
+                                    y: (parent.height - self.height) / 2;
+                                    checked: root.update-check;
+                                    toggled => {
+                                        root.update-check = !root.update-check;
+                                        root.toggle-update-check(root.update-check);
+                                    }
                                 }
                             }
                         }

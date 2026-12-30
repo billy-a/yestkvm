@@ -1,5 +1,5 @@
 ; Installer for one user, without administrator rights. It copies the exe and adds a Start menu entry.
-; There is no service and nothing starts with Windows. Needs Inno Setup 6.7:
+; There is no service. "Start with Windows" is an option in the app. Needs Inno Setup 6.7:
 ;   iscc /DVersion=1.1.0 packaging\inno\yestkvm.iss
 
 #ifndef Version
@@ -99,7 +99,7 @@ Type: filesandordirs; Name: "{localappdata}\yestkvm\updates"
 
 [Code]
 const
-  { Both are made by the running app, see quit_signal.rs. }
+  { Both are made by the running app, see running.rs. }
   RunningMutex = '{#Folder}-running';
   QuitEvent = '{#Folder}-quit';
   { Any version has this one, also 1.0, which can't be asked to quit. }
@@ -215,6 +215,24 @@ begin
     if FileExists(App) then
       Exec(App, '--settings', '', SW_SHOWNORMAL, ewNoWait, Code);
   end;
+end;
+
+{ Turned on in the app, see startup.rs. }
+procedure RemoveFromStartup;
+var
+  Command: String;
+begin
+  if RegQueryStringValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'Yest KVM', Command)
+    and (Pos(Lowercase(ExpandConstant('"{app}\yestkvm.exe"')), Lowercase(Command)) = 1) then begin
+    RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'Yest KVM');
+    RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run', 'Yest KVM');
+  end;
+end;
+
+procedure CurUninstallStepChanged(Step: TUninstallStep);
+begin
+  if Step = usUninstall then
+    RemoveFromStartup;
 end;
 
 function InitializeUninstall: Boolean;

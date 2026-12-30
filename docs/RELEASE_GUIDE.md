@@ -54,7 +54,7 @@ sha256sum yestkvm-*-setup.exe > SHA256SUMS.txt
 cargo run -p kvm-update --example sign_release -- sign SHA256SUMS.txt
 ```
 
-Then set the environment variable `YESTKVM_UPDATE_FOLDER` to that folder, start an installed copy of the lower version and click Settings > Updates > Check now. Once the folder is gone, that copy looks on GitHub again.
+Then set the environment variable `YESTKVM_UPDATE_FOLDER` to that folder, start an installed copy of the lower version and click Settings > Startup and updates > Check now. Once the folder is gone, that copy looks on GitHub again.
 
 ## After publishing
 

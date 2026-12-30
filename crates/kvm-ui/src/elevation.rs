@@ -9,7 +9,7 @@ use std::time::Duration;
 pub const ELEVATED_ARG: &str = "--elevated";
 /// `--after-pid=<pid>`: wait for that process to quit before starting, used when switching to
 /// administrator while running.
-pub const AFTER_PID_PREFIX: &str = "--after-pid=";
+const AFTER_PID_PREFIX: &str = "--after-pid=";
 
 /// Whether the user turned on "Run as administrator".
 pub fn run_as_admin_wanted() -> bool {
@@ -18,6 +18,11 @@ pub fn run_as_admin_wanted() -> bool {
 
 pub fn set_run_as_admin_wanted(wanted: bool) -> Result<(), String> {
     prefs::set("run_as_admin", wanted)
+}
+
+/// The argument for a copy that takes the place of this one.
+pub fn after_this_process() -> String {
+    format!("{AFTER_PID_PREFIX}{}", std::process::id())
 }
 
 /// Splits off `--elevated` and `--after-pid=` from the launch arguments.

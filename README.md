@@ -57,7 +57,7 @@ Now push the cursor past that edge. If it ever gets stuck on the wrong side, pre
 
 The files are not code-signed yet, so Windows SmartScreen will warn you the first time. [Security](SECURITY.md#checking-a-download) shows how to check that a download was built from this repository.
 
-When there is a new version, Yest KVM says so in its window and in a notification. Click Update and restart, on every PC. With the zip or Scoop you download it yourself. To turn the daily check off, go to Settings > Updates.
+When there is a new version, Yest KVM says so in its window and in a notification. Click Update and restart, on every PC. With the zip or Scoop you download it yourself. Settings > Startup and updates turns the daily check off, and can start Yest KVM when you sign in to Windows.
 
 ## Command line
 

@@ -4,7 +4,8 @@ slint::include_modules!();
 
 mod elevation;
 mod prefs;
-mod quit_signal;
+mod running;
+mod startup;
 mod tray;
 mod updates;
 #[cfg(target_os = "windows")]
@@ -17,6 +18,7 @@ use kvm_ipc::{
     SetupStateSnapshot, Sharing,
 };
 use raw_window_handle::HasWindowHandle;
+use running::Running;
 use slint::{
     CloseRequestResponse, ComponentHandle, Image, ModelRc, Rgba8Pixel, SharedPixelBuffer,
     SharedString, VecModel,
@@ -26,7 +28,7 @@ use std::process::{Child, Command, Stdio};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tray::{TrayAction, TrayStatus};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -2286,11 +2288,20 @@ fn main() {
 
     kvm_daemon::log_file::start_logging("window");
 
-    // Switching to administrator while running: let the old copy finish quitting first.
+    // Switching to administrator: let the copy without those rights finish quitting first.
     if let Some(pid) = after_pid {
         elevation::wait_for_exit(pid, Duration::from_secs(20));
     }
+    // Before Windows asks for administrator rights, which the open copy may have already.
+    let Some(running) = Running::claim() else {
+        if !start_minimized {
+            Running::show_other();
+        }
+        return;
+    };
     if !launched_elevated && elevation::run_as_admin_wanted() && !elevation::is_elevated() {
+        let mut args = args.clone();
+        args.push(elevation::after_this_process());
         match elevation::relaunch_elevated(&args) {
             elevation::Relaunch::Started => return,
             elevation::Relaunch::Declined => {
@@ -2302,6 +2313,7 @@ fn main() {
         }
     }
 
+    // Version 1.0, or a daemon without a window.
     let mut existing_instance = try_activate_existing_instance(!start_minimized);
     if matches!(existing_instance.as_deref(), Some("headless")) {
         std::thread::sleep(Duration::from_millis(200));
@@ -2310,7 +2322,6 @@ fn main() {
     if matches!(existing_instance.as_deref(), Some("shown")) {
         return;
     }
-    quit_signal::mark_running();
     let (mut isolated_daemon, daemon_spawn_err) = if existing_instance.is_none() {
         match spawn_isolated_daemon_child() {
             Ok(guard) => (Some(guard), None),
@@ -2334,6 +2345,7 @@ fn main() {
     }
     settings.set_run_as_admin(elevation::run_as_admin_wanted());
     settings.set_is_elevated(elevation::is_elevated());
+    settings.set_start_with_windows(startup::is_on());
     settings.set_update_installs(kvm_update::installed_here());
     settings.set_update_check(updates::wanted());
     if args.iter().any(|a| a == UPDATED_ARG) {
@@ -2691,10 +2703,7 @@ fn main() {
                 }
                 return;
             }
-            let restart = [
-                "--settings".to_string(),
-                format!("{}{}", elevation::AFTER_PID_PREFIX, std::process::id()),
-            ];
+            let restart = ["--settings".to_string(), elevation::after_this_process()];
             match elevation::relaunch_elevated(&restart) {
                 elevation::Relaunch::Started => {
                     let _ = slint::quit_event_loop();
@@ -2708,6 +2717,21 @@ fn main() {
                         s.set_run_as_admin(false);
                     }
                 }
+            }
+        }
+    });
+
+    settings.on_toggle_start_with_windows({
+        let weak_s = settings.as_weak();
+        let cache_ref = Arc::clone(&cache);
+        move |on| {
+            if let Err(err) = startup::set(on) {
+                tracing::warn!(%err, on, "could not change the start with Windows");
+                let message = format!("Windows did not save this: {err}");
+                set_settings_banner(&weak_s, &cache_ref, message, true);
+            }
+            if let Some(s) = weak_s.upgrade() {
+                s.set_start_with_windows(startup::is_on());
             }
         }
     });
@@ -3140,6 +3164,10 @@ fn main() {
             let vis = Arc::clone(&settings_visible);
             let vis_o = Arc::clone(&overlay_visible);
             let cache_ref = Arc::clone(&cache);
+            // For two minutes, because Windows may still be busy with signing in.
+            const LOOK_AT_ICON: Duration = Duration::from_secs(3);
+            let mut icon_looks = 40;
+            let mut next_icon_look = Instant::now() + LOOK_AT_ICON;
             move || {
                 #[cfg(target_os = "windows")]
                 {
@@ -3161,6 +3189,11 @@ fn main() {
                 let Some(handle) = &tray_handle else {
                     return;
                 };
+                if icon_looks > 0 && Instant::now() >= next_icon_look {
+                    icon_looks -= 1;
+                    next_icon_look += LOOK_AT_ICON;
+                    handle.bring_back();
+                }
                 if let Ok(guard) = cache_ref.lock() {
                     handle.set_status(guard.desired_tray.0, &guard.desired_tray.1);
                     handle.sync_checks(
@@ -3289,11 +3322,29 @@ fn main() {
         },
     );
 
-    quit_signal::on_quit(|| {
+    let show = {
+        let weak_s = settings.as_weak();
+        let vis = Arc::clone(&settings_visible);
+        let tx = cmd_tx.clone();
+        move || {
+            let (vis, tx) = (Arc::clone(&vis), tx.clone());
+            let _ = weak_s.upgrade_in_event_loop(move |s| {
+                vis.store(true, Ordering::Release);
+                let _ = tx.send(UiCommand::RefreshSetupState);
+                let _ = s.show();
+                #[cfg(target_os = "windows")]
+                if let Some(hwnd) = win32_overlay::extract_hwnd(s.window()) {
+                    win32_overlay::bring_window_to_front(hwnd);
+                }
+            });
+        }
+    };
+    running.listen(show, || {
         tracing::info!("the installer asked to quit");
         let _ = slint::quit_event_loop();
     });
     slint::run_event_loop_until_quit().expect("run Slint event loop");
+    Running::closing();
     drop(tray_timer);
     drop(poll_timer);
     if let Some(mut daemon) = isolated_daemon.take() {
@@ -3676,6 +3727,8 @@ mod tests {
         ui.set_gamepad_checks(check_rows(&Sharing::of_gamepads(&local, &peers)));
         ui.show().unwrap();
         write_window_png(&window, 980, 2200, "settings-wide");
+        ui.set_run_as_admin(true);
+        ui.set_start_with_windows(true);
         write_window_png(&window, 740, 2200, "settings-narrow");
     }
 
