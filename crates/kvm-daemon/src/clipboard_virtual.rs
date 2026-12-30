@@ -642,7 +642,10 @@ impl IStream_Impl for RemoteStream_Impl {
 #[cfg(test)]
 mod tests {
     use super::{Formats, IDataObject, IDataObjectAsyncCapability, VirtualFiles};
-    use crate::clipboard::{ClipboardPayload, ClipboardProvider, WindowsClipboardProvider};
+    use crate::clipboard::{
+        ClipboardPayload, ClipboardProvider, ClipboardSyncEngine, WindowsClipboardProvider,
+        encode_rgba_png,
+    };
     use crate::clipboard_files::tests::{TempDir, loopback, pattern};
     use crate::clipboard_files::{FILE_CHUNK, FileFetcher, FileServer, Outbox};
     use crate::file_link::FileLink;
@@ -650,7 +653,7 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
     use std::time::{Duration, Instant};
-    use windows::Win32::Foundation::POINTL;
+    use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, POINTL, WPARAM};
     use windows::Win32::System::DataExchange::{
         CloseClipboard, CountClipboardFormats, EmptyClipboard, GetClipboardSequenceNumber,
         IsClipboardFormatAvailable, OpenClipboard, SetClipboardData,
@@ -663,7 +666,9 @@ mod tests {
     use windows::Win32::System::SystemServices::MK_LBUTTON;
     use windows::Win32::UI::Shell::{BHID_SFUIObject, IShellItem, SHCreateItemFromParsingName};
     use windows::Win32::UI::WindowsAndMessaging::{
-        DispatchMessageW, GetMessageW, MSG, PM_REMOVE, PeekMessageW,
+        CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, HWND_MESSAGE, MSG,
+        PM_REMOVE, PeekMessageW, RegisterClassW, WINDOW_EX_STYLE, WM_RENDERFORMAT, WNDCLASSW,
+        WS_OVERLAPPED,
     };
     use windows::core::{AgileReference, HSTRING, Interface, w};
 
@@ -796,6 +801,127 @@ mod tests {
         assert!(dst.0.join("album/empty folder").is_dir());
         let time = |p: &Path| std::fs::metadata(p).unwrap().modified().unwrap();
         assert_eq!(time(&single), time(&dst.0.join("catatan é.txt")));
+    }
+
+    /// Copies text the way Excel does: it is only written when someone asks for it, and that
+    /// takes this app a second.
+    fn copy_in_a_slow_app() {
+        unsafe extern "system" fn slow_app(
+            hwnd: HWND,
+            msg: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+        ) -> LRESULT {
+            if msg == WM_RENDERFORMAT {
+                std::thread::sleep(Duration::from_secs(1));
+                let text: Vec<u8> = "slow"
+                    .encode_utf16()
+                    .chain([0])
+                    .flat_map(u16::to_le_bytes)
+                    .collect();
+                let medium = super::hglobal_medium(&text).expect("hglobal");
+                // SAFETY: Hands over a filled block, as the message asks for.
+                unsafe { SetClipboardData(13, Some(HANDLE(medium.u.hGlobal.0))) }.expect("set");
+                return LRESULT(0);
+            }
+            // SAFETY: Default handling.
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        let (tx, rx) = flume::bounded(1);
+        std::thread::spawn(move || {
+            // SAFETY: A window and its messages on this thread, up until the test ends.
+            unsafe {
+                let class = WNDCLASSW {
+                    lpfnWndProc: Some(slow_app),
+                    lpszClassName: w!("yestkvm_slow_app"),
+                    ..Default::default()
+                };
+                RegisterClassW(&raw const class);
+                let hwnd = CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    class.lpszClassName,
+                    None,
+                    WS_OVERLAPPED,
+                    0,
+                    0,
+                    0,
+                    0,
+                    Some(HWND_MESSAGE),
+                    None,
+                    None,
+                    None,
+                )
+                .expect("window");
+                super::with_clipboard_retry(|| OpenClipboard(Some(hwnd))).expect("open");
+                EmptyClipboard().expect("empty");
+                let _ = SetClipboardData(13, None);
+                CloseClipboard().expect("close");
+                tx.send(()).expect("send");
+                let mut msg = MSG::default();
+                while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+                    DispatchMessageW(&msg);
+                }
+            }
+        });
+        rx.recv().expect("copied");
+    }
+
+    #[test]
+    #[ignore = "switches the whole process to a private window station, run it alone"]
+    fn slow_apps_and_screenshots_do_not_hold_up_the_session() {
+        use_private_clipboard();
+        let provider = WindowsClipboardProvider::new();
+        let mut engine = ClipboardSyncEngine::default();
+        // Like the session loop, and returns what is sent and the longest step.
+        let mut sync = |what: &str| {
+            let started = Instant::now();
+            let mut longest = Duration::ZERO;
+            loop {
+                assert!(started.elapsed() < Duration::from_secs(10), "{what}");
+                let step = Instant::now();
+                let sent = engine.poll_local_changes(&provider).expect("poll");
+                longest = longest.max(step.elapsed());
+                if !sent.is_empty() {
+                    println!("{what}: {:?}, longest step {longest:?}", started.elapsed());
+                    assert!(longest < Duration::from_millis(40), "{what}: {longest:?}");
+                    return sent;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        copy_in_a_slow_app();
+        assert_eq!(sync("slow app").len(), 2);
+
+        // A whole screen, as the Print Screen key copies it.
+        let (w, h) = (2560, 1600);
+        let mut pixels = pattern(w * h * 4, 5);
+        for (i, byte) in pixels.iter_mut().enumerate() {
+            // Mostly flat, or it would be larger than what is sent.
+            if i % 4 == 3 || (i / 4 / w) % 4 != 0 {
+                *byte = 255;
+            }
+        }
+        let png = encode_rgba_png(w as u32, h as u32, &pixels).expect("png");
+        provider
+            .write(&ClipboardPayload::Png(png.clone()))
+            .expect("write");
+        let sent = sync("screenshot");
+
+        // And on the PC where it arrives.
+        let mut there = ClipboardSyncEngine::default();
+        let mut longest = Duration::ZERO;
+        for msg in &sent {
+            let step = Instant::now();
+            there.handle_remote_message(msg, &provider).expect("apply");
+            longest = longest.max(step.elapsed());
+        }
+        println!("arrives: longest step {longest:?}");
+        assert!(longest < Duration::from_millis(40), "{longest:?}");
+        pump_until("the screenshot", || {
+            there.poll_local_changes(&provider).expect("poll");
+            there.received_count() == 1
+        });
+        assert!(provider.read() == Ok(Some(ClipboardPayload::Png(png))));
     }
 
     #[test]

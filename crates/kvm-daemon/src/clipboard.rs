@@ -10,6 +10,7 @@ use std::io::Cursor;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 /// Maximum clipboard payload accepted or transmitted over the control stream (8 MiB).
 pub const MAX_CLIPBOARD_BYTES: usize = 8 * 1024 * 1024;
@@ -55,6 +56,11 @@ impl ClipboardPayload {
         }
     }
 
+    /// Takes back a [`Self::Secret`].
+    fn clears(&self) -> bool {
+        matches!(self, Self::Secret(text) if text.is_empty())
+    }
+
     /// Bytes sent for this payload. Empty for local files, whose list is built elsewhere.
     pub fn encode_wire(&self) -> Vec<u8> {
         match self {
@@ -84,8 +90,10 @@ impl ClipboardPayload {
                 })
             }
             MIME_IMAGE_PNG => {
-                // Validate PNG structure before applying to OS clipboard.
-                let _ = decode_png_rgba(bytes)?;
+                // Its pixels are looked at when it is put on the clipboard, off the session loop.
+                png::Decoder::new(Cursor::new(bytes))
+                    .read_info()
+                    .map_err(|e| format!("PNG decode header error: {e}"))?;
                 Ok(Self::Png(bytes.to_vec()))
             }
             MIME_FILES => Ok(Self::RemoteFiles(FileManifest::decode(bytes)?)),
@@ -211,6 +219,26 @@ pub trait ClipboardProvider: Send + Sync {
 
     /// Writes `payload` to the local OS clipboard.
     fn write(&self, payload: &ClipboardPayload) -> Result<(), String>;
+
+    /// Starts [`Self::read`]. An app may hand over what was copied only when someone asks for it,
+    /// and can take seconds then.
+    fn start_read(&self) -> Answer<Option<ClipboardPayload>> {
+        answer(self.read())
+    }
+
+    /// Starts [`Self::write`] and answers with the sequence number right after it.
+    fn start_write(&self, payload: ClipboardPayload) -> Answer<u64> {
+        answer(self.write(&payload).map(|()| self.sequence_number()))
+    }
+}
+
+/// Gets the result of something the clipboard is still busy with.
+pub type Answer<T> = flume::Receiver<Result<T, String>>;
+
+fn answer<T>(result: Result<T, String>) -> Answer<T> {
+    let (tx, rx) = flume::bounded(1);
+    let _ = tx.send(result);
+    rx
 }
 
 /// Deterministic in-memory clipboard test double for CI & unit tests.
@@ -266,6 +294,23 @@ struct IncomingOffer {
     received: usize,
 }
 
+/// How long the session loop, which also moves the mouse, waits for the clipboard. Text is there
+/// well before that.
+const PATIENCE: Duration = Duration::from_millis(10);
+/// How often a copy is tried again that could not be read, because another app had the clipboard.
+const READ_TRIES: u32 = 20;
+
+/// What the clipboard is busy with.
+#[derive(Debug)]
+enum Busy {
+    Reading(Answer<Option<ClipboardPayload>>),
+    Writing {
+        done: Answer<u64>,
+        secret: bool,
+        event: String,
+    },
+}
+
 /// Coordinates bidirectional clipboard replication with echo-loop suppression and chunking.
 #[derive(Debug)]
 pub struct ClipboardSyncEngine {
@@ -277,6 +322,10 @@ pub struct ClipboardSyncEngine {
     last_seen_local_hash: Option<[u8; 32]>,
     last_applied_remote_hash: Option<[u8; 32]>,
     incoming: HashMap<u64, IncomingOffer>,
+    busy: Option<Busy>,
+    /// Copied on the other PC while the clipboard here was busy.
+    next_remote: Option<ClipboardPayload>,
+    failed_reads: u32,
     file_offer: Option<(u64, Vec<PathBuf>)>,
     /// The last thing sent was a [`ClipboardPayload::Secret`].
     secret_sent: bool,
@@ -303,6 +352,9 @@ impl ClipboardSyncEngine {
             last_seen_local_hash: None,
             last_applied_remote_hash: None,
             incoming: HashMap::new(),
+            busy: None,
+            next_remote: None,
+            failed_reads: 0,
             file_offer: None,
             secret_sent: false,
             secret_received: None,
@@ -380,17 +432,89 @@ impl ClipboardSyncEngine {
         &mut self,
         provider: &dyn ClipboardProvider,
     ) -> Result<Vec<ControlMessage>, String> {
+        let mut messages = self.go_on(provider, Duration::ZERO)?;
+        if self.busy.is_some() {
+            return Ok(messages);
+        }
         let seq = provider.sequence_number();
         if !self.enabled || !self.options.clipboard_direction.sends() {
             self.last_sequence_num = seq;
-            return Ok(Vec::new());
+            return Ok(messages);
         }
         if seq != 0 && seq == self.last_sequence_num {
-            return Ok(Vec::new());
+            return Ok(messages);
         }
         self.last_sequence_num = seq;
+        self.busy = Some(Busy::Reading(provider.start_read()));
+        messages.extend(self.go_on(provider, PATIENCE)?);
+        Ok(messages)
+    }
 
-        let mut read = provider.read()?;
+    /// Takes the answers of the clipboard that are there within `patience`, and does what waited
+    /// for them.
+    fn go_on(
+        &mut self,
+        provider: &dyn ClipboardProvider,
+        patience: Duration,
+    ) -> Result<Vec<ControlMessage>, String> {
+        const STOPPED: &str = "Win32 clipboard worker stopped";
+        let mut messages = Vec::new();
+        match self.busy.take() {
+            Some(Busy::Reading(read)) => match read.recv_timeout(patience) {
+                Ok(Ok(read)) => {
+                    self.failed_reads = 0;
+                    // Older than what waits, which the other PC has already.
+                    if self.next_remote.as_ref().is_some_and(|p| !p.clears()) {
+                        self.secret_sent = false;
+                    } else {
+                        messages = self.send_local(read);
+                    }
+                }
+                Ok(Err(err)) => {
+                    self.failed_reads += 1;
+                    if self.failed_reads < READ_TRIES {
+                        self.last_sequence_num = 0;
+                    } else {
+                        self.failed_reads = 0;
+                    }
+                    return Err(err);
+                }
+                Err(flume::RecvTimeoutError::Timeout) => self.busy = Some(Busy::Reading(read)),
+                Err(flume::RecvTimeoutError::Disconnected) => return Err(STOPPED.into()),
+            },
+            Some(Busy::Writing {
+                done,
+                secret,
+                event,
+            }) => match done.recv_timeout(patience) {
+                Ok(seq) => {
+                    self.last_sequence_num = seq?;
+                    self.secret_received = secret.then_some(self.last_sequence_num);
+                    self.received_count = self.received_count.saturating_add(1);
+                    self.last_event = event;
+                }
+                Err(flume::RecvTimeoutError::Timeout) => {
+                    self.busy = Some(Busy::Writing {
+                        done,
+                        secret,
+                        event,
+                    });
+                }
+                Err(flume::RecvTimeoutError::Disconnected) => return Err(STOPPED.into()),
+            },
+            None => {}
+        }
+        if self.busy.is_none()
+            && let Some(payload) = self.next_remote.take()
+        {
+            self.apply_remote(payload, provider);
+            messages.extend(self.go_on(provider, PATIENCE)?);
+        }
+        Ok(messages)
+    }
+
+    /// Turns what was copied here into messages for the other PC.
+    fn send_local(&mut self, mut read: Option<ClipboardPayload>) -> Vec<ControlMessage> {
         // The password manager took its secret back, so the other PC has to forget it too.
         let gone = match &read {
             None => true,
@@ -401,16 +525,17 @@ impl ClipboardSyncEngine {
             read = Some(ClipboardPayload::Secret(String::new()));
         }
         let Some(payload) = read else {
-            return Ok(Vec::new());
+            return Vec::new();
         };
         if !self.sends(payload.mime()) {
-            return Ok(Vec::new());
+            return Vec::new();
         }
         let hash = payload.content_hash();
 
         // Copying the same files again must list them again, they may have changed since. Their
         // paths never come from the peer, so they can't echo.
-        let new_file_copy = seq != 0 && matches!(payload, ClipboardPayload::Files(_));
+        let new_file_copy =
+            self.last_sequence_num != 0 && matches!(payload, ClipboardPayload::Files(_));
         // Loop suppression: never re-broadcast content just applied from a peer or unchanged hash.
         if new_file_copy {
             // Falls through to a new offer.
@@ -418,12 +543,12 @@ impl ClipboardSyncEngine {
             || self.last_seen_local_hash == Some(hash)
         {
             self.last_seen_local_hash = Some(hash);
-            return Ok(Vec::new());
+            return Vec::new();
         }
 
         let wire = payload.encode_wire();
         if wire.len() > MAX_CLIPBOARD_BYTES {
-            return Ok(Vec::new());
+            return Vec::new();
         }
 
         self.last_seen_local_hash = Some(hash);
@@ -443,17 +568,60 @@ impl ClipboardSyncEngine {
         self.next_offer_id = self.next_offer_id.wrapping_add(1).max(1);
         if let ClipboardPayload::Files(paths) = payload {
             self.file_offer = Some((offer_id, paths));
-            return Ok(Vec::new());
+            return Vec::new();
         }
-        Ok(crate::clipboard_files::offer_messages(
-            offer_id,
-            payload.mime(),
-            &wire,
-        ))
+        crate::clipboard_files::offer_messages(offer_id, payload.mime(), &wire)
+    }
+
+    /// Keeps the newest thing copied on the other PC until the clipboard is free.
+    fn queue_remote(&mut self, payload: ClipboardPayload) {
+        match &self.next_remote {
+            Some(ClipboardPayload::Secret(_)) if payload.clears() => self.next_remote = None,
+            // A password that was cleared before this was copied.
+            Some(_) if payload.clears() => {}
+            _ => self.next_remote = Some(payload),
+        }
+    }
+
+    /// Starts putting `payload` of the other PC on the clipboard, if it belongs there.
+    fn apply_remote(&mut self, payload: ClipboardPayload, provider: &dyn ClipboardProvider) {
+        if !self.receives(payload.mime()) {
+            return;
+        }
+        let hash = payload.content_hash();
+        let secret_received = self.secret_received.take();
+        let clears = payload.clears();
+        // Something copied here in the meantime stays.
+        if clears && secret_received != Some(provider.sequence_number()) {
+            return;
+        }
+        if self.last_seen_local_hash == Some(hash) {
+            return;
+        }
+
+        // Invariant: record both hashes BEFORE writing clipboard so any immediate
+        // polling cycle never echoes the remote update back to peers.
+        self.last_applied_remote_hash = Some(hash);
+        self.last_seen_local_hash = Some(hash);
+        self.busy = Some(Busy::Writing {
+            secret: matches!(payload, ClipboardPayload::Secret(_)) && !clears,
+            event: match &payload {
+                ClipboardPayload::Text(t) => format!("Received {} chars", t.chars().count()),
+                ClipboardPayload::Secret(_) if clears => "Password cleared".into(),
+                ClipboardPayload::Secret(_) => "Received a password".into(),
+                ClipboardPayload::Png(b) => format!("Received PNG ({} KB)", b.len().div_ceil(1024)),
+                ClipboardPayload::Files(paths) => format!("Received {} copied items", paths.len()),
+                ClipboardPayload::RemoteFiles(m) => {
+                    format!("Received {} files to paste", m.file_count())
+                }
+            },
+            done: provider.start_write(payload),
+        });
     }
 
     /// Reassembles incoming `ClipboardOffer` / `ClipboardChunk` frames and applies finished
-    /// payloads onto `provider`. Returns `Ok(true)` when the local clipboard was updated.
+    /// payloads onto `provider`. Returns `Ok(true)` when the local clipboard was updated. When
+    /// the clipboard is busy that happens later, in [`Self::poll_local_changes`].
     pub fn handle_remote_message(
         &mut self,
         msg: &ControlMessage,
@@ -519,44 +687,14 @@ impl ClipboardSyncEngine {
                     .remove(offer_id)
                     .expect("offer verified present");
                 let payload = ClipboardPayload::decode_wire(&finished.mime, &finished.buffer)?;
-                let hash = payload.content_hash();
-                let secret_received = self.secret_received.take();
-                let secret = matches!(payload, ClipboardPayload::Secret(_));
-                let clears = secret && finished.buffer.is_empty();
-                // Something copied here in the meantime stays.
-                if clears && secret_received != Some(provider.sequence_number()) {
+                if self.busy.is_some() {
+                    self.queue_remote(payload);
                     return Ok(false);
                 }
-
-                if self.last_seen_local_hash == Some(hash) {
-                    return Ok(false);
-                }
-
-                // Invariant: record both hashes BEFORE writing clipboard so any immediate
-                // polling cycle never echoes the remote update back to peers.
-                self.last_applied_remote_hash = Some(hash);
-                self.last_seen_local_hash = Some(hash);
-                provider.write(&payload)?;
-                self.last_sequence_num = provider.sequence_number();
-                if secret && !clears {
-                    self.secret_received = Some(self.last_sequence_num);
-                }
-                self.received_count = self.received_count.saturating_add(1);
-                self.last_event = match &payload {
-                    ClipboardPayload::Text(t) => format!("Received {} chars", t.chars().count()),
-                    ClipboardPayload::Secret(_) if clears => "Password cleared".into(),
-                    ClipboardPayload::Secret(_) => "Received a password".into(),
-                    ClipboardPayload::Png(b) => {
-                        format!("Received PNG ({} KB)", b.len().div_ceil(1024))
-                    }
-                    ClipboardPayload::Files(paths) => {
-                        format!("Received {} copied items", paths.len())
-                    }
-                    ClipboardPayload::RemoteFiles(m) => {
-                        format!("Received {} files to paste", m.file_count())
-                    }
-                };
-                Ok(true)
+                let received = self.received_count;
+                self.apply_remote(payload, provider);
+                self.go_on(provider, PATIENCE)?;
+                Ok(self.received_count != received)
             }
             _ => Ok(false),
         }
@@ -566,14 +704,14 @@ impl ClipboardSyncEngine {
 #[cfg(target_os = "windows")]
 mod windows_backend {
     use super::{
-        ClipboardPayload, ClipboardProvider, MAX_CLIPBOARD_BYTES, decode_png_rgba, encode_rgba_png,
+        Answer, ClipboardPayload, ClipboardProvider, MAX_CLIPBOARD_BYTES, answer, decode_png_rgba,
+        encode_rgba_png,
     };
     use crate::file_link::FileLink;
     use std::os::windows::ffi::OsStringExt;
     use std::path::PathBuf;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicIsize, AtomicU32, AtomicU64, Ordering};
-    use std::thread::JoinHandle;
     use windows::Win32::Foundation::{
         GlobalFree, HANDLE, HGLOBAL, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM,
     };
@@ -641,7 +779,7 @@ mod windows_backend {
 
     enum ClipCmd {
         Read(flume::Sender<Result<Option<ClipboardPayload>, String>>),
-        Write(ClipboardPayload, flume::Sender<Result<(), String>>),
+        Write(ClipboardPayload, flume::Sender<Result<u64, String>>),
     }
 
     /// Windows native clipboard backend backed by a dedicated `HWND_MESSAGE` owner thread so
@@ -651,7 +789,6 @@ mod windows_backend {
         cmd_tx: flume::Sender<ClipCmd>,
         hwnd_raw: Arc<AtomicIsize>,
         thread_id: Arc<AtomicU32>,
-        worker: Option<JoinHandle<()>>,
         /// Present when files copied on the other PC can be pasted here.
         file_paste: Option<Arc<FileLink>>,
     }
@@ -677,10 +814,9 @@ mod windows_backend {
                 .name("yestkvm-win32-clipboard".into())
                 .spawn(move || {
                     run_clipboard_thread(cmd_rx, hwnd_clone, tid_clone, init_tx);
-                })
-                .ok();
+                });
 
-            if worker.is_some() {
+            if worker.is_ok() {
                 let _ = init_rx.recv();
             }
 
@@ -688,14 +824,26 @@ mod windows_backend {
                 cmd_tx,
                 hwnd_raw,
                 thread_id,
-                worker,
                 file_paste: None,
             }
         }
 
-        fn owner_hwnd(&self) -> Option<HWND> {
+        fn ask(&self, cmd: ClipCmd) -> Result<(), String> {
             let raw = self.hwnd_raw.load(Ordering::Acquire);
-            (raw != 0).then_some(HWND(raw as *mut core::ffi::c_void))
+            if raw == 0 {
+                return Err("Win32 clipboard owner window unavailable".into());
+            }
+            self.cmd_tx.send(cmd).map_err(|_| STOPPED.to_string())?;
+            // SAFETY: Wakes the dedicated owner thread's blocking `GetMessageW` loop.
+            unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(raw as *mut core::ffi::c_void)),
+                    WM_APP_CLIP_CMD,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+            Ok(())
         }
     }
 
@@ -709,13 +857,11 @@ mod windows_backend {
         fn drop(&mut self) {
             let tid = self.thread_id.swap(0, Ordering::AcqRel);
             if tid != 0 {
+                // Not waited for: it may be asking an app that hangs for what was copied.
                 // SAFETY: Signals blocking `GetMessageW` loop on clipboard owner thread to exit.
                 unsafe {
                     let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0));
                 }
-            }
-            if let Some(worker) = self.worker.take() {
-                let _ = worker.join();
             }
         }
     }
@@ -819,7 +965,10 @@ mod windows_backend {
                             let _ = reply.send(read_clipboard_on_owner(hwnd, png_fmt));
                         }
                         ClipCmd::Write(payload, reply) => {
-                            let _ = reply.send(write_clipboard_on_owner(hwnd, png_fmt, &payload));
+                            let _ = reply.send(
+                                write_clipboard_on_owner(hwnd, png_fmt, &payload)
+                                    .map(|()| clipboard_sequence()),
+                            );
                         }
                     }
                 }
@@ -1130,6 +1279,11 @@ mod windows_backend {
         png_fmt: u32,
         payload: &ClipboardPayload,
     ) -> Result<(), String> {
+        // Before the clipboard is opened, so a broken picture leaves it as it is.
+        let dib = match payload {
+            ClipboardPayload::Png(png_bytes) => Some(build_dib_from_png(png_bytes)?),
+            _ => None,
+        };
         let _guard = open_clipboard_with_retry(owner)?;
         // SAFETY: Clears previous clipboard contents while open on owned HWND.
         unsafe { EmptyClipboard() }.map_err(|e| format!("EmptyClipboard failed: {e}"))?;
@@ -1143,8 +1297,7 @@ mod windows_backend {
                 write_text(text)
             }
             ClipboardPayload::Png(png_bytes) => {
-                let dib = build_dib_from_png(png_bytes)?;
-                write_clipboard_global(CF_DIB_FMT, &dib)?;
+                write_clipboard_global(CF_DIB_FMT, &dib.unwrap_or_default())?;
                 if png_fmt != 0 {
                     let _ = write_clipboard_global(png_fmt, png_bytes);
                 }
@@ -1156,53 +1309,56 @@ mod windows_backend {
         }
     }
 
+    fn clipboard_sequence() -> u64 {
+        // SAFETY: Thread-safe read of global clipboard change counter.
+        let os_seq = u64::from(unsafe { GetClipboardSequenceNumber() });
+        if os_seq != 0 {
+            os_seq
+        } else {
+            CLIP_EVENT_SEQ.load(Ordering::Acquire)
+        }
+    }
+
+    const STOPPED: &str = "Win32 clipboard worker stopped";
+
     impl ClipboardProvider for WindowsClipboardProvider {
         fn sequence_number(&self) -> u64 {
-            // SAFETY: Thread-safe read of global clipboard change counter.
-            let os_seq = u64::from(unsafe { GetClipboardSequenceNumber() });
-            if os_seq != 0 {
-                os_seq
-            } else {
-                CLIP_EVENT_SEQ.load(Ordering::Acquire)
-            }
+            clipboard_sequence()
         }
 
         fn read(&self) -> Result<Option<ClipboardPayload>, String> {
-            let Some(hwnd) = self.owner_hwnd() else {
-                return Err("Win32 clipboard owner window unavailable".into());
-            };
-            let (tx, rx) = flume::bounded(1);
-            self.cmd_tx
-                .send(ClipCmd::Read(tx))
-                .map_err(|_| "Win32 clipboard worker stopped".to_string())?;
-            // SAFETY: Wakes the dedicated owner thread's blocking `GetMessageW` loop.
-            unsafe {
-                let _ = PostMessageW(Some(hwnd), WM_APP_CLIP_CMD, WPARAM(0), LPARAM(0));
-            }
-            rx.recv()
-                .map_err(|_| "Win32 clipboard worker dropped reply".to_string())?
+            self.start_read().recv().map_err(|_| STOPPED.to_string())?
         }
 
         fn write(&self, payload: &ClipboardPayload) -> Result<(), String> {
-            if let ClipboardPayload::RemoteFiles(manifest) = payload {
-                let Some(link) = &self.file_paste else {
-                    return Err("pasting files from the other PC is not available".into());
-                };
-                return link.put_on_clipboard(manifest.clone());
-            }
-            let Some(hwnd) = self.owner_hwnd() else {
-                return Err("Win32 clipboard owner window unavailable".into());
-            };
+            self.start_write(payload.clone())
+                .recv()
+                .map_err(|_| STOPPED.to_string())?
+                .map(|_| ())
+        }
+
+        fn start_read(&self) -> Answer<Option<ClipboardPayload>> {
             let (tx, rx) = flume::bounded(1);
-            self.cmd_tx
-                .send(ClipCmd::Write(payload.clone(), tx))
-                .map_err(|_| "Win32 clipboard worker stopped".to_string())?;
-            // SAFETY: Wakes the dedicated owner thread's blocking `GetMessageW` loop.
-            unsafe {
-                let _ = PostMessageW(Some(hwnd), WM_APP_CLIP_CMD, WPARAM(0), LPARAM(0));
+            match self.ask(ClipCmd::Read(tx)) {
+                Ok(()) => rx,
+                Err(err) => answer(Err(err)),
             }
-            rx.recv()
-                .map_err(|_| "Win32 clipboard worker dropped reply".to_string())?
+        }
+
+        fn start_write(&self, payload: ClipboardPayload) -> Answer<u64> {
+            if let ClipboardPayload::RemoteFiles(manifest) = payload {
+                return answer(match &self.file_paste {
+                    Some(link) => link
+                        .put_on_clipboard(manifest)
+                        .map(|()| clipboard_sequence()),
+                    None => Err("pasting files from the other PC is not available".into()),
+                });
+            }
+            let (tx, rx) = flume::bounded(1);
+            match self.ask(ClipCmd::Write(payload, tx)) {
+                Ok(()) => rx,
+                Err(err) => answer(Err(err)),
+            }
         }
     }
 }
@@ -1261,6 +1417,156 @@ mod tests {
         pass_on(None, (&mut a, &on_a), (&mut b, &on_b));
         assert_eq!(on_b.snapshot(), text);
         assert!(!format!("{:?}", secret("hunter2")).contains("hunter2"));
+    }
+
+    /// A clipboard that answers when the test lets it.
+    #[derive(Default)]
+    struct SlowClipboard {
+        now: MockClipboardProvider,
+        reads: Mutex<Vec<Asked<Option<ClipboardPayload>>>>,
+        writes: Mutex<Vec<(ClipboardPayload, Asked<u64>)>>,
+    }
+
+    type Asked<T> = flume::Sender<Result<T, String>>;
+
+    impl SlowClipboard {
+        fn finish_read(&self) {
+            let read = self.reads.lock().unwrap().remove(0);
+            read.send(self.now.read()).unwrap();
+        }
+
+        fn finish_write(&self) {
+            let (payload, done) = self.writes.lock().unwrap().remove(0);
+            self.now.write(&payload).unwrap();
+            done.send(Ok(self.now.sequence_number())).unwrap();
+        }
+    }
+
+    impl ClipboardProvider for SlowClipboard {
+        fn sequence_number(&self) -> u64 {
+            self.now.sequence_number()
+        }
+        fn read(&self) -> Result<Option<ClipboardPayload>, String> {
+            panic!("waits for the clipboard")
+        }
+        fn write(&self, _: &ClipboardPayload) -> Result<(), String> {
+            panic!("waits for the clipboard")
+        }
+        fn start_read(&self) -> Answer<Option<ClipboardPayload>> {
+            let (tx, rx) = flume::bounded(1);
+            self.reads.lock().unwrap().push(tx);
+            rx
+        }
+        fn start_write(&self, payload: ClipboardPayload) -> Answer<u64> {
+            let (tx, rx) = flume::bounded(1);
+            self.writes.lock().unwrap().push((payload, tx));
+            rx
+        }
+    }
+
+    fn text(s: &str) -> ClipboardPayload {
+        ClipboardPayload::Text(s.into())
+    }
+
+    /// The messages that `payload` copied on the other PC arrives as.
+    fn from_the_other_pc(payload: &ClipboardPayload, id: u64) -> Vec<ControlMessage> {
+        crate::clipboard_files::offer_messages(id, payload.mime(), &payload.encode_wire())
+    }
+
+    #[test]
+    fn an_app_slow_to_hand_over_a_copy_holds_up_nothing() {
+        let clipboard = SlowClipboard::default();
+        let mut engine = ClipboardSyncEngine::default();
+        clipboard.now.set_local(Some(text("from a slow app")));
+        let start = std::time::Instant::now();
+        for _ in 0..5 {
+            assert!(engine.poll_local_changes(&clipboard).unwrap().is_empty());
+        }
+        assert!(start.elapsed() < Duration::from_millis(100));
+        assert_eq!(clipboard.reads.lock().unwrap().len(), 1, "asked once");
+        clipboard.finish_read();
+        let sent = engine.poll_local_changes(&clipboard).unwrap();
+        assert_eq!(sent, from_the_other_pc(&text("from a slow app"), 1));
+
+        // Copied on the other PC while the app here still thinks: the newer one stays on both.
+        clipboard.now.set_local(Some(text("older")));
+        assert!(engine.poll_local_changes(&clipboard).unwrap().is_empty());
+        for msg in from_the_other_pc(&text("newer"), 1) {
+            assert!(!engine.handle_remote_message(&msg, &clipboard).unwrap());
+        }
+        clipboard.finish_read();
+        assert!(engine.poll_local_changes(&clipboard).unwrap().is_empty());
+        clipboard.finish_write();
+        assert!(engine.poll_local_changes(&clipboard).unwrap().is_empty());
+        assert_eq!(clipboard.now.snapshot(), Some(text("newer")));
+        assert_eq!(engine.received_count(), 1);
+        assert!(clipboard.reads.lock().unwrap().is_empty(), "no echo");
+
+        // Copied here right after that: it is not taken for the text of the other PC.
+        clipboard.now.set_local(Some(text("mine")));
+        assert!(engine.poll_local_changes(&clipboard).unwrap().is_empty());
+        clipboard.finish_read();
+        assert_eq!(engine.poll_local_changes(&clipboard).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_password_is_taken_back_also_when_the_clipboard_is_slow() {
+        let secret = |s: &str| ClipboardPayload::Secret(s.into());
+        let clipboard = SlowClipboard::default();
+        let mut engine = ClipboardSyncEngine::default();
+        let arrive = |engine: &mut ClipboardSyncEngine, payload: &ClipboardPayload, id| {
+            for msg in from_the_other_pc(payload, id) {
+                engine.handle_remote_message(&msg, &clipboard).unwrap();
+            }
+        };
+        // Cleared while it is still being put there.
+        arrive(&mut engine, &secret("hunter2"), 1);
+        arrive(&mut engine, &secret(""), 2);
+        clipboard.finish_write();
+        assert_eq!(clipboard.now.snapshot(), Some(secret("hunter2")));
+        assert!(engine.poll_local_changes(&clipboard).unwrap().is_empty());
+        clipboard.finish_write();
+        assert!(engine.poll_local_changes(&clipboard).unwrap().is_empty());
+        assert_eq!(clipboard.now.snapshot(), Some(secret("")));
+
+        // Cleared before it got there at all.
+        arrive(&mut engine, &text("first"), 3);
+        arrive(&mut engine, &secret("hunter3"), 4);
+        arrive(&mut engine, &secret(""), 5);
+        clipboard.finish_write();
+        assert!(engine.poll_local_changes(&clipboard).unwrap().is_empty());
+        assert_eq!(clipboard.now.snapshot(), Some(text("first")));
+        assert!(clipboard.writes.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_copy_that_could_not_be_read_is_tried_again() {
+        let clipboard = SlowClipboard::default();
+        let mut engine = ClipboardSyncEngine::default();
+        clipboard.now.set_local(Some(text("wanted")));
+        assert!(engine.poll_local_changes(&clipboard).unwrap().is_empty());
+        let read = clipboard.reads.lock().unwrap().remove(0);
+        read.send(Err("another app has the clipboard".into()))
+            .unwrap();
+        assert!(engine.poll_local_changes(&clipboard).is_err());
+        assert!(engine.poll_local_changes(&clipboard).unwrap().is_empty());
+        clipboard.finish_read();
+        assert_eq!(engine.poll_local_changes(&clipboard).unwrap().len(), 2);
+
+        // Not forever.
+        clipboard.now.set_local(Some(text("broken")));
+        let mut tries = 0;
+        while engine.poll_local_changes(&clipboard).is_ok() && tries < 100 {
+            let mut reads = clipboard.reads.lock().unwrap();
+            if reads.is_empty() {
+                break;
+            }
+            reads.remove(0).send(Err("cannot be read".into())).unwrap();
+            drop(reads);
+            assert!(engine.poll_local_changes(&clipboard).is_err());
+            tries += 1;
+        }
+        assert_eq!(tries, READ_TRIES);
     }
 
     /// Uses the real clipboard of this PC.
