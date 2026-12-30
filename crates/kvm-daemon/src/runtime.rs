@@ -35,10 +35,11 @@ use kvm_proto::{
     PeerAuthPolicy, StaticKeypair, TransportError, TransportSession, VideoStreamBroker,
 };
 use kvm_stream::{
-    StreamCapabilities, StreamQualityPreset, ViewingScreen, WindowStreamReceiverHandle,
-    WindowStreamSenderHandle, align_and_clamp_dimensions, derive_stream_auth_token,
-    detach_virtual_display, encode_video_preamble, extend_virtual_display, generate_stream_key,
-    probe_display_outputs, probe_local_stream_capabilities, vdd_state, watch_display_changes,
+    StreamCapabilities, StreamQualityPreset, ViewerRequest, ViewingScreen,
+    WindowStreamReceiverHandle, WindowStreamSenderHandle, align_and_clamp_dimensions,
+    derive_stream_auth_token, detach_virtual_display, encode_video_preamble,
+    extend_virtual_display, generate_stream_key, probe_display_outputs,
+    probe_local_stream_capabilities, vdd_state, watch_display_changes,
 };
 use kvm_window_mgr::mock::MockWindowManager;
 use kvm_window_mgr::{FocusResult, WindowManager};
@@ -2558,7 +2559,13 @@ async fn async_main(args: DaemonArgs, shutdown_flag: Arc<AtomicBool>, shutdown: 
 
     let local_addresses = detect_local_ipv4_addrs();
     let local_p2p_cap = probe_local_p2p_capability(&args.display_name);
-    let local_stream_cap = probe_local_stream_capabilities();
+    // Looking for encoders can take seconds, so the answer comes later.
+    let local_stream_cap = StreamCapabilities {
+        supported: false,
+        hw_encoder: false,
+        encoder_name: String::new(),
+        summary: "Looking for a video encoder".into(),
+    };
     let canonical_stream_preset =
         StreamQualityPreset::from_str_lossy(&prefs.stream_quality_preset).to_string();
     let daemon_cfg = DaemonConfigSummary {
@@ -2616,6 +2623,13 @@ async fn async_main(args: DaemonArgs, shutdown_flag: Arc<AtomicBool>, shutdown: 
     }
 
     let ipc_state = Arc::new(Mutex::new(initial_state));
+    {
+        let state = Arc::clone(&ipc_state);
+        tokio::task::spawn_blocking(move || {
+            let found = probe_local_stream_capabilities();
+            state.lock().expect("ipc snapshot mutex").stream_cap = found;
+        });
+    }
     let display_changes = watch_display_changes();
     {
         let state = Arc::clone(&ipc_state);
@@ -3805,6 +3819,18 @@ async fn await_broker_socket(rx: oneshot::Receiver<TcpStream>) -> Result<TcpStre
         .map_err(|_| "Video stream broker cancelled before peer connected".to_string())
 }
 
+/// Tells the peer whether apps it streams here may come as HEVC. Asking the graphics card takes
+/// too long for the session loop.
+fn tell_video_codecs(session: Arc<HybridSession>, state: SharedState) {
+    tokio::task::spawn_blocking(move || {
+        let can = kvm_stream::decodes_hevc();
+        let allowed = state.lock().is_ok_and(|s| s.config.options.hevc);
+        let _ = session.send_control(ControlMessage::VideoCodecs {
+            hevc: can && allowed,
+        });
+    });
+}
+
 struct ParkedWindow {
     /// `None` when the window opened on the virtual monitor by itself.
     came_from: Option<kvm_stream::SavedPlacement>,
@@ -3819,6 +3845,11 @@ struct ActiveVideoStreams {
     /// Another session is the main one, which is the only one that streams.
     with_another_pc: bool,
     preset: StreamQualityPreset,
+    /// The peer shows HEVC, and what the option here says about using it.
+    peer_shows_hevc: bool,
+    hevc_allowed: bool,
+    /// Both of them, followed by open streams.
+    hevc: Arc<AtomicBool>,
     broker: Option<VideoStreamBroker>,
     listener_port: Option<u16>,
     pending_outbound: HashMap<u64, PendingOutboundOffer>,
@@ -3854,8 +3885,8 @@ struct ActiveVideoStreams {
     async_rx: mpsc::Receiver<StreamAsyncEvent>,
     input_tx: flume::Sender<(u64, StreamInputEvent)>,
     input_rx: flume::Receiver<(u64, StreamInputEvent)>,
-    kf_tx: flume::Sender<u64>,
-    kf_rx: flume::Receiver<u64>,
+    request_tx: flume::Sender<ViewerRequest>,
+    request_rx: flume::Receiver<ViewerRequest>,
     ended_tx: flume::Sender<(u64, String)>,
     ended_rx: flume::Receiver<(u64, String)>,
 }
@@ -3870,7 +3901,7 @@ impl ActiveVideoStreams {
     ) -> Self {
         let (async_tx, async_rx) = mpsc::channel(16);
         let (input_tx, input_rx) = flume::unbounded();
-        let (kf_tx, kf_rx) = flume::unbounded();
+        let (request_tx, request_rx) = flume::unbounded();
         let (ended_tx, ended_rx) = flume::unbounded();
         let (broker, listener_port) = video.unzip();
         let seed_hi = u64::from(std::process::id()) << 32;
@@ -3881,6 +3912,9 @@ impl ActiveVideoStreams {
             enabled,
             with_another_pc: false,
             preset,
+            peer_shows_hevc: false,
+            hevc_allowed: true,
+            hevc: Arc::default(),
             broker,
             listener_port,
             pending_outbound: HashMap::new(),
@@ -3905,11 +3939,21 @@ impl ActiveVideoStreams {
             async_rx,
             input_tx,
             input_rx,
-            kf_tx,
-            kf_rx,
+            request_tx,
+            request_rx,
             ended_tx,
             ended_rx,
         }
+    }
+
+    fn allow_hevc(&mut self, allowed: bool) {
+        self.hevc_allowed = allowed;
+        self.choose_codec();
+    }
+
+    fn choose_codec(&self) {
+        self.hevc
+            .store(self.hevc_allowed && self.peer_shows_hevc, Ordering::Release);
     }
 
     fn is_target_active(&self, target: &StreamTarget) -> bool {
@@ -4649,6 +4693,7 @@ impl ActiveVideoStreams {
             pending.enc_w,
             pending.enc_h,
             pending.preset,
+            Arc::clone(&self.hevc),
             pending.stream_key,
             tcp_stream,
             Some(self.ended_tx.clone()),
@@ -4672,6 +4717,10 @@ impl ActiveVideoStreams {
         ipc_state: &SharedState,
     ) {
         match msg {
+            ControlMessage::VideoCodecs { hevc } => {
+                self.peer_shows_hevc = hevc;
+                self.choose_codec();
+            }
             ControlMessage::WindowStreamOffer {
                 stream_id,
                 window_id,
@@ -4968,7 +5017,7 @@ impl ActiveVideoStreams {
                         offer.bitrate_kbps,
                         offer.stream_key,
                         sock,
-                        Some(self.kf_tx.clone()),
+                        Some(self.request_tx.clone()),
                         Some(self.ended_tx.clone()),
                     ) {
                         Ok(receiver) => {
@@ -5024,9 +5073,16 @@ impl ActiveVideoStreams {
         stream_id: u64,
         reason: String,
         coordinator: &mut SessionCoordinator,
+        ipc_state: &SharedState,
     ) {
         let mut stopped_any = false;
         if let Some(s) = self.senders.remove(&stream_id) {
+            if s.stats().frames_processed == 0 {
+                tracing::error!(stream_id, %reason, "failed starting outbound stream");
+                if let Ok(mut guard) = ipc_state.lock() {
+                    guard.last_error = Some(reason.clone());
+                }
+            }
             self.close_in_background(s);
             self.outbound_extended_ids.remove(&stream_id);
             self.display_paths.remove(&stream_id);
@@ -5220,7 +5276,7 @@ async fn run_active_session(
     persist_state_prefs(&app.state);
 
     let session = Arc::new(session);
-    let for_wake = Arc::clone(&session);
+    let for_background = Arc::clone(&session);
     // File copy messages come from worker threads and are sent from the session loop.
     let (file_out_tx, file_out_rx) = flume::unbounded::<ControlMessage>();
     let file_link = file_links.connect(remote_peer_id, file_out_tx);
@@ -5288,10 +5344,13 @@ async fn run_active_session(
     }
 
     let _ = coordinator.send_control_message(direct_link_sync(&local_p2p_cap));
+    let for_wake = Arc::clone(&for_background);
     tokio::task::spawn_blocking(move || {
         let adapters = kvm_discovery::wake::own_adapters();
         let _ = for_wake.send_control(ControlMessage::WakeAdapters { adapters });
     });
+    video_streams.allow_hevc(initial_config.options.hevc);
+    tell_video_codecs(Arc::clone(&for_background), Arc::clone(&app.state));
 
     for link in saved_links {
         coordinator.add_monitor_link(link);
@@ -5809,6 +5868,10 @@ async fn run_active_session(
                     DaemonCommand::SetOptions { options, reply } => {
                         coordinator.set_options(options);
                         devices.set_options(&options);
+                        if options.hevc != video_streams.hevc_allowed {
+                            video_streams.allow_hevc(options.hevc);
+                            tell_video_codecs(Arc::clone(&for_background), Arc::clone(&app.state));
+                        }
                         let cfg = ipc_state.lock().expect("ipc snapshot mutex").config.clone();
                         let _ = reply.send(cfg);
                     }
@@ -5911,13 +5974,16 @@ async fn run_active_session(
             Ok((stream_id, event)) = video_streams.input_rx.recv_async() => {
                 coordinator.send_stream_input(stream_id, event);
             }
-            Ok(stream_id) = video_streams.kf_rx.recv_async() => {
-                let _ = coordinator.send_control_message(ControlMessage::WindowStreamKeyframeReq {
-                    stream_id,
+            Ok(request) = video_streams.request_rx.recv_async() => {
+                let _ = coordinator.send_control_message(match request {
+                    ViewerRequest::Keyframe(stream_id) => {
+                        ControlMessage::WindowStreamKeyframeReq { stream_id }
+                    }
+                    ViewerRequest::NoHevc => ControlMessage::VideoCodecs { hevc: false },
                 });
             }
             Ok((stream_id, reason)) = video_streams.ended_rx.recv_async() => {
-                video_streams.handle_ended(stream_id, reason, &mut coordinator);
+                video_streams.handle_ended(stream_id, reason, &mut coordinator, ipc_state);
                 sync_ipc_snapshot(
                     ipc_state,
                     &coordinator,
@@ -6458,25 +6524,8 @@ mod tests {
         assert_eq!(got, packets);
     }
 
-    #[tokio::test]
-    async fn an_app_picked_from_the_other_pc_is_offered_or_the_reason_comes_back() {
-        // Not a real window handle on this PC.
-        let app = WindowId(0xFFFF_FFF1);
-        let [
-            (mut has_app, mut has_app_streams),
-            (mut wants, mut wants_streams),
-        ] = two_pcs(vec![WindowInfo {
-            peer_id: PeerId::from_bytes([0u8; 32]),
-            peer_name: "A".into(),
-            window_id: app,
-            app_name: "notepad".into(),
-            title: "notes.txt".into(),
-            icon_hash: None,
-            thumbnail_hash: None,
-            is_elevated: false,
-            last_active_ms: 1,
-        }])
-        .await;
+    /// The state of a PC that streams, for tests that use no real screen.
+    fn quiet_state() -> SharedState {
         let mut state = IpcSnapshotState::new(
             PeerId::from_bytes([0u8; 32]),
             Vec::new(),
@@ -6501,7 +6550,58 @@ mod tests {
         );
         // Keeps the test from switching on the real virtual monitor of this PC.
         state.virtual_monitor_starting = true;
-        let state = Arc::new(Mutex::new(state));
+        Arc::new(Mutex::new(state))
+    }
+
+    #[tokio::test]
+    async fn hevc_is_used_only_while_both_pcs_want_it() {
+        let [
+            (mut sender, mut sender_streams),
+            (viewer, mut viewer_streams),
+        ] = two_pcs(Vec::new()).await;
+        let state = quiet_state();
+        let used = Arc::clone(&sender_streams.hevc);
+        let uses = || used.load(Ordering::Acquire);
+        assert!(!uses(), "an older version says nothing and gets H.264");
+
+        for (viewer_says, allowed_here, expected) in [
+            (true, true, true),
+            (true, false, false),
+            (true, true, true),
+            (false, true, false),
+        ] {
+            sender_streams.allow_hevc(allowed_here);
+            viewer
+                .send_control_message(ControlMessage::VideoCodecs { hevc: viewer_says })
+                .unwrap();
+            let msg = next_stream_message(&mut sender).await;
+            sender_streams.handle_control(msg, &mut sender, &state);
+            assert_eq!(uses(), expected, "{viewer_says} {allowed_here}");
+        }
+        viewer_streams.allow_hevc(true);
+        assert!(!viewer_streams.hevc.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn an_app_picked_from_the_other_pc_is_offered_or_the_reason_comes_back() {
+        // Not a real window handle on this PC.
+        let app = WindowId(0xFFFF_FFF1);
+        let [
+            (mut has_app, mut has_app_streams),
+            (mut wants, mut wants_streams),
+        ] = two_pcs(vec![WindowInfo {
+            peer_id: PeerId::from_bytes([0u8; 32]),
+            peer_name: "A".into(),
+            window_id: app,
+            app_name: "notepad".into(),
+            title: "notes.txt".into(),
+            icon_hash: None,
+            thumbnail_hash: None,
+            is_elevated: false,
+            last_active_ms: 1,
+        }])
+        .await;
+        let state = quiet_state();
 
         // An open app: the other PC offers it.
         let (reply, mut answer) = oneshot::channel();

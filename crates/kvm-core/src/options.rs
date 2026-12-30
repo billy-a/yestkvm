@@ -64,6 +64,8 @@ pub struct Options {
     pub connect_on_start: bool,
     /// Connected PCs don't go to sleep while this one is used.
     pub keep_awake: bool,
+    /// Use HEVC for apps shown on another PC when both PCs can.
+    pub hevc: bool,
     /// Moves the mouse and keyboard to the other PC and back.
     pub switch_hotkey: Option<Hotkey>,
     /// Turns the cursor lock on and off.
@@ -85,6 +87,7 @@ impl Default for Options {
             send_gamepad: false,
             connect_on_start: true,
             keep_awake: false,
+            hevc: true,
             switch_hotkey: None,
             lock_hotkey: None,
             app_size: None,
@@ -94,7 +97,7 @@ impl Default for Options {
 
 impl Options {
     /// Names [`Options::set`] takes, as used on the command line.
-    pub const NAMES: [&'static str; 12] = [
+    pub const NAMES: [&'static str; 13] = [
         "clipboard-direction",
         "clipboard-text",
         "clipboard-images",
@@ -104,6 +107,7 @@ impl Options {
         "send-gamepad",
         "connect-on-start",
         "keep-awake",
+        "hevc",
         "switch-hotkey",
         "lock-hotkey",
         "app-size",
@@ -136,6 +140,7 @@ impl Options {
             "send-gamepad" => new.send_gamepad = on_off()?,
             "connect-on-start" => new.connect_on_start = on_off()?,
             "keep-awake" => new.keep_awake = on_off()?,
+            "hevc" => new.hevc = on_off()?,
             "switch-hotkey" => new.switch_hotkey = hotkey()?,
             "lock-hotkey" => new.lock_hotkey = hotkey()?,
             "app-size" => new.app_size = percent()?,
@@ -162,6 +167,7 @@ impl Options {
             "send-gamepad" => on_off(self.send_gamepad),
             "connect-on-start" => on_off(self.connect_on_start),
             "keep-awake" => on_off(self.keep_awake),
+            "hevc" => on_off(self.hevc),
             "switch-hotkey" => hotkey(self.switch_hotkey),
             "lock-hotkey" => hotkey(self.lock_hotkey),
             "app-size" => self

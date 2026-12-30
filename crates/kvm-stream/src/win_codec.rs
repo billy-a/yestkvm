@@ -1,14 +1,17 @@
 //! Windows Media Foundation H.264 low-latency encoder/decoder & D3D11VideoProcessor color converter.
 
 use crate::{StreamCapabilities, VideoCodec};
+use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::ptr::null_mut;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{RECT, VARIANT_BOOL};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_RENDER_TARGET, D3D11_BIND_VIDEO_ENCODER, D3D11_BOX, D3D11_CPU_ACCESS_READ,
-    D3D11_CPU_ACCESS_WRITE, D3D11_MAP_READ, D3D11_MAP_WRITE, D3D11_MAPPED_SUBRESOURCE,
-    D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
+    D3D11_CPU_ACCESS_WRITE, D3D11_DECODER_PROFILE_HEVC_VLD_MAIN, D3D11_MAP_READ, D3D11_MAP_WRITE,
+    D3D11_MAPPED_SUBRESOURCE, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
     D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_CONTENT_DESC,
     D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0,
     D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC as _VPOV,
@@ -20,25 +23,29 @@ use windows::Win32::Graphics::Direct3D11::{
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
 };
+use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
 use windows::Win32::Media::MediaFoundation::{
     CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonRateControlMode,
     CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize,
     CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVLowLatencyMode, ICodecAPI, IMFActivate,
-    IMFDXGIBuffer, IMFDXGIDeviceManager, IMFMediaBuffer, IMFMediaEventGenerator, IMFMediaType,
-    IMFSample, IMFTransform, MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS, METransformHaveOutput,
-    METransformNeedInput, MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE,
-    MF_LOW_LATENCY, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE,
-    MF_MT_MAJOR_TYPE, MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_MPEG2_PROFILE, MF_MT_SUBTYPE,
-    MF_SA_D3D11_AWARE, MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION,
-    MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer, MFCreateMediaType, MFCreateMemoryBuffer,
-    MFCreateSample, MFMediaType_Video, MFSTARTUP_LITE, MFShutdown, MFStartup,
-    MFT_CATEGORY_VIDEO_DECODER, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_ASYNCMFT,
-    MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT,
-    MFT_FRIENDLY_NAME_Attribute, MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
-    MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
-    MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoArea, MFVideoFormat_H264, MFVideoFormat_HEVC,
-    MFVideoFormat_NV12, MFVideoInterlace_Progressive, eAVEncCommonRateControlMode_CBR,
-    eAVEncH264VProfile_Main, eAVEncH265VProfile_Main_420_8,
+    IMFAttributes, IMFDXGIBuffer, IMFDXGIDeviceManager, IMFMediaBuffer, IMFMediaEventGenerator,
+    IMFMediaType, IMFSample, IMFTransform, MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS,
+    METransformHaveOutput, METransformNeedInput, MF_E_TRANSFORM_NEED_MORE_INPUT,
+    MF_E_TRANSFORM_STREAM_CHANGE, MF_LOW_LATENCY, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE,
+    MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MINIMUM_DISPLAY_APERTURE,
+    MF_MT_MPEG2_PROFILE, MF_MT_SUBTYPE, MF_SA_D3D11_AWARE, MF_TRANSFORM_ASYNC,
+    MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION, MFCreateAttributes, MFCreateDXGIDeviceManager,
+    MFCreateDXGISurfaceBuffer, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
+    MFCreateTransformActivate, MFGetAttributesAsBlob, MFGetAttributesAsBlobSize,
+    MFInitAttributesFromBlob, MFMediaType_Video, MFSTARTUP_LITE, MFShutdown, MFStartup,
+    MFT_CATEGORY_VIDEO_DECODER, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_ADAPTER_LUID,
+    MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
+    MFT_ENUM_FLAG_SYNCMFT, MFT_FRIENDLY_NAME_Attribute, MFT_MESSAGE_COMMAND_FLUSH,
+    MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
+    MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER, MFT_REGISTER_TYPE_INFO, MFTEnum2,
+    MFTEnumEx, MFVideoArea, MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12,
+    MFVideoInterlace_Progressive, eAVEncCommonRateControlMode_CBR, eAVEncH264VProfile_Main,
+    eAVEncH265VProfile_Main_420_8,
 };
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::Variant::{
@@ -882,51 +889,131 @@ fn friendly_name_from_activate(act: &IMFActivate) -> String {
     "Media Foundation".into()
 }
 
-fn enum_encoders(codec: VideoCodec, hardware_first: bool) -> Vec<(bool, IMFActivate)> {
+/// Where to look for an encoder.
+#[derive(Copy, Clone, Debug, Eq, Hash, PartialEq)]
+enum EncoderPlace {
+    /// The graphics card that captures the screen.
+    ThisCard,
+    /// Any of them. Windows wakes a sleeping graphics card for that, which takes seconds.
+    AnyCard,
+    Processor,
+}
+
+impl EncoderPlace {
+    /// In the order they are tried.
+    const fn for_codec(codec: VideoCodec, hardware: bool) -> &'static [Self] {
+        match (codec, hardware) {
+            (VideoCodec::H264, true) => &[Self::ThisCard, Self::AnyCard, Self::Processor],
+            (VideoCodec::H264, false) => &[Self::Processor],
+            // In software HEVC takes too much of the processor.
+            (VideoCodec::Hevc, true) => &[Self::ThisCard],
+            (VideoCodec::Hevc, false) => &[],
+        }
+    }
+}
+
+/// Names the graphics card that `create_d3d11_device` uses to `MFTEnum2`.
+fn this_card() -> windows::core::Result<IMFAttributes> {
+    let mut attributes = None;
+    // SAFETY: Reads the first adapter and stores its id as the bytes `MFTEnum2` asks for.
+    unsafe {
+        let factory: IDXGIFactory1 = CreateDXGIFactory1()?;
+        let luid = factory.EnumAdapters1(0)?.GetDesc1()?.AdapterLuid;
+        MFCreateAttributes(&raw mut attributes, 1)?;
+        let attributes: IMFAttributes = attributes.ok_or_else(windows::core::Error::empty)?;
+        let mut id = [0; 8];
+        id[..4].copy_from_slice(&luid.LowPart.to_ne_bytes());
+        id[4..].copy_from_slice(&luid.HighPart.to_ne_bytes());
+        attributes.SetBlob(&MFT_ENUM_ADAPTER_LUID, &id)?;
+        Ok(attributes)
+    }
+}
+
+/// What Windows knows about the encoders it found, enough to open them as often as needed.
+type KnownEncoders = HashMap<(VideoCodec, EncoderPlace), Vec<Vec<u8>>>;
+static KNOWN_ENCODERS: Mutex<Option<KnownEncoders>> = Mutex::new(None);
+
+/// The encoders of `place`, best first.
+fn encoders(codec: VideoCodec, place: EncoderPlace) -> Vec<IMFActivate> {
+    if place == EncoderPlace::Processor {
+        return enum_encoders(codec, place);
+    }
+    // Looking for them wakes every graphics card, which takes seconds on a laptop with two.
+    let mut known = KNOWN_ENCODERS.lock().unwrap_or_else(|e| e.into_inner());
+    let known = known.get_or_insert_default();
+    if let Some(descriptions) = known.get(&(codec, place)) {
+        return descriptions
+            .iter()
+            .filter_map(|d| activate(d).ok())
+            .collect();
+    }
+    let found = enum_encoders(codec, place);
+    if !found.is_empty() {
+        let descriptions = found.iter().filter_map(|e| describe(e).ok()).collect();
+        known.insert((codec, place), descriptions);
+    }
+    found
+}
+
+/// Looks again next time, since a new driver may have replaced them.
+fn forget_encoders() {
+    *KNOWN_ENCODERS.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+fn describe(encoder: &IMFActivate) -> windows::core::Result<Vec<u8>> {
+    // SAFETY: The buffer has the size Windows asks for.
+    unsafe {
+        let mut description = vec![0; MFGetAttributesAsBlobSize(encoder)? as usize];
+        MFGetAttributesAsBlob(encoder, &mut description)?;
+        Ok(description)
+    }
+}
+
+fn activate(description: &[u8]) -> windows::core::Result<IMFActivate> {
+    // SAFETY: Fills a new object from what `describe` returned.
+    unsafe {
+        let encoder = MFCreateTransformActivate()?;
+        MFInitAttributesFromBlob(&encoder, description)?;
+        Ok(encoder)
+    }
+}
+
+fn enum_encoders(codec: VideoCodec, place: EncoderPlace) -> Vec<IMFActivate> {
+    let card = match place {
+        EncoderPlace::ThisCard => match this_card() {
+            Ok(card) => Some(card),
+            Err(_) => return Vec::new(),
+        },
+        EncoderPlace::AnyCard | EncoderPlace::Processor => None,
+    };
+    let flags = if place == EncoderPlace::Processor {
+        MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER
+    } else {
+        MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER
+    };
     let out_info = MFT_REGISTER_TYPE_INFO {
         guidMajorType: MFMediaType_Video,
         guidSubtype: codec.subtype(),
     };
     let mut results = Vec::new();
-    let pass_flags = if hardware_first {
-        vec![
-            (
-                true,
-                MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER,
-            ),
-            (false, MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER),
-        ]
-    } else {
-        vec![(false, MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER)]
-    };
-
-    for (is_hw, flags) in pass_flags {
-        let mut ptr: *mut Option<IMFActivate> = null_mut();
-        let mut count = 0u32;
-        // SAFETY: Standard Media Foundation `MFTEnumEx` activation enumeration.
-        if unsafe {
-            MFTEnumEx(
-                MFT_CATEGORY_VIDEO_ENCODER,
-                flags,
-                None,
-                Some(&raw const out_info),
-                &raw mut ptr,
-                &raw mut count,
-            )
-        }
-        .is_ok()
-            && !ptr.is_null()
-        {
-            // SAFETY: `count` contiguous `Option<IMFActivate>` slots owned until `CoTaskMemFree`.
-            unsafe {
-                let slice = std::slice::from_raw_parts_mut(ptr, count as usize);
-                for slot in slice {
-                    if let Some(act) = slot.take() {
-                        results.push((is_hw, act));
-                    }
-                }
-                CoTaskMemFree(Some(ptr.cast()));
-            }
+    let mut ptr: *mut Option<IMFActivate> = null_mut();
+    let mut count = 0u32;
+    // SAFETY: Standard Media Foundation activation enumeration. `count` contiguous slots are owned
+    // until `CoTaskMemFree`.
+    unsafe {
+        let found = MFTEnum2(
+            MFT_CATEGORY_VIDEO_ENCODER,
+            flags,
+            None,
+            Some(&raw const out_info),
+            card.as_ref(),
+            &raw mut ptr,
+            &raw mut count,
+        );
+        if found.is_ok() && !ptr.is_null() {
+            let slice = std::slice::from_raw_parts_mut(ptr, count as usize);
+            results.extend(slice.iter_mut().filter_map(Option::take));
+            CoTaskMemFree(Some(ptr.cast()));
         }
     }
     results
@@ -935,17 +1022,27 @@ fn enum_encoders(codec: VideoCodec, hardware_first: bool) -> Vec<(bool, IMFActiv
 /// Probes available H.264 Media Foundation encoders cleanly without spinning up capture/GPU state.
 pub fn probe_local_stream_capabilities() -> StreamCapabilities {
     let _mf = MfGuard::startup();
-    let candidates = enum_encoders(VideoCodec::H264, true);
-    if let Some((is_hw, first)) = candidates.first() {
-        let name = friendly_name_from_activate(first);
-        let summary = if *is_hw {
+    let first = EncoderPlace::for_codec(VideoCodec::H264, true)
+        .iter()
+        .find_map(|place| {
+            Some((
+                *place,
+                encoders(VideoCodec::H264, *place).into_iter().next()?,
+            ))
+        });
+    if let Some((place, first)) = first {
+        let name = friendly_name_from_activate(&first);
+        let is_hw = place != EncoderPlace::Processor;
+        let summary = if !encoders(VideoCodec::Hevc, EncoderPlace::ThisCard).is_empty() {
+            format!("Hardware H.264 and HEVC ready ({name})")
+        } else if is_hw {
             format!("Hardware H.264 ready ({name})")
         } else {
             format!("Software H.264 ready ({name})")
         };
         StreamCapabilities {
             supported: true,
-            hw_encoder: *is_hw,
+            hw_encoder: is_hw,
             encoder_name: name,
             summary,
         }
@@ -957,6 +1054,41 @@ pub fn probe_local_stream_capabilities() -> StreamCapabilities {
             summary: "No Windows Media Foundation H.264 encoder found".into(),
         }
     }
+}
+
+/// Set when a picture could not be decoded although the graphics card said it can.
+static HEVC_FAILED: AtomicBool = AtomicBool::new(false);
+
+/// Whether the graphics card of this PC shows HEVC video. Takes a moment the first time.
+pub fn decodes_hevc() -> bool {
+    static READY: OnceLock<bool> = OnceLock::new();
+    !HEVC_FAILED.load(Ordering::Relaxed)
+        && *READY.get_or_init(|| find_hevc_decoder().unwrap_or(false))
+}
+
+pub(crate) fn hevc_failed() {
+    HEVC_FAILED.store(true, Ordering::Relaxed);
+}
+
+#[cfg(test)]
+pub(crate) fn hevc_works_again() {
+    HEVC_FAILED.store(false, Ordering::Relaxed);
+}
+
+fn find_hevc_decoder() -> Result<bool, String> {
+    let (device, _) = crate::win_capture::create_d3d11_device()?;
+    let video: ID3D11VideoDevice = device.cast().map_err(|e| e.to_string())?;
+    // SAFETY: Asks a valid device about a format.
+    let can = unsafe {
+        video.CheckVideoDecoderFormat(&D3D11_DECODER_PROFILE_HEVC_VLD_MAIN, DXGI_FORMAT_NV12)
+    };
+    if !can.is_ok_and(|can| can.as_bool()) {
+        return Ok(false);
+    }
+    // Windows may lack the HEVC extension.
+    let manager = create_dxgi_device_manager(&device)?;
+    let decoder = MfVideoDecoder::new(VideoCodec::Hevc, 1280, 720, Some(&manager))?;
+    Ok(decoder.on_gpu())
 }
 
 /// After this many frames in a row that came out late, the encoder is not waited for any more.
@@ -990,6 +1122,10 @@ pub struct MfVideoEncoder {
     out_provides_samples: bool,
 }
 
+// SAFETY: Media Foundation objects may be used from any thread of the multithreaded apartment, which
+// `ensure_winrt_mta` keeps for the whole process. Only one thread at a time has the encoder.
+unsafe impl Send for MfVideoEncoder {}
+
 impl MfVideoEncoder {
     pub fn new(
         codec: VideoCodec,
@@ -1000,8 +1136,14 @@ impl MfVideoEncoder {
         d3d_manager: Option<&IMFDXGIDeviceManager>,
         allow_hardware: bool,
     ) -> Result<Self, String> {
+        crate::win_capture::ensure_winrt_mta();
         let mf = MfGuard::startup()?;
-        let candidates = enum_encoders(codec, allow_hardware);
+        let candidates = EncoderPlace::for_codec(codec, allow_hardware)
+            .iter()
+            .flat_map(|place| {
+                let is_hw = *place != EncoderPlace::Processor;
+                encoders(codec, *place).into_iter().map(move |a| (is_hw, a))
+            });
         let mut last_err = format!("no {} encoder candidates found", codec.name());
 
         for (is_hw, activate) in candidates {
@@ -1023,6 +1165,9 @@ impl MfVideoEncoder {
                 }
                 Err(err) => {
                     tracing::debug!(encoder = %name, %err, "encoder candidate skipped");
+                    if is_hw {
+                        forget_encoders();
+                    }
                     last_err = format!("{name}: {err}");
                 }
             }
@@ -1166,6 +1311,10 @@ impl MfVideoEncoder {
 
     pub fn is_hardware(&self) -> bool {
         self.is_hardware
+    }
+
+    pub fn codec(&self) -> VideoCodec {
+        self.codec
     }
 
     pub fn encoder_name(&self) -> &str {
@@ -1405,6 +1554,7 @@ pub enum DecodedVideoFrame {
 /// Low-latency Microsoft Media Foundation Video Decoder (`NV12` / DXVA GPU acceleration).
 pub struct MfVideoDecoder {
     _mf: MfGuard,
+    codec: VideoCodec,
     transform: IMFTransform,
     uses_d3d_output: bool,
     width: u32,
@@ -1502,6 +1652,7 @@ impl MfVideoDecoder {
 
         let mut dec = Self {
             _mf: mf,
+            codec,
             transform,
             uses_d3d_output,
             width,
@@ -1524,6 +1675,14 @@ impl MfVideoDecoder {
                 .map_err(|e| format!("dec START_OF_STREAM: {e}"))?;
         }
         Ok(dec)
+    }
+
+    pub fn codec(&self) -> VideoCodec {
+        self.codec
+    }
+
+    pub fn on_gpu(&self) -> bool {
+        self.uses_d3d_output
     }
 
     fn select_nv12_output_type(&mut self) -> Result<(), String> {
@@ -1766,7 +1925,13 @@ mod tests {
             Ok("hevc") => VideoCodec::Hevc,
             _ => VideoCodec::H264,
         };
-        for (is_hw, activate) in enum_encoders(codec, true) {
+        let everywhere = [EncoderPlace::AnyCard, EncoderPlace::Processor];
+        for (is_hw, activate) in everywhere.into_iter().flat_map(|place| {
+            let is_hw = place != EncoderPlace::Processor;
+            enum_encoders(codec, place)
+                .into_iter()
+                .map(move |a| (is_hw, a))
+        }) {
             let name = friendly_name_from_activate(&activate);
             let mut enc = match MfVideoEncoder::init_one(
                 &activate,
@@ -1926,6 +2091,67 @@ mod tests {
                     dec_time.as_secs_f64() * 1000.0 / COUNT as f64,
                     enc.encoder_name(),
                 );
+            }
+        }
+    }
+
+    /// Encoders work in blocks, so a window of any other size gets edges that must not show.
+    #[test]
+    #[ignore = "needs graphics cards that encode and decode HEVC"]
+    fn any_window_size_keeps_its_edges() {
+        let _mf = MfGuard::startup().unwrap();
+        let (device, _) = crate::win_capture::create_d3d11_device().unwrap();
+        let manager = create_dxgi_device_manager(&device).unwrap();
+        for codec in [VideoCodec::H264, VideoCodec::Hevc] {
+            for (w, h) in [
+                (938u32, 558u32),
+                (1000, 700),
+                (642, 382),
+                (1918, 1032),
+                (300, 200),
+            ] {
+                let mut enc = MfVideoEncoder::new(codec, w, h, 60, 20_000, None, true).unwrap();
+                assert_eq!(enc.codec(), codec);
+                let mut on_gpu = MfVideoDecoder::new(codec, w, h, Some(&manager)).unwrap();
+                let mut on_cpu = MfVideoDecoder::new(codec, w, h, None).unwrap();
+                // Bright, with a dark frame around it.
+                let mut nv12 = vec![128u8; (w * h * 3 / 2) as usize];
+                for (i, light) in nv12[..(w * h) as usize].iter_mut().enumerate() {
+                    let (x, y) = (i as u32 % w, i as u32 / w);
+                    let edge = x < 8 || y < 8 || x >= w - 8 || y >= h - 8;
+                    *light = if edge { 40 } else { 200 };
+                }
+                let size = (0, 0, w as i32, h as i32);
+                let (mut shown, mut checked) = (0, 0);
+                for i in 0..10 {
+                    for (packet, _) in enc.encode(None, Some(&nv12), i * 166_667).unwrap() {
+                        for picture in on_gpu.decode(&packet, i * 166_667).unwrap() {
+                            let DecodedVideoFrame::GpuTexture { crop, .. } = picture else {
+                                panic!("not decoded on the GPU");
+                            };
+                            assert_eq!(crop, size, "{} {w}x{h}", codec.name());
+                            shown += 1;
+                        }
+                        for picture in on_cpu.decode(&packet, i * 166_667).unwrap() {
+                            let DecodedVideoFrame::CpuNv12 {
+                                width, crop, data, ..
+                            } = picture
+                            else {
+                                panic!("decoded on the GPU");
+                            };
+                            assert_eq!(crop, size, "{} {w}x{h}", codec.name());
+                            let light = |x: u32, y: u32| data[(y * width + x) as usize];
+                            for (x, y) in [(w / 2, h - 1), (w - 1, h / 2), (w - 1, h - 1), (3, 3)] {
+                                assert!(light(x, y).abs_diff(40) < 12, "{} {x},{y}", light(x, y));
+                            }
+                            for (x, y) in [(w / 2, h - 12), (w - 12, h / 2), (w / 2, h / 2)] {
+                                assert!(light(x, y).abs_diff(200) < 12, "{} {x},{y}", light(x, y));
+                            }
+                            checked += 1;
+                        }
+                    }
+                }
+                assert!(shown >= 9 && checked >= 8, "{shown} {checked}");
             }
         }
     }

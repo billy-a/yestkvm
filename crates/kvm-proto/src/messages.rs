@@ -362,6 +362,10 @@ pub enum ControlMessage {
     WakeAdapters {
         adapters: Vec<WakeAdapter>,
     },
+    /// Which video the sender can show besides H.264. Sent at the start and whenever it changes.
+    VideoCodecs {
+        hevc: bool,
+    },
 }
 
 impl ControlMessage {
@@ -413,7 +417,8 @@ impl ControlMessage {
             | Self::DriverStatus { .. }
             | Self::FileError { .. }
             | Self::StayAwake
-            | Self::WakeAdapters { .. } => ControlPriority::Normal,
+            | Self::WakeAdapters { .. }
+            | Self::VideoCodecs { .. } => ControlPriority::Normal,
             Self::IconChunk { .. }
             | Self::ClipboardOffer { .. }
             | Self::ClipboardChunk { .. }

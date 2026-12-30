@@ -29,7 +29,8 @@ use crate::win_codec::{
 };
 #[cfg(target_os = "windows")]
 use crate::win_viewer::{
-    DxgiStreamViewer, ViewerControlHandle, close_hwnd, spawn_self_test_source_window,
+    DxgiStreamViewer, SendD3dManager, ViewerControlHandle, close_hwnd,
+    spawn_self_test_source_window,
 };
 
 /// Diagnostic report returned by `yestkvm stream self-test`.
@@ -69,7 +70,7 @@ impl SharedStats {
     }
 }
 
-/// Active outbound window or monitor stream handle (`WGC -> MF H.264 -> ChaCha20-Poly1305 TCP`).
+/// Active outbound window or monitor stream handle (`WGC -> MF encoder -> ChaCha20-Poly1305 TCP`).
 pub struct WindowStreamSenderHandle {
     stream_id: u64,
     window_id: WindowId,
@@ -89,6 +90,9 @@ pub struct WindowStreamSenderHandle {
 
 impl WindowStreamSenderHandle {
     /// Starts capturing & streaming `target` (window or monitor) over `tcp_stream` using `stream_key`.
+    /// `hevc` says whether the viewer can show HEVC, and may change while the stream runs.
+    /// Capture and encoder take a moment and start on their own thread. When they can't, the
+    /// reason comes through `on_ended`.
     #[allow(clippy::too_many_arguments)]
     pub fn start(
         stream_id: u64,
@@ -98,6 +102,7 @@ impl WindowStreamSenderHandle {
         src_w: u32,
         src_h: u32,
         preset: StreamQualityPreset,
+        hevc: Arc<AtomicBool>,
         stream_key: [u8; 32],
         tcp_stream: TcpStream,
         on_ended: Option<flume::Sender<(u64, String)>>,
@@ -105,8 +110,8 @@ impl WindowStreamSenderHandle {
         #[cfg(not(target_os = "windows"))]
         {
             let _ = (
-                stream_id, target, title, app_name, src_w, src_h, preset, stream_key, tcp_stream,
-                on_ended,
+                stream_id, target, title, app_name, src_w, src_h, preset, hevc, stream_key,
+                tcp_stream, on_ended,
             );
             Err("Per-window/display capture streaming is only implemented on Windows".into())
         }
@@ -138,8 +143,6 @@ impl WindowStreamSenderHandle {
             let stats_cap = stats.clone();
             let ended_cap = on_ended.clone();
 
-            let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
-
             let capture_thread = std::thread::Builder::new()
                 .name(format!("yestkvm-stream-enc-{stream_id}"))
                 .spawn(move || {
@@ -156,10 +159,10 @@ impl WindowStreamSenderHandle {
                         LiveQuality {
                             next: quality_cap,
                             bitrate_kbps: bitrate_cap,
+                            hevc,
                         },
                         slot_cap.clone(),
                         stats_cap,
-                        init_tx,
                     );
                     slot_cap.close();
                     if let Err(reason) = res
@@ -170,10 +173,6 @@ impl WindowStreamSenderHandle {
                     }
                 })
                 .map_err(|e| format!("spawn stream capture thread: {e}"))?;
-
-            init_rx.recv().map_err(|_| {
-                "stream capture/encoder thread aborted during startup".to_string()
-            })??;
 
             let stop_net = Arc::clone(&stop);
             let slot_net = Arc::clone(&slot);
@@ -282,6 +281,147 @@ impl Drop for WindowStreamSenderHandle {
 struct LiveQuality {
     next: Arc<Mutex<Option<StreamQualityPreset>>>,
     bitrate_kbps: Arc<AtomicU32>,
+    hevc: Arc<AtomicBool>,
+}
+
+/// What an encoder is opened for.
+#[cfg(target_os = "windows")]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+struct Setup {
+    codec: VideoCodec,
+    width: u32,
+    height: u32,
+    fps: u32,
+}
+
+#[cfg(target_os = "windows")]
+impl Setup {
+    fn open(
+        self,
+        kbps: u32,
+        d3d: Option<&windows::Win32::Media::MediaFoundation::IMFDXGIDeviceManager>,
+        hardware: bool,
+    ) -> Result<MfVideoEncoder, String> {
+        let encoder = MfVideoEncoder::new(
+            self.codec,
+            self.width,
+            self.height,
+            self.fps,
+            kbps,
+            d3d,
+            hardware,
+        )?;
+        encoder.force_keyframe();
+        Ok(encoder)
+    }
+}
+
+/// Opens encoders for one stream, and remembers when HEVC does not work here.
+#[cfg(target_os = "windows")]
+struct Encoders {
+    d3d: Option<SendD3dManager>,
+    viewer_has_hevc: Arc<AtomicBool>,
+    hevc_works: bool,
+    stats: SharedStats,
+    /// The next encoder. Opening one takes a third of a second or more, so the one in use goes on
+    /// until this is ready.
+    opening: Option<(Setup, flume::Receiver<Result<MfVideoEncoder, String>>)>,
+}
+
+#[cfg(target_os = "windows")]
+impl Encoders {
+    /// HEVC looks better at the same bitrate, so it is used when both PCs can.
+    fn codec(&self) -> VideoCodec {
+        if self.hevc_works && self.viewer_has_hevc.load(Ordering::Acquire) {
+            VideoCodec::Hevc
+        } else {
+            VideoCodec::H264
+        }
+    }
+
+    /// Opens an encoder right away, H.264 when HEVC does not work.
+    fn open(&mut self, setup: Setup, kbps: u32) -> Result<MfVideoEncoder, String> {
+        let d3d = self.d3d.as_ref().map(SendD3dManager::as_ref);
+        let encoder = match setup.open(kbps, d3d, true) {
+            Err(err) if setup.codec == VideoCodec::Hevc => {
+                tracing::info!(%err, "no HEVC, using H.264");
+                self.hevc_works = false;
+                let codec = VideoCodec::H264;
+                Setup { codec, ..setup }.open(kbps, d3d, true)?
+            }
+            opened => opened?,
+        };
+        self.note(&encoder);
+        Ok(encoder)
+    }
+
+    /// Opens another encoder after `broken` failed.
+    fn replace(
+        &mut self,
+        broken: &MfVideoEncoder,
+        setup: Setup,
+        kbps: u32,
+    ) -> Result<MfVideoEncoder, String> {
+        let codec = VideoCodec::H264;
+        let setup = Setup { codec, ..setup };
+        if broken.codec() == VideoCodec::Hevc {
+            self.hevc_works = false;
+            return self.open(setup, kbps);
+        }
+        let encoder = setup.open(kbps, None, false)?;
+        self.note(&encoder);
+        Ok(encoder)
+    }
+
+    /// Opens an encoder on another thread. Returns it when it is ready, so call this until then.
+    fn prepare(&mut self, setup: Setup, kbps: u32) -> Result<Option<MfVideoEncoder>, String> {
+        let Some((opening, ready)) = &self.opening else {
+            let (tx, rx) = flume::bounded(1);
+            let d3d = self.d3d.clone();
+            std::thread::Builder::new()
+                .name("yestkvm-stream-open".into())
+                .spawn(move || {
+                    let d3d = d3d.as_ref().map(SendD3dManager::as_ref);
+                    let _ = tx.send(setup.open(kbps, d3d, true));
+                })
+                .map_err(|e| format!("spawn encoder thread: {e}"))?;
+            self.opening = Some((setup, rx));
+            return Ok(None);
+        };
+        let opened = match ready.try_recv() {
+            Err(flume::TryRecvError::Empty) => return Ok(None),
+            Err(flume::TryRecvError::Disconnected) => Err("the encoder thread ended".into()),
+            Ok(opened) => opened,
+        };
+        let opening = *opening;
+        self.opening = None;
+        match opened {
+            Err(err) if opening.codec == VideoCodec::Hevc => {
+                tracing::info!(%err, "no HEVC, using H.264");
+                self.hevc_works = false;
+                Ok(None)
+            }
+            // The window changed again in the meantime.
+            _ if opening != setup => Ok(None),
+            Err(err) => Err(err),
+            Ok(encoder) => {
+                encoder.set_bitrate(kbps);
+                self.note(&encoder);
+                Ok(Some(encoder))
+            }
+        }
+    }
+
+    fn note(&self, encoder: &MfVideoEncoder) {
+        if let Ok(mut name) = self.stats.codec_name.lock() {
+            let codec = encoder.codec().name();
+            *name = if encoder.is_hardware() {
+                format!("{codec} HW ({})", encoder.encoder_name())
+            } else {
+                format!("{codec} SW")
+            };
+        }
+    }
 }
 
 /// Longest a look at repainted tiles may take before big repaints are no longer compared.
@@ -295,6 +435,10 @@ const LONGEST_STEP: Duration = Duration::from_millis(33);
 /// How often to look whether the network is ready for a picture that waits.
 #[cfg(target_os = "windows")]
 const HELD_BACK_POLL: Duration = Duration::from_millis(2);
+
+/// How long a viewer waits for a picture before it asks for H.264 instead of HEVC.
+#[cfg(target_os = "windows")]
+const HEVC_PATIENCE: Duration = Duration::from_secs(2);
 
 #[cfg(target_os = "windows")]
 #[allow(clippy::too_many_arguments)]
@@ -311,51 +455,38 @@ fn run_windows_capture_encode_loop(
     live: LiveQuality,
     slot: Arc<LatestFrameSlot>,
     stats: SharedStats,
-    init_tx: std::sync::mpsc::SyncSender<Result<(), String>>,
 ) -> Result<(), String> {
     let cap_res = match &target {
         StreamTarget::Window(wid) => WgcWindowCapture::open(wid.0),
         StreamTarget::Display { monitor_id, .. } => WgcWindowCapture::open_monitor(monitor_id),
     };
-    let mut cap = match cap_res {
-        Ok(c) => c,
-        Err(err) => {
-            let _ = init_tx.send(Err(err.clone()));
-            return Err(err);
-        }
-    };
+    let mut cap = cap_res?;
     let mut conv =
         D3D11VideoColorConverter::new(cap.d3d11_device().clone(), cap.d3d11_context().clone());
-    let d3d_mgr = create_dxgi_device_manager(cap.d3d11_device()).ok();
-    let mut encoder = match MfVideoEncoder::new(
-        VideoCodec::H264,
-        enc_w,
-        enc_h,
-        target_fps,
-        bitrate_kbps,
-        d3d_mgr.as_ref(),
-        true,
-    ) {
-        Ok(e) => e,
-        Err(err) => {
-            let _ = init_tx.send(Err(err.clone()));
-            return Err(err);
-        }
+    let mut encoders = Encoders {
+        d3d: create_dxgi_device_manager(cap.d3d11_device())
+            .ok()
+            .map(SendD3dManager),
+        viewer_has_hevc: live.hevc,
+        hevc_works: true,
+        stats: stats.clone(),
+        opening: None,
     };
-
-    if let Ok(mut g) = stats.codec_name.lock() {
-        *g = if encoder.is_hardware() {
-            format!("H.264 HW ({})", encoder.encoder_name())
-        } else {
-            "H.264 SW".to_string()
-        };
-    }
-    let _ = init_tx.send(Ok(()));
+    let mut current = Setup {
+        codec: encoders.codec(),
+        width: enc_w,
+        height: enc_h,
+        fps: target_fps,
+    };
+    let mut encoder = encoders.open(current, bitrate_kbps)?;
+    current.codec = encoder.codec();
 
     let (mut max_dims, mut target_fps) = (max_dims, target_fps);
     let frame_interval = |fps: u32| Duration::from_micros(1_000_000 / u64::from(fps.max(1)));
     let mut interval = frame_interval(target_fps);
     let (mut enc_w, mut enc_h) = (enc_w, enc_h);
+    // The size to encode at, which the encoder follows a moment later.
+    let mut size = (enc_w, enc_h);
     let mut resize_pending: Option<((u32, u32), Instant)> = None;
     let start = Instant::now();
     let mut seq = 1u64;
@@ -422,52 +553,47 @@ fn run_windows_capture_encode_loop(
             target_fps = u32::from(quality.max_fps());
             rate.set_most(quality.bitrate_kbps());
             interval = frame_interval(target_fps);
-            (enc_w, enc_h) = align_and_clamp_dimensions(src_w, src_h, max_dims.0, max_dims.1);
+            size = align_and_clamp_dimensions(src_w, src_h, max_dims.0, max_dims.1);
             resize_pending = None;
-            encoder = MfVideoEncoder::new(
-                VideoCodec::H264,
-                enc_w,
-                enc_h,
-                target_fps,
-                rate.kbps(),
-                d3d_mgr.as_ref(),
-                true,
-            )?;
-            encoder.force_keyframe();
+            encoder.set_bitrate(rate.kbps());
             live.bitrate_kbps.store(rate.kbps(), Ordering::Release);
-            stats.width.store(enc_w, Ordering::Release);
-            stats.height.store(enc_h, Ordering::Release);
-            tracing::info!(%quality, enc_w, enc_h, "stream quality changed");
+            tracing::info!(%quality, ?size, "stream quality changed");
         }
 
         // Follow resolution changes once the new size has settled, so a live window drag
-        // does not rebuild the encoder on every frame.
+        // does not open an encoder on every frame.
         let wanted = align_and_clamp_dimensions(src_w, src_h, max_dims.0, max_dims.1);
-        if wanted == (enc_w, enc_h) {
+        if wanted == size {
             resize_pending = None;
         } else {
             match resize_pending {
-                Some((size, since))
-                    if size == wanted && since.elapsed() >= Duration::from_millis(300) =>
+                Some((settled, since))
+                    if settled == wanted && since.elapsed() >= Duration::from_millis(300) =>
                 {
-                    (enc_w, enc_h) = wanted;
+                    size = wanted;
                     resize_pending = None;
-                    encoder = MfVideoEncoder::new(
-                        VideoCodec::H264,
-                        enc_w,
-                        enc_h,
-                        target_fps,
-                        rate.kbps(),
-                        d3d_mgr.as_ref(),
-                        true,
-                    )?;
-                    encoder.force_keyframe();
-                    stats.width.store(enc_w, Ordering::Release);
-                    stats.height.store(enc_h, Ordering::Release);
                 }
-                Some((size, _)) if size == wanted => {}
+                Some((settled, _)) if settled == wanted => {}
                 _ => resize_pending = Some((wanted, Instant::now())),
             }
+        }
+
+        // The viewer can say at any time whether it shows HEVC.
+        let next = Setup {
+            codec: encoders.codec(),
+            width: size.0,
+            height: size.1,
+            fps: target_fps,
+        };
+        if next != current
+            && let Some(ready) = encoders.prepare(next, rate.kbps())?
+        {
+            let old = std::mem::replace(&mut encoder, ready);
+            std::thread::spawn(move || drop(old));
+            current = next;
+            (enc_w, enc_h) = size;
+            stats.width.store(enc_w, Ordering::Release);
+            stats.height.store(enc_h, Ordering::Release);
         }
 
         // Tiles map to the window only while the video is the window cropped, not scaled.
@@ -546,29 +672,23 @@ fn run_windows_capture_encode_loop(
         last_encoded = now;
         let pts_hns = (encoder_time.as_micros() as i64).saturating_mul(10);
 
-        let packets = match encoder.encode(Some(&nv12_tex), nv12_cpu.as_deref(), pts_hns) {
-            Ok(p) => p,
-            Err(err) if encoder.is_hardware() => {
-                tracing::warn!(%err, "Hardware H.264 encode error; failing over to built-in SW MFT");
-                encoder = MfVideoEncoder::new(
-                    VideoCodec::H264,
-                    enc_w,
-                    enc_h,
-                    target_fps,
-                    rate.kbps(),
-                    None,
-                    false,
-                )?;
-                encoder.force_keyframe();
-                if let Ok(mut g) = stats.codec_name.lock() {
-                    *g = "H.264 SW (fallback)".to_string();
-                }
-                let (_, cpu_fallback) =
-                    conv.convert_bgra_to_nv12(&bgra_tex, src_w, src_h, enc_w, enc_h, true)?;
-                encoder.encode(None, cpu_fallback.as_deref(), pts_hns)?
+        let mut encoded = encoder.encode(Some(&nv12_tex), nv12_cpu.as_deref(), pts_hns);
+        // First H.264 instead of HEVC, then the processor instead of the graphics card.
+        for _ in 0..2 {
+            let Err(err) = &encoded else {
+                break;
+            };
+            if !encoder.is_hardware() {
+                break;
             }
-            Err(err) => return Err(err),
-        };
+            tracing::warn!(%err, encoder = %encoder.encoder_name(), "encoder failed, using another");
+            encoder = encoders.replace(&encoder, current, rate.kbps())?;
+            current.codec = encoder.codec();
+            let (nv12_tex, nv12_cpu) =
+                conv.convert_bgra_to_nv12(&bgra_tex, src_w, src_h, enc_w, enc_h, true)?;
+            encoded = encoder.encode(Some(&nv12_tex), nv12_cpu.as_deref(), pts_hns);
+        }
+        let packets = encoded?;
 
         for (payload, is_idr) in packets {
             let flags = if is_idr { FRAME_FLAG_KEYFRAME } else { 0 };
@@ -578,7 +698,7 @@ fn run_windows_capture_encode_loop(
                 width: enc_w,
                 height: enc_h,
                 flags,
-                codec: StreamCodec::H264AnnexB,
+                codec: encoder.codec().stream_codec(),
                 payload,
                 changed: std::mem::take(&mut changed_tiles),
             };
@@ -637,7 +757,45 @@ fn show_exact_tiles(exact: &crate::win_viewer::ExactTiles, pkt: &EncodedVideoFra
     exact.show(tiles.width, tiles.height, decoded);
 }
 
-/// Active inbound window or monitor stream handle (`ChaCha20-Poly1305 TCP -> MF H.264 Decoder -> DXGI Viewer`).
+/// What a viewer needs from the PC that streams to it.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum ViewerRequest {
+    /// A whole picture on this stream, because one could not be decoded.
+    Keyframe(u64),
+    /// No HEVC any more, because it does not decode here.
+    NoHevc,
+}
+
+#[cfg(target_os = "windows")]
+fn open_decoder(
+    codec: VideoCodec,
+    width: u32,
+    height: u32,
+    d3d: &windows::Win32::Media::MediaFoundation::IMFDXGIDeviceManager,
+) -> Result<MfVideoDecoder, String> {
+    let decoder = MfVideoDecoder::new(codec, width, height, Some(d3d));
+    match codec {
+        VideoCodec::H264 => decoder.or_else(|_| MfVideoDecoder::new(codec, width, height, None)),
+        // On the processor every picture of HEVC comes one picture late.
+        VideoCodec::Hevc => decoder.and_then(|d| {
+            if d.on_gpu() {
+                Ok(d)
+            } else {
+                Err("the graphics card does not decode HEVC".into())
+            }
+        }),
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn note_decoder(stats: &SharedStats, decoder: &MfVideoDecoder) {
+    if let Ok(mut name) = stats.codec_name.lock() {
+        let place = if decoder.on_gpu() { "DXVA" } else { "CPU" };
+        *name = format!("{} {place}", decoder.codec().name());
+    }
+}
+
+/// Active inbound window or monitor stream handle (`ChaCha20-Poly1305 TCP -> MF Decoder -> DXGI Viewer`).
 pub struct WindowStreamReceiverHandle {
     stream_id: u64,
     window_id: WindowId,
@@ -671,7 +829,7 @@ impl WindowStreamReceiverHandle {
         bitrate_kbps: u32,
         stream_key: [u8; 32],
         tcp_stream: TcpStream,
-        keyframe_req_tx: Option<flume::Sender<u64>>,
+        request_tx: Option<flume::Sender<ViewerRequest>>,
         on_ended: Option<flume::Sender<(u64, String)>>,
     ) -> Result<Self, String> {
         #[cfg(not(target_os = "windows"))]
@@ -688,7 +846,7 @@ impl WindowStreamReceiverHandle {
                 bitrate_kbps,
                 stream_key,
                 tcp_stream,
-                keyframe_req_tx,
+                request_tx,
                 on_ended,
             );
             Err("Per-window/display DXGI stream viewer is only implemented on Windows".into())
@@ -712,7 +870,7 @@ impl WindowStreamReceiverHandle {
 
             let stop = Arc::new(AtomicBool::new(false));
             let game_locked = Arc::new(AtomicBool::new(false));
-            let stats = SharedStats::new(width, height, "H.264 DXVA");
+            let stats = SharedStats::new(width, height, "H.264");
             let (decode_tx, decode_rx) = flume::bounded::<EncodedVideoFrame>(16);
 
             let stop_dec = Arc::clone(&stop);
@@ -724,7 +882,6 @@ impl WindowStreamReceiverHandle {
                 format!("{title} ({app_name})")
             };
             let ended_dec = on_ended.clone();
-            let kf_tx_dec = keyframe_req_tx;
 
             let (dec_init_tx, dec_init_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
 
@@ -745,15 +902,15 @@ impl WindowStreamReceiverHandle {
             let decode_thread = std::thread::Builder::new()
                 .name(format!("yestkvm-stream-dec-{stream_id}"))
                 .spawn(move || {
-                    let mut dec = match MfVideoDecoder::new(
-                        VideoCodec::H264,
-                        width,
-                        height,
-                        Some(d3d_mgr.as_ref()),
-                    )
-                    .or_else(|_| MfVideoDecoder::new(VideoCodec::H264, width, height, None))
-                    {
+                    let d3d = d3d_mgr.as_ref();
+                    let request = |what| {
+                        if let Some(tx) = &request_tx {
+                            let _ = tx.send(what);
+                        }
+                    };
+                    let mut dec = match open_decoder(VideoCodec::H264, width, height, d3d) {
                         Ok(d) => {
+                            note_decoder(&stats_dec, &d);
                             let _ = dec_init_tx.send(Ok(()));
                             d
                         }
@@ -766,6 +923,9 @@ impl WindowStreamReceiverHandle {
                     let mut fps_start = Instant::now();
                     let mut fps_count = 0u32;
                     let mut err_streak = 0u32;
+                    // Packets since the last picture, and when the first of them came.
+                    let mut without_picture = (0u32, Instant::now());
+                    let mut hevc_fails = false;
                     while !stop_dec.load(Ordering::Acquire) && !viewer.is_closed() {
                         locked_dec.store(viewer.is_game_locked(), Ordering::Release);
                         let pkt = match decode_rx.recv_timeout(Duration::from_millis(40)) {
@@ -777,13 +937,44 @@ impl WindowStreamReceiverHandle {
                             let _ = tiles_tx.send(pkt);
                             continue;
                         }
+                        let Some(codec) = pkt.codec.video() else {
+                            continue;
+                        };
                         stats_dec.width.store(pkt.width, Ordering::Release);
                         stats_dec.height.store(pkt.height, Ordering::Release);
                         viewer.video_changed_tiles(pkt.width, pkt.height, &pkt.changed);
+                        if codec == VideoCodec::Hevc && hevc_fails {
+                            // Sent before the other PC knew.
+                            continue;
+                        }
+                        if codec != dec.codec() {
+                            match open_decoder(codec, pkt.width, pkt.height, d3d) {
+                                Ok(new) => dec = new,
+                                Err(err) if codec == VideoCodec::Hevc => {
+                                    tracing::warn!(stream_id, %err, "no HEVC here");
+                                    hevc_fails = true;
+                                    crate::win_codec::hevc_failed();
+                                    request(ViewerRequest::NoHevc);
+                                    continue;
+                                }
+                                Err(err) => {
+                                    tracing::error!(stream_id, %err, "no decoder");
+                                    break;
+                                }
+                            }
+                            note_decoder(&stats_dec, &dec);
+                            err_streak = 0;
+                            without_picture.0 = 0;
+                        }
+                        if without_picture.0 == 0 {
+                            without_picture.1 = Instant::now();
+                        }
+                        without_picture.0 += 1;
                         match dec.decode(&pkt.payload, (pkt.pts_us as i64).saturating_mul(10)) {
                             Ok(frames) => {
                                 err_streak = 0;
                                 for f in frames {
+                                    without_picture.0 = 0;
                                     if viewer.present_frame(&f).is_err() {
                                         stop_dec.store(true, Ordering::Release);
                                         break;
@@ -796,11 +987,18 @@ impl WindowStreamReceiverHandle {
                                 err_streak += 1;
                                 if err_streak == 1 || err_streak.is_multiple_of(15) {
                                     dec.flush();
-                                    if let Some(ref tx) = kf_tx_dec {
-                                        let _ = tx.send(stream_id);
-                                    }
+                                    request(ViewerRequest::Keyframe(stream_id));
                                 }
                             }
+                        }
+                        if codec == VideoCodec::Hevc
+                            && without_picture.0 >= 8
+                            && without_picture.1.elapsed() >= HEVC_PATIENCE
+                        {
+                            tracing::warn!(stream_id, "HEVC shows no picture here");
+                            hevc_fails = true;
+                            crate::win_codec::hevc_failed();
+                            request(ViewerRequest::NoHevc);
                         }
 
                         if fps_start.elapsed() >= Duration::from_secs(1) {
@@ -817,7 +1015,8 @@ impl WindowStreamReceiverHandle {
                                 "Ctrl+Alt+G: Mouse Lock · F11: Fullscreen"
                             };
                             viewer.set_title(format!(
-                                "{title_base} | {fps_count} fps · H.264 · {lock_hint}"
+                                "{title_base} | {fps_count} fps · {} · {lock_hint}",
+                                dec.codec().name()
                             ));
                             fps_count = 0;
                             fps_start = Instant::now();
@@ -1010,7 +1209,8 @@ pub fn run_local_loopback_self_test(
             let tx_sock = tx_sock.map_err(|e| format!("connect loopback: {e}"))?;
             let (rx_sock, _) = rx_sock.map_err(|e| format!("accept loopback: {e}"))?;
 
-            let (kf_tx, kf_rx) = flume::unbounded();
+            let (request_tx, request_rx) = flume::unbounded();
+            let (ended_tx, ended_rx) = flume::unbounded();
             let mut receiver = WindowStreamReceiverHandle::start(
                 stream_id,
                 WindowId(hwnd_id),
@@ -1023,7 +1223,7 @@ pub fn run_local_loopback_self_test(
                 6_000,
                 key,
                 rx_sock,
-                Some(kf_tx),
+                Some(request_tx),
                 None,
             )?;
 
@@ -1035,14 +1235,15 @@ pub fn run_local_loopback_self_test(
                 640,
                 380,
                 StreamQualityPreset::Balanced,
+                Arc::default(),
                 key,
                 tx_sock,
-                None,
+                Some(ended_tx),
             )?;
 
             let end_at = Instant::now() + Duration::from_millis(duration_ms.max(800));
             while Instant::now() < end_at {
-                while kf_rx.try_recv().is_ok() {
+                while request_rx.try_recv().is_ok() {
                     sender.request_keyframe();
                 }
                 tokio::time::sleep(Duration::from_millis(30)).await;
@@ -1068,6 +1269,11 @@ pub fn run_local_loopback_self_test(
                 avg_fps: ((rx_stats.frames_processed * 1000) / duration_ms.max(800)) as u16,
                 duration_ms: duration_ms.max(800),
             };
+            if report.frames_encoded == 0
+                && let Ok((_, reason)) = ended_rx.try_recv()
+            {
+                return Err(reason);
+            }
             if report.frames_decoded == 0 {
                 return Err(format!(
                     "loopback produced {} encoded frames but 0 decoded frames",
@@ -1129,7 +1335,8 @@ pub fn run_display_loopback_self_test(
             let tx_sock = tx_sock.map_err(|e| format!("connect loopback: {e}"))?;
             let (rx_sock, _) = rx_sock.map_err(|e| format!("accept loopback: {e}"))?;
 
-            let (kf_tx, kf_rx) = flume::unbounded();
+            let (request_tx, request_rx) = flume::unbounded();
+            let (ended_tx, ended_rx) = flume::unbounded();
             let target = StreamTarget::Display {
                 monitor_id: chosen.monitor_id.clone(),
                 rect_x: chosen.x,
@@ -1156,7 +1363,7 @@ pub fn run_display_loopback_self_test(
                 StreamQualityPreset::Balanced.bitrate_kbps(),
                 key,
                 rx_sock,
-                Some(kf_tx),
+                Some(request_tx),
                 None,
             )?;
 
@@ -1168,14 +1375,15 @@ pub fn run_display_loopback_self_test(
                 src_w,
                 src_h,
                 StreamQualityPreset::Balanced,
+                Arc::default(),
                 key,
                 tx_sock,
-                None,
+                Some(ended_tx),
             )?;
 
             let end_at = Instant::now() + Duration::from_millis(duration_ms.max(800));
             while Instant::now() < end_at {
-                while kf_rx.try_recv().is_ok() {
+                while request_rx.try_recv().is_ok() {
                     sender.request_keyframe();
                 }
                 tokio::time::sleep(Duration::from_millis(30)).await;
@@ -1203,6 +1411,11 @@ pub fn run_display_loopback_self_test(
                 avg_fps: ((rx_stats.frames_processed * 1000) / duration_ms.max(800)) as u16,
                 duration_ms: duration_ms.max(800),
             };
+            if report.frames_encoded == 0
+                && let Ok((_, reason)) = ended_rx.try_recv()
+            {
+                return Err(reason);
+            }
             if report.frames_decoded == 0 {
                 return Err(format!(
                     "display loopback produced {} encoded frames but 0 decoded frames",
@@ -1217,6 +1430,140 @@ pub fn run_display_loopback_self_test(
 #[cfg(all(test, target_os = "windows"))]
 mod live_quality_tests {
     use super::*;
+
+    async fn connected() -> (TcpStream, TcpStream) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (tx, rx) = tokio::join!(
+            TcpStream::connect(listener.local_addr().unwrap()),
+            listener.accept()
+        );
+        (tx.unwrap(), rx.unwrap().0)
+    }
+
+    fn viewer(
+        size: (u32, u32),
+        socket: TcpStream,
+        requests: flume::Sender<ViewerRequest>,
+    ) -> WindowStreamReceiverHandle {
+        WindowStreamReceiverHandle::start(
+            5,
+            WindowId(1),
+            false,
+            StreamSpawnMode::NormalWindow,
+            "Codec test".into(),
+            "test".into(),
+            size.0,
+            size.1,
+            8_000,
+            [9; 32],
+            socket,
+            Some(requests),
+            None,
+        )
+        .unwrap()
+    }
+
+    async fn first_picture(receiver: &WindowStreamReceiverHandle) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while receiver.stats().frames_processed < 10 {
+            assert!(Instant::now() < deadline, "no picture");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// Counts the pictures shown in `time`, and the longest time without a new one.
+    async fn watch(receiver: &WindowStreamReceiverHandle, time: Duration) -> (u64, Duration) {
+        let start = Instant::now();
+        let first = receiver.stats().frames_processed;
+        let (mut last, mut since, mut gap) = (first, start, Duration::ZERO);
+        while start.elapsed() < time {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            let shown = receiver.stats().frames_processed;
+            if shown != last {
+                (last, since) = (shown, Instant::now());
+            }
+            gap = gap.max(since.elapsed());
+        }
+        (last - first, gap)
+    }
+
+    /// Needs graphics cards that encode and decode HEVC.
+    #[test]
+    #[ignore = "opens windows and uses the real encoder"]
+    fn a_running_stream_changes_its_codec() {
+        assert!(crate::decodes_hevc(), "no HEVC on this PC");
+        // The daemon looks for the encoders when it starts.
+        crate::probe_local_stream_capabilities();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let (hwnd, source) = spawn_self_test_source_window().unwrap();
+            let (tx, rx) = connected().await;
+            let (request_tx, request_rx) = flume::unbounded();
+            let mut receiver = viewer((640, 380), rx, request_tx);
+            let hevc = Arc::new(AtomicBool::new(false));
+            let mut sender = WindowStreamSenderHandle::start(
+                5,
+                StreamTarget::Window(WindowId(hwnd)),
+                "Codec test".into(),
+                "test".into(),
+                640,
+                380,
+                StreamQualityPreset::Balanced,
+                Arc::clone(&hevc),
+                [9; 32],
+                tx,
+                None,
+            )
+            .unwrap();
+            first_picture(&receiver).await;
+            for on in [false, true, false, true] {
+                hevc.store(on, Ordering::Release);
+                let (pictures, gap) = watch(&receiver, Duration::from_millis(1500)).await;
+                let (sent, got) = (sender.stats().codec_name, receiver.stats().codec_name);
+                eprintln!("{sent}, {got}: {pictures} pictures, longest gap {gap:?}");
+                let codec = if on { "HEVC" } else { "H.264" };
+                assert!(sent.starts_with(codec) && got.starts_with(codec));
+                assert!(gap < Duration::from_millis(200), "the picture froze");
+            }
+            assert_eq!(request_rx.drain().count(), 0, "nothing broke");
+            sender.stop();
+            receiver.stop();
+            close_hwnd(hwnd);
+            let _ = source.join();
+        });
+    }
+
+    #[test]
+    #[ignore = "opens a window, needs a graphics card"]
+    fn a_viewer_without_working_hevc_asks_for_h264() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let (mut tx, rx) = connected().await;
+            let (request_tx, request_rx) = flume::unbounded();
+            let mut receiver = viewer((640, 380), rx, request_tx);
+            let cipher = VideoFrameCipher::new(&[9; 32], 5, 1);
+            for seq in 1..=60 {
+                let frame = EncodedVideoFrame {
+                    seq,
+                    pts_us: seq * 50_000,
+                    width: 640,
+                    height: 380,
+                    flags: FRAME_FLAG_KEYFRAME,
+                    codec: StreamCodec::HevcAnnexB,
+                    payload: vec![0, 0, 0, 1, 0x26, 1, 0xAF, 7, 7, 7],
+                    changed: Vec::new(),
+                };
+                crate::write_encrypted_video_frame(&mut tx, &cipher, &frame)
+                    .await
+                    .unwrap();
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            receiver.stop();
+            crate::win_codec::hevc_works_again();
+            let asked = request_rx.drain().filter(|r| *r == ViewerRequest::NoHevc);
+            assert_eq!(asked.count(), 1);
+        });
+    }
 
     /// Needs a desktop and a GPU: `cargo test -p kvm-stream -- --ignored live_quality`.
     #[test]
@@ -1246,6 +1593,7 @@ mod live_quality_tests {
                 1280,
                 720,
                 low,
+                Arc::default(),
                 [7; 32],
                 tx.unwrap(),
                 None,
@@ -1384,6 +1732,7 @@ mod live_quality_tests {
                 cap_w,
                 cap_h,
                 StreamQualityPreset::from_str_lossy("custom native 60fps 20mbps"),
+                Arc::default(),
                 key,
                 tx.unwrap(),
                 None,

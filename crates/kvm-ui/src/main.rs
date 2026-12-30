@@ -791,6 +791,7 @@ fn apply_setup_snapshot(
     s.set_send_gamepad(options.send_gamepad);
     s.set_connect_on_start(options.connect_on_start);
     s.set_keep_awake(options.keep_awake);
+    s.set_hevc(options.hevc);
     s.set_app_size(options.get("app-size").unwrap_or_default().into());
     s.set_screen_scale((s.window().scale_factor() * 100.0).round() as i32);
     // Only after a change, so a refresh does not overwrite what is being typed.
@@ -3544,8 +3545,8 @@ mod tests {
         ui.set_microphone_checks(check_rows(&microphone));
         ui.set_gamepad_checks(check_rows(&Sharing::of_gamepads(&local, &peers)));
         ui.show().unwrap();
-        write_window_png(&window, 980, 1900, "settings-wide");
-        write_window_png(&window, 740, 1900, "settings-narrow");
+        write_window_png(&window, 980, 2200, "settings-wide");
+        write_window_png(&window, 740, 2200, "settings-narrow");
     }
 
     fn offscreen_window() -> Rc<slint::platform::software_renderer::MinimalSoftwareWindow> {

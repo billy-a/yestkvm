@@ -38,6 +38,9 @@ What it does:
   an Allow button. It asks for an administrator once and opens private networks only. `yestkvm diag` shows it too.
 - The mouse stays off a PC where it would be stuck: one that is locked, shows an administrator prompt or has not
   answered for two seconds. It comes back by itself when that happens while it is there, and the window says why.
+- **Sharper video (HEVC).** Apps from the other PC look better at the same bitrate when the graphics cards of both PCs
+  can do HEVC, which matters most on a slow network. Yest KVM finds that out by itself and uses H.264 otherwise. It can
+  be turned off in Settings > Window & display streaming.
 - **Wake a PC.** A paired PC that is asleep has a Wake button on the first page, and there is `yestkvm wake <PC>`. That
   PC needs a cable and has to allow its network adapter to wake it. Connect to it once with this version first.
 - **Keep the other PCs awake** (Settings, off until you turn it on). Connected PCs don't go to sleep while you use this
@@ -54,6 +57,10 @@ What it does:
   copy and paste does the same job.
 
 ### Fixed
+- Starting a stream, resizing a streamed app and changing the quality no longer freeze the picture, and the start no
+  longer holds up the mouse. On a laptop with two graphics cards that took up to three seconds. Yest KVM also starts
+  faster there.
+- On a slow network streamed apps wait less behind the mouse, and recover sooner when the network does.
 - Apps streamed from a PC with an AMD graphics card showed every change one picture late, so the last letter you typed
   could take a quarter of a second to appear. They also used up the whole bitrate on a still screen. Both came from
   padding that AMD's encoder adds, which is no longer sent.

@@ -26,7 +26,7 @@ pub use kvm_core::{
     VddState, WindowId,
 };
 pub use session::{
-    SelfTestReport, WindowStreamReceiverHandle, WindowStreamSenderHandle,
+    SelfTestReport, ViewerRequest, WindowStreamReceiverHandle, WindowStreamSenderHandle,
     run_display_loopback_self_test, run_local_loopback_self_test,
 };
 pub use transport::{
@@ -207,6 +207,14 @@ impl StreamCodec {
             Self::RawRgbaTest => "RGBA",
             Self::LosslessTiles => "PNG",
             Self::HevcAnnexB => "HEVC",
+        }
+    }
+
+    pub const fn video(self) -> Option<VideoCodec> {
+        match self {
+            Self::H264AnnexB => Some(VideoCodec::H264),
+            Self::HevcAnnexB => Some(VideoCodec::Hevc),
+            Self::RawRgbaTest | Self::LosslessTiles => None,
         }
     }
 }
@@ -461,6 +469,18 @@ pub fn probe_local_stream_capabilities() -> StreamCapabilities {
     }
 }
 
+/// Whether this PC shows HEVC video. Takes a moment the first time.
+pub fn decodes_hevc() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        win_codec::decodes_hevc()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
 /// Scales and aligns `(src_w, src_h)` to even H.264 macroblock-friendly dimensions clamped to `>= 64`.
 pub fn align_and_clamp_dimensions(src_w: u32, src_h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
     let sw = src_w.max(64);
@@ -580,7 +600,7 @@ pub fn derive_stream_auth_token(stream_key: &[u8; 32], stream_id: u64) -> [u8; 3
 }
 
 /// How the video of a stream is compressed.
-#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Copy, Clone, Debug, Default, Eq, Hash, PartialEq)]
 pub enum VideoCodec {
     #[default]
     H264,

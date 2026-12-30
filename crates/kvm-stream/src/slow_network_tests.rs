@@ -6,9 +6,9 @@
 use crate::win_viewer::close_hwnd;
 use crate::{
     EncodedVideoFrame, FRAME_FLAG_KEYFRAME, StreamCodec, StreamQualityPreset, StreamTarget,
-    VideoFrameCipher, WindowId, WindowStreamSenderHandle, read_encrypted_video_frame,
+    VideoCodec, VideoFrameCipher, WindowId, WindowStreamSenderHandle, read_encrypted_video_frame,
 };
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -20,6 +20,11 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::{
+    GetCurrentProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+    PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, PROCESS_POWER_THROTTLING_STATE,
+    ProcessPowerThrottling, SetProcessInformation,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
     HWND_BOTTOM, MSG, PostQuitMessage, RegisterClassW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
@@ -268,15 +273,40 @@ fn phase(got: &[Got], kbps: u32, from: Instant, to: Instant, zero: Instant) -> P
     }
 }
 
+/// Windows 11 gives a program without a visible window longer sleeps than it asks for, which the
+/// encoder of AMD feels too. Yest KVM turns that off during a session.
+fn keep_short_sleeps() {
+    let state = PROCESS_POWER_THROTTLING_STATE {
+        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+        StateMask: 0,
+    };
+    // SAFETY: `state` is what this information class takes.
+    let _ = unsafe {
+        SetProcessInformation(
+            GetCurrentProcess(),
+            ProcessPowerThrottling,
+            (&raw const state).cast(),
+            size_of_val(&state) as u32,
+        )
+    };
+}
+
 /// Streams a busy window for `phases` of `(megabits per second, seconds)`. 0 is no limit, which
 /// the first one has to be.
-pub(crate) fn stream_through(quality: &str, size: (i32, i32), phases: &[(f64, f64)]) -> Vec<Phase> {
+pub(crate) fn stream_through(
+    codec: VideoCodec,
+    quality: &str,
+    size: (i32, i32),
+    phases: &[(f64, f64)],
+) -> Vec<Phase> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .unwrap();
     // SAFETY: Paired below. The relay needs short sleeps.
     unsafe { timeBeginPeriod(1) };
+    keep_short_sleeps();
     let result = rt.block_on(async {
         let (window, thread) = spawn_busy_window(size.0, size.1);
         let socket = TcpSocket::new_v4().unwrap();
@@ -313,12 +343,12 @@ pub(crate) fn stream_through(quality: &str, size: (i32, i32), phases: &[(f64, f6
             size.0 as u32,
             size.1 as u32,
             StreamQualityPreset::from_str_lossy(quality),
+            Arc::new(AtomicBool::new(codec == VideoCodec::Hevc)),
             [3; 32],
             tx.unwrap(),
             None,
         )
         .unwrap();
-        eprintln!("{} at {quality}", sender.stats().codec_name);
         let mut edges = vec![Instant::now()];
         let mut rates = Vec::new();
         for (mbps, secs) in phases {
@@ -327,6 +357,9 @@ pub(crate) fn stream_through(quality: &str, size: (i32, i32), phases: &[(f64, f6
             edges.push(Instant::now());
             rates.push(sender.stats().bitrate_kbps);
         }
+        let used = sender.stats().codec_name;
+        eprintln!("{used} at {quality}");
+        assert!(used.starts_with(codec.name()));
         sender.stop();
         reader.abort();
         close_hwnd(window);
@@ -354,8 +387,18 @@ pub(crate) fn stream_through(quality: &str, size: (i32, i32), phases: &[(f64, f6
 #[test]
 #[ignore = "opens a window and uses the real encoder for half a minute"]
 fn slow_network_keeps_the_stream_current() {
+    keeps_current(VideoCodec::H264);
+}
+
+#[test]
+#[ignore = "opens a window and uses the real encoder for half a minute"]
+fn slow_network_keeps_an_hevc_stream_current() {
+    keeps_current(VideoCodec::Hevc);
+}
+
+fn keeps_current(codec: VideoCodec) {
     let limits = [(0.0, 3.0), (4.0, 8.0), (1.5, 6.0), (0.0, 8.0)];
-    let phases = stream_through("balanced", (1280, 720), &limits);
+    let phases = stream_through(codec, "balanced", (1280, 720), &limits);
     for ((limit, _), p) in limits.iter().zip(&phases) {
         eprintln!("limit {limit:>4} Mbps: {p:?}");
     }

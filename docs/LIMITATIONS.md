@@ -55,6 +55,7 @@ What Yest KVM 1.0 can't do, or only does under conditions. [Feature status](FEAT
 - Menus that reach outside the window are cut off, and need Windows 11 24H2 to show up at all.
 - Both PCs share one cursor and one active window while you use a streamed program.
 - Programs that block screenshots, such as some video services, show black.
+- HEVC needs a graphics card that can do it in both PCs, and Microsoft's HEVC Video Extensions on the PC that shows the window. Many PCs come with them. Without either, windows are sent as H.264.
 
 ## Sound, microphone and gamepads
 

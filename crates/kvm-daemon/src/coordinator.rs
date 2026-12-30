@@ -1939,7 +1939,8 @@ impl SessionCoordinator {
             | ControlMessage::WindowStreamQuality { .. }
             | ControlMessage::WindowStreamToggle { .. }
             | ControlMessage::WindowStreamRequest { .. }
-            | ControlMessage::WindowStreamDeclined { .. }) => {
+            | ControlMessage::WindowStreamDeclined { .. }
+            | ControlMessage::VideoCodecs { .. }) => {
                 if let Some(tx) = &self.stream_ev_tx {
                     let _ = tx.try_send(msg);
                 }

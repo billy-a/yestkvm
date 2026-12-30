@@ -801,6 +801,7 @@ export component SettingsWindow inherits Window {
     in-out property <bool> send-gamepad: false;
     in-out property <bool> connect-on-start: true;
     in-out property <bool> keep-awake;
+    in-out property <bool> hevc: true;
     in-out property <string> switch-hotkey: "";
     in-out property <string> lock-hotkey: "";
     // auto, or a Windows display scale in percent
@@ -3272,7 +3273,27 @@ export component SettingsWindow inherits Window {
                                 background: Theme.border-subtle;
                             }
 
-                            // Row 5: Virtual Display Driver (IddCx) Setup for apps sent to the other PC
+                            // Row 5: Codec
+                            OptionRow {
+                                title: "Sharper video (HEVC)";
+                                detail: "Used when the graphics cards of both PCs can. Turn it off if streamed apps flicker or stay black";
+                                WinToggle {
+                                    y: (parent.height - self.height) / 2;
+                                    enabled: root.window-streaming-enabled;
+                                    checked: root.hevc;
+                                    toggled => {
+                                        root.hevc = !root.hevc;
+                                        root.set-option("hevc", root.hevc ? "on" : "off");
+                                    }
+                                }
+                            }
+
+                            Rectangle {
+                                height: 1px;
+                                background: Theme.border-subtle;
+                            }
+
+                            // Row 6: Virtual Display Driver (IddCx) Setup for apps sent to the other PC
                             HorizontalLayout {
                                 padding-left: 14px;
                                 padding-right: 14px;

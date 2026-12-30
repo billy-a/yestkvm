@@ -202,7 +202,7 @@ When remote streaming or Unified Alt+Tab is explicitly enabled:
 4. Never block the UI thread on capture, IPC, or network I/O.
 5. Separate TCP control and UDP high-frequency input datagrams.
 6. Prioritize input events and focus requests over bulk icon/clipboard transfers.
-7. Use hardware acceleration (D3D11 + Media Foundation HW H.264) for streaming where available.
+7. Use hardware acceleration (D3D11 + Media Foundation hardware H.264 or HEVC) for streaming where available.
 8. Avoid unnecessary screen capture when streaming is off or inactive.
 9. Expose real measured RTT, jitter, packet counters, FPS, and encoder stats.
 10. Recover gracefully from latency spikes.
@@ -299,8 +299,8 @@ A UI toggle or control never counts as an implemented feature on its own.
 
 ### D. Display & Streaming Architecture
 
-1. Separates WGC/GDI capture, MF H.264 encode/decode, encrypted multiplexed TCP video framing, DXGI presentation, and input forwarding (`kvm-stream`).
-2. Uses hardware H.264 encoders (`AMF` / `NVENC` / `QSV`) with automatic built-in software MFT failover.
+1. Separates WGC/GDI capture, Media Foundation H.264 and HEVC encode/decode, encrypted multiplexed TCP video framing, DXGI presentation, and input forwarding (`kvm-stream`).
+2. Uses hardware encoders (`AMF` / `NVENC` / `QSV`). HEVC only when the viewer said its graphics card decodes it and the sender has a hardware encoder. When that fails in the middle of a stream, H.264 takes over, and in the end the software H.264 encoder of Windows.
 3. Offers quality presets (`Lite 30fps`, `Balanced 60fps`, `Game 60fps`). The virtual monitor gets the smallest size its driver has that the screen of the viewing PC fits in, and the scale that PC asks for: the one set under App size, or the scale of the screen the app is shown on. Setting the scale uses a request Microsoft does not document. When Windows refuses it, apps keep the scale they had.
 4. Uses `LatestFrameSlot` single-slot handoff so stale frames drop cleanly without adding latency.
 5. **Architectural honesty:** Remote display/window streaming renders inside a native DXGI window (`Yest KVM Remote Display Viewer` / `Yest KVM Streamed Window`) and does not pretend to create a kernel-native extended desktop across PCs.
