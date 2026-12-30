@@ -109,7 +109,11 @@ impl Worker {
         let mut next = Instant::now() + FIRST;
         loop {
             match self.asked.recv_deadline(next) {
-                Ok(Ask::Install) => self.install(),
+                Ok(Ask::Install) => {
+                    if self.install() {
+                        return;
+                    }
+                }
                 Ok(Ask::Check) => next = Instant::now() + self.check(true),
                 Err(flume::RecvTimeoutError::Timeout) => {
                     kvm_update::clean_up();
@@ -163,9 +167,10 @@ impl Worker {
         EVERY
     }
 
-    fn install(&self) {
+    /// Whether the installer is running and Yest KVM quits.
+    fn install(&self) -> bool {
         let Some(release) = &self.found else {
-            return;
+            return false;
         };
         self.show("downloading", 0, "");
         let mut shown = 0;
@@ -184,10 +189,12 @@ impl Worker {
                 // Nobody may change the file until this process has ended.
                 std::mem::forget(installer);
                 let _ = slint::quit_event_loop();
+                true
             }
             Err(err) => {
                 tracing::warn!(%err, "the update failed");
                 self.show("", 0, &err);
+                false
             }
         }
     }

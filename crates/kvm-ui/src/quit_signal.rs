@@ -128,5 +128,7 @@ mod tests {
             assert_eq!(name, format!("yestkvm{ending}"));
             assert!(script.contains(&format!("'{{#Folder}}{ending}'")));
         }
+        assert_eq!(kvm_ipc::DEFAULT_IPC_ENDPOINT, r"\\.\pipe\yestkvm-daemon");
+        assert!(script.contains(r"'\\.\pipe\{#Folder}-daemon'"));
     }
 }

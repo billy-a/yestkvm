@@ -47,7 +47,6 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0.19041
 SetupMutex={#Folder}-setup
-; Only for 1.0, which can't be asked to quit.
 CloseApplications=yes
 RestartApplications=no
 UninstallDisplayName={#Name}
@@ -103,6 +102,10 @@ const
   { Both are made by the running app, see quit_signal.rs. }
   RunningMutex = '{#Folder}-running';
   QuitEvent = '{#Folder}-quit';
+  { Any version has this one, also 1.0, which can't be asked to quit. }
+  Pipe = '\\.\pipe\{#Folder}-daemon';
+  StillOpen = 'Yest KVM is still open. Quit it from its icon next to the clock, then try again.';
+  ERROR_FILE_NOT_FOUND = 2;
   EVENT_MODIFY_STATE = 2;
   MsiUpgradeCode = '{#MsiCode}';
 
@@ -115,6 +118,8 @@ function SetEvent(Event: THandle): BOOL;
   external 'SetEvent@kernel32.dll stdcall';
 function CloseHandle(Handle: THandle): BOOL;
   external 'CloseHandle@kernel32.dll stdcall';
+function WaitNamedPipe(Name: String; Milliseconds: DWORD): BOOL;
+  external 'WaitNamedPipeW@kernel32.dll stdcall';
 function MsiEnumRelatedProducts(UpgradeCode: String; Reserved, Index: DWORD; Product: String): UINT;
   external 'MsiEnumRelatedProductsW@msi.dll stdcall setuponly';
 
@@ -151,10 +156,20 @@ begin
   Result := False;
 end;
 
+function PipeExists: Boolean;
+begin
+  Result := True;
+  if not WaitNamedPipe(Pipe, 1) then
+    Result := DLLGetLastError <> ERROR_FILE_NOT_FOUND;
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
-  if not QuitApp then
-    Result := 'Yest KVM is still open. Quit it from its icon next to the clock, then try again.';
+  while not QuitApp or PipeExists do
+    if WizardSilent or (MsgBox(StillOpen, mbInformation, MB_RETRYCANCEL) <> IDRETRY) then begin
+      Result := StillOpen;
+      exit;
+    end;
 end;
 
 procedure CurPageChanged(Page: Integer);
@@ -206,6 +221,5 @@ function InitializeUninstall: Boolean;
 begin
   Result := QuitApp;
   if not Result then
-    SuppressibleMsgBox('Yest KVM is still open. Quit it from its icon next to the clock, then try again.',
-      mbError, MB_OK, IDOK);
+    SuppressibleMsgBox(StillOpen, mbError, MB_OK, IDOK);
 end;
