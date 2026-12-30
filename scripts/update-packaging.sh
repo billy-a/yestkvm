@@ -10,6 +10,7 @@ hash_of() {
 }
 zip="$(hash_of zip)"
 msi="$(hash_of msi)"
+date="$(gh release view "v$ver" -R billy-a/yestkvm --json publishedAt -q '.publishedAt[:10]')"
 
 sed -i -E \
   -e "s/^(  \"version\": )\"[^\"]*\"/\1\"$ver\"/" \
@@ -20,6 +21,7 @@ sed -i -E \
   -e "s/^(PackageVersion: ).*/\1$ver/" \
   -e "s#download/v[^/]*/yestkvm-.*\.msi#download/v$ver/yestkvm-$ver-windows-x86_64.msi#" \
   -e "s/^( *InstallerSha256: ).*/\1${msi^^}/" \
+  -e "s/^(ReleaseDate: ).*/\1$date/" \
   -e "s#releases/tag/v.*#releases/tag/v$ver#" \
   packaging/winget/*.yaml
 git diff --stat packaging

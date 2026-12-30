@@ -917,9 +917,9 @@ fn release_packaging_manifests_are_valid_and_pre_signpath_safe() {
 
     for rel in [
         ".github/workflows/release.yml",
-        "packaging/winget/yestkvm.yaml",
-        "packaging/winget/yestkvm.installer.yaml",
-        "packaging/winget/yestkvm.locale.en-US.yaml",
+        "packaging/winget/billy-a.YestKVM.yaml",
+        "packaging/winget/billy-a.YestKVM.installer.yaml",
+        "packaging/winget/billy-a.YestKVM.locale.en-US.yaml",
         "packaging/macos/Entitlements.plist",
     ] {
         let content = std::fs::read_to_string(root.join(rel))

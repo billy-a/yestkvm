@@ -35,9 +35,9 @@ With immutable releases turned on in the repository settings, the files and the 
 
 ## After publishing
 
-Run `bash scripts/update-packaging.sh 1.0.0` and commit the result. It writes the version and the checksums into the Scoop and WinGet manifests. Leave the manifests on the last stable version for a pre-release.
+Run `bash scripts/update-packaging.sh 1.0.0` and commit the result. It writes the version, the checksums and the release date into the Scoop and WinGet manifests. Leave the manifests on the last stable version for a pre-release.
 
-For WinGet, test the manifest with `winget validate --manifest packaging/winget`, then send it to [microsoft/winget-pkgs](https://github.com/microsoft/winget-pkgs), one version per pull request.
+For WinGet, test the manifest with `winget validate --manifest packaging/winget`, then put the three files in `manifests/b/billy-a/YestKVM/<version>/` of a fork of [microsoft/winget-pkgs](https://github.com/microsoft/winget-pkgs) and open a pull request, one version each. The title is `New package: billy-a.YestKVM version 1.0.0` the first time and `Update: billy-a.YestKVM to 1.0.1` after that. Its template names the manifest schema to use.
 
 ## macOS
 
