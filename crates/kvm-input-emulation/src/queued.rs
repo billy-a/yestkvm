@@ -51,23 +51,45 @@ enum Job {
     Work(Box<dyn FnOnce() + Send>),
 }
 
-/// Movement goes out right away, because the caller looks at where the cursor is afterwards. It
-/// only queues up behind a click or wheel step, which belongs to the place it was made at.
+/// How many clicks, wheel steps and movements are in a queue. The sessions of a PC share it, as
+/// they share the cursor.
+#[derive(Clone, Debug, Default)]
+pub struct MouseJobs(Arc<AtomicUsize>);
+
+impl MouseJobs {
+    fn add(&self) {
+        self.0.fetch_add(1, Ordering::Release);
+    }
+
+    fn done(&self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+
+    fn any(&self) -> bool {
+        self.0.load(Ordering::Acquire) > 0
+    }
+}
+
+/// Movement goes out right away, unless there is a click or wheel step in the queue, which belongs
+/// to the place it was made at. Look at where the cursor is only when nothing is
+/// [pending](InputEmulation::mouse_pending).
 pub struct QueuedEmulation {
     direct: Box<dyn InputEmulation>,
     jobs: Option<Sender<Job>>,
-    /// Clicks, wheel steps and movement in the queue.
-    mouse_jobs: Arc<AtomicUsize>,
+    mouse_jobs: MouseJobs,
     finished: Receiver<()>,
 }
 
 impl QueuedEmulation {
     /// `queued` sends what waits in the queue and `direct` the rest.
-    pub fn new(direct: Box<dyn InputEmulation>, mut queued: Box<dyn InputEmulation>) -> Self {
+    pub fn new(
+        direct: Box<dyn InputEmulation>,
+        mut queued: Box<dyn InputEmulation>,
+        mouse_jobs: MouseJobs,
+    ) -> Self {
         let (jobs, next) = channel();
         let (finish, finished) = channel();
-        let mouse_jobs = Arc::new(AtomicUsize::new(0));
-        let waiting = Arc::clone(&mouse_jobs);
+        let waiting = mouse_jobs.clone();
         let spawned = std::thread::Builder::new()
             .name("yestkvm-input".into())
             .spawn(move || {
@@ -81,7 +103,7 @@ impl QueuedEmulation {
                                 // Not which key: it may be part of a password.
                                 EmulatedInputEvent::Key { .. } => ("keys", &mut keys),
                                 _ => {
-                                    waiting.fetch_sub(1, Ordering::Release);
+                                    waiting.done();
                                     ("clicks", &mut clicks)
                                 }
                             };
@@ -130,14 +152,23 @@ impl InputEmulation for QueuedEmulation {
         let Some(jobs) = &self.jobs else {
             return self.direct.emit(event);
         };
-        if moves && self.mouse_jobs.load(Ordering::Acquire) == 0 {
+        if moves && !self.mouse_jobs.any() {
             return self.direct.emit(event);
         }
-        if !matches!(event, EmulatedInputEvent::Key { .. }) {
-            self.mouse_jobs.fetch_add(1, Ordering::Release);
+        let for_mouse = !matches!(event, EmulatedInputEvent::Key { .. });
+        if for_mouse {
+            self.mouse_jobs.add();
         }
-        jobs.send(Job::Event(event))
-            .map_err(|_| EmulationError::Backend("the input thread is gone".into()))
+        jobs.send(Job::Event(event)).map_err(|_| {
+            if for_mouse {
+                self.mouse_jobs.done();
+            }
+            EmulationError::Backend("the input thread is gone".into())
+        })
+    }
+
+    fn mouse_pending(&self) -> bool {
+        self.mouse_jobs.any()
     }
 
     fn release_modifiers(&mut self, held: &[ModifierKey]) -> Result<(), EmulationError> {
@@ -212,7 +243,11 @@ mod tests {
     }
 
     fn queued(recorder: &Recorder) -> QueuedEmulation {
-        QueuedEmulation::new(Box::new(recorder.clone()), Box::new(recorder.clone()))
+        QueuedEmulation::new(
+            Box::new(recorder.clone()),
+            Box::new(recorder.clone()),
+            MouseJobs::default(),
+        )
     }
 
     const fn key(virtual_key: u32) -> EmulatedInputEvent {
@@ -276,8 +311,9 @@ mod tests {
             emulation.emit(event).unwrap();
         }
         assert!(!recorder.got().contains(&"move 1".into()));
+        assert!(emulation.mouse_pending());
         drop(busy);
-        while emulation.mouse_jobs.load(Ordering::Acquire) > 0 || recorder.got().len() < 5 {
+        while emulation.mouse_pending() || recorder.got().len() < 5 {
             std::thread::sleep(Duration::from_millis(1));
         }
         // Nothing is waiting any more, so this one goes out at once again.
@@ -340,6 +376,7 @@ mod tests {
         let mut emulation = QueuedEmulation::new(
             Box::new(WindowsInputEmulation::new()),
             Box::new(WindowsInputEmulation::new()),
+            MouseJobs::default(),
         );
         for _ in 0..2 {
             emulation.emit(key(0xE8)).unwrap();

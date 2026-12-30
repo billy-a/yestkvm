@@ -224,7 +224,7 @@ fn screen(peer: PeerId) -> MonitorRect {
 }
 
 /// Does what the session loop of the app does for one connection.
-fn run(mut coordinator: SessionCoordinator, desk: Arc<Desk>) -> JoinHandle<()> {
+fn run(mut coordinator: SessionCoordinator) -> JoinHandle<()> {
     tokio::task::spawn_local(async move {
         let mut tick = tokio::time::interval(Duration::from_millis(4));
         loop {
@@ -235,9 +235,8 @@ fn run(mut coordinator: SessionCoordinator, desk: Arc<Desk>) -> JoinHandle<()> {
                     }
                 }
                 _ = tick.tick() => {
-                    let (x, y) = desk.cursor();
                     if !coordinator.is_forwarding_active() {
-                        coordinator.process_local_cursor_pos(x, y);
+                        coordinator.watch_cursor();
                     }
                     coordinator.sync_clipboard_now().unwrap();
                 }
@@ -281,7 +280,7 @@ async fn link(left: &Pc, right: &Pc) -> [JoinHandle<()>; 2] {
         target_monitor_id: screen(r).id,
     });
     let [a, b] = coordinators;
-    [run(a, left.desk.clone()), run(b, right.desk.clone())]
+    [run(a), run(b)]
 }
 
 /// Runs a test with B at the left of A and C at its right. Gets the link between A and C.

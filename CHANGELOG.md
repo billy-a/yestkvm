@@ -82,6 +82,10 @@ What it does:
 - The cursor crosses to the other PC in the corners of the screen as well.
 - The cursor no longer disappears for a moment when it crosses quickly from a window that shows an app of the other PC.
   That window still sent its last mouse position, which took the cursor to the hidden monitor where the app is.
+- A click or scroll made just as the mouse went back to its own PC no longer lands on the PC it left. At the edge, that
+  PC could take the mouse for its own and keep it.
+- The cursor no longer stays on the hidden monitor when you drag something past the corner next to it with the mouse of
+  the other PC.
 - Pushing the cursor back over the edge right after it returned works. It had to move away from the edge first.
 - The cursor of the PC you are not using is hidden. Before, it waited at the edge of the screen, where it brought up
   "Show desktop" or turned into a hand on whatever was there.

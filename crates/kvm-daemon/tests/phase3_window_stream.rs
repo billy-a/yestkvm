@@ -5,7 +5,7 @@ use kvm_core::{
 use kvm_daemon::{MockClipboardProvider, SessionCoordinator};
 use kvm_discovery::{DeviceIdentity, InMemorySecretStore};
 use kvm_input_capture::mock::MockInputCapture;
-use kvm_input_emulation::queued::QueuedEmulation;
+use kvm_input_emulation::queued::{MouseJobs, QueuedEmulation};
 use kvm_input_emulation::{EmulatedInputEvent, EmulationError, InputEmulation};
 use kvm_proto::{
     ControlMessage, Decision, HybridConfig, HybridListener, HybridSession, PeerAuthPolicy,
@@ -1088,6 +1088,7 @@ async fn a_streamed_app_that_hangs_does_not_hold_up_the_mouse() {
     let emulation = QueuedEmulation::new(
         Box::new(SharedEmu(Arc::clone(&emitted))),
         Box::new(SharedEmu(Arc::clone(&emitted))),
+        MouseJobs::default(),
     );
     let mut coord = SessionCoordinator::start_full(
         Arc::clone(&sess_a),

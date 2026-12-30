@@ -49,6 +49,12 @@ pub trait InputEmulation: Send {
     /// Releases every modifier key in `held` to guarantee zero stuck keys on focus leave/disconnect.
     fn release_modifiers(&mut self, held: &[ModifierKey]) -> Result<(), EmulationError>;
 
+    /// Whether something the mouse was told to do is still on its way. The cursor is not where it
+    /// belongs until then.
+    fn mouse_pending(&self) -> bool {
+        false
+    }
+
     /// Does `work`, such as bringing a window to the front, before any input that comes after it.
     fn before_next(&mut self, work: Box<dyn FnOnce() + Send>) {
         work();

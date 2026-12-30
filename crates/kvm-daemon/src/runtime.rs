@@ -905,10 +905,13 @@ fn create_platform_capture() -> Box<dyn InputCapture> {
 fn create_platform_emulation() -> Box<dyn InputEmulation> {
     #[cfg(all(target_os = "windows", not(test)))]
     {
+        use kvm_input_emulation::queued::{MouseJobs, QueuedEmulation};
         use kvm_input_emulation::windows::WindowsInputEmulation;
-        Box::new(kvm_input_emulation::queued::QueuedEmulation::new(
+        static MOUSE_JOBS: OnceLock<MouseJobs> = OnceLock::new();
+        Box::new(QueuedEmulation::new(
             Box::new(WindowsInputEmulation::new()),
             Box::new(WindowsInputEmulation::new()),
+            MOUSE_JOBS.get_or_init(MouseJobs::default).clone(),
         ))
     }
     #[cfg(any(not(target_os = "windows"), test))]
@@ -6243,10 +6246,7 @@ async fn run_active_session(
             }
             _ = edge_tick.tick(), if !coordinator.topology().links().is_empty() && !coordinator.is_forwarding_active() => {
                 step("where the cursor is");
-                if let Some((x, y)) = coordinator.switcher().cursor_pos() {
-                    step("the screen edge");
-                    let _ = coordinator.process_local_cursor_pos(x, y);
-                }
+                let _ = coordinator.watch_cursor();
             }
             _ = cursor_tick.tick(), if coordinator.has_pointed_stream() => {
                 step("the cursor of a stream");

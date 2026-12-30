@@ -110,6 +110,9 @@ pub struct SessionCoordinator {
     /// The last movement seen there and when.
     last_visible_step: Option<(Instant, (i32, i32))>,
     landing: Option<Landing>,
+    /// Movement by the peer that may have led back over the edge. It could not be checked yet,
+    /// because it waits behind a click.
+    unchecked_step: Option<(i32, i32)>,
     /// How far the hand of the peer moved to the left and to the right since the mouse came in.
     visit: (i32, i32),
     last_hidden_cursor: Option<(i32, i32)>,
@@ -270,6 +273,7 @@ impl SessionCoordinator {
             last_visible_cursor: None,
             last_visible_step: None,
             landing: None,
+            unchecked_step: None,
             visit: (0, 0),
             last_hidden_cursor: None,
             last_viewer_mouse: None,
@@ -604,7 +608,7 @@ impl SessionCoordinator {
     pub fn keep_cursor_parked(&mut self) {
         const SETTLE: Duration = Duration::from_secs(3);
         let Some((px, py)) = self.parked else { return };
-        let Some((x, y)) = self.switcher.cursor_pos() else {
+        let Some((x, y)) = self.settled_cursor() else {
             return;
         };
         // A viewer on the other PC moves this cursor to use a streamed app.
@@ -1002,13 +1006,15 @@ impl SessionCoordinator {
             .any(|r| x >= r.0 && x < r.2 && y >= r.1 && y < r.3)
     }
 
-    /// The peer's mouse is on an app that is parked there.
+    /// The peer's mouse is on an app that is parked there. It uses the viewer for that, so not
+    /// when that mouse is on this PC.
     fn peer_uses_virtual_monitor(&self) -> bool {
         const PEER_ACTIVE: Duration = Duration::from_millis(250);
-        self.inbound_mouse_buttons.any_pressed()
-            || self
-                .last_viewer_mouse
-                .is_some_and(|t| t.elapsed() < PEER_ACTIVE)
+        !self.remote_controlling_us
+            && (self.inbound_mouse_buttons.any_pressed()
+                || self
+                    .last_viewer_mouse
+                    .is_some_and(|t| t.elapsed() < PEER_ACTIVE))
     }
 
     /// Where the cursor would have stopped without the virtual monitor, which touches a corner of
@@ -1136,10 +1142,64 @@ impl SessionCoordinator {
         }
     }
 
+    /// Whether input for the mouse of this PC is still on its way.
+    pub fn mouse_pending(&self) -> bool {
+        self.emulation.mouse_pending()
+    }
+
+    /// Where the cursor is. `None` while it is still to be moved: it would be seen where it was,
+    /// and then turn up at its new place as if a hand had moved it.
+    fn settled_cursor(&self) -> Option<(i32, i32)> {
+        if self.mouse_pending() {
+            return None;
+        }
+        self.switcher.cursor_pos()
+    }
+
+    /// Looks at where the cursor is and lets it cross to the peer. To be called often.
+    pub fn watch_cursor(&mut self) -> Option<(ScreenEdge, EdgeTransition)> {
+        if let Some(step) = self.unchecked_step.take() {
+            self.check_way_back(step);
+        }
+        let (x, y) = self.settled_cursor()?;
+        step("the screen edge");
+        self.process_local_cursor_pos(x, y)
+    }
+
+    /// Gives the mouse back when the peer's movement by `step` pushed it over the edge.
+    fn check_way_back(&mut self, (dx, dy): (i32, i32)) {
+        let too_early = self
+            .entered_at
+            .is_some_and(|t| t.elapsed() < self.return_grace);
+        if !self.remote_controlling_us || self.inbound_mouse_buttons.any_pressed() || too_early {
+            self.unchecked_step = None;
+            return;
+        }
+        let before = self.unchecked_step.take().unwrap_or_default();
+        let (dx, dy) = (dx.saturating_add(before.0), dy.saturating_add(before.1));
+        if self.mouse_pending() {
+            self.unchecked_step = Some((dx, dy));
+            return;
+        }
+        if let Some((x, y)) = self.place_after((dx, dy))
+            && let Some((edge, transition)) = self.edge_detector.check_return_edge(
+                &self.topology,
+                self.switcher.local_peer_id(),
+                self.session.peer_id(),
+                x,
+                y,
+                dx,
+                dy,
+            )
+        {
+            self.return_cursor(edge, &transition);
+        }
+    }
+
     /// Where the peer's movement by `step` took the cursor, or where it would be without the
     /// virtual monitor.
     fn place_after(&self, step: (i32, i32)) -> Option<(i32, i32)> {
-        let (x, y) = self.switcher.cursor_pos()?;
+        let (x, y) = self.settled_cursor()?;
         if !self.on_virtual_monitor(x, y) {
             return Some((x, y));
         }
@@ -1295,7 +1355,8 @@ impl SessionCoordinator {
         self.switcher.set_hidden_windows(hidden);
     }
 
-    /// Evaluates cursor position for screen-edge transition to the connected remote peer.
+    /// Evaluates cursor position for screen-edge transition to the connected remote peer. Use
+    /// [`Self::watch_cursor`], which knows when that position can be trusted.
     pub fn process_local_cursor_pos(
         &mut self,
         mut cursor_x: i32,
@@ -1470,6 +1531,7 @@ impl SessionCoordinator {
             self.came_home = Some(Instant::now());
         }
         self.entered_at = Some(Instant::now());
+        self.unchecked_step = None;
         self.visit = (0, 0);
         self.edge_detector.mark_returned();
     }
@@ -1584,24 +1646,8 @@ impl SessionCoordinator {
                         {
                             tracing::warn!(%err, "mouse delta skipped (UIPI or desktop state)");
                         }
-                        if self.remote_controlling_us
-                            && !relayed
-                            && !self.inbound_mouse_buttons.any_pressed()
-                            && self
-                                .entered_at
-                                .is_none_or(|t| t.elapsed() >= self.return_grace)
-                            && let Some((cx, cy)) = self.place_after((dx, dy))
-                            && let Some((edge, transition)) = self.edge_detector.check_return_edge(
-                                &self.topology,
-                                self.switcher.local_peer_id(),
-                                self.session.peer_id(),
-                                cx,
-                                cy,
-                                dx,
-                                dy,
-                            )
-                        {
-                            self.return_cursor(edge, &transition);
+                        if !relayed {
+                            self.check_way_back((dx, dy));
                         }
                         match deferred {
                             Some(SessionEvent::Control(msg)) => {
@@ -1843,10 +1889,15 @@ impl SessionCoordinator {
                 if self.relay(CapturedInputEvent::MouseButton { button, pressed }) {
                     return Ok(());
                 }
-                self.inbound_mouse_buttons.set_pressed(button, pressed);
                 if button == 1 && !pressed {
                     self.end_drag();
                 }
+                // Sent before the peer knew that it has its mouse back. The cursor only waits
+                // here, and a press at the edge would even look like a window dragged over it.
+                if !self.remote_controlling_us && !self.inbound_mouse_buttons.is_pressed(button) {
+                    return Ok(());
+                }
+                self.inbound_mouse_buttons.set_pressed(button, pressed);
                 if let Err(err) = self
                     .emulation
                     .emit(EmulatedInputEvent::MouseButton { button, pressed })
@@ -1856,7 +1907,9 @@ impl SessionCoordinator {
             }
             ControlMessage::MouseWheel { delta_x, delta_y } => {
                 self.last_input_activity = Instant::now();
-                if self.relay(CapturedInputEvent::MouseWheel { delta_x, delta_y }) {
+                if self.relay(CapturedInputEvent::MouseWheel { delta_x, delta_y })
+                    || !self.remote_controlling_us
+                {
                     return Ok(());
                 }
                 if let Err(err) = self

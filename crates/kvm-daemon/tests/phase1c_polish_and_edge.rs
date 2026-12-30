@@ -11,7 +11,7 @@ use kvm_daemon::{
 use kvm_discovery::{DeviceIdentity, InMemorySecretStore};
 use kvm_input_capture::mock::MockInputCapture;
 use kvm_input_capture::{CaptureConfig, CaptureError, CapturedInputEvent, InputCapture};
-use kvm_input_emulation::queued::QueuedEmulation;
+use kvm_input_emulation::queued::{MouseJobs, QueuedEmulation};
 use kvm_input_emulation::{EmulatedInputEvent, EmulationError, InputEmulation};
 use kvm_ipc::{
     DaemonConfigSummary, DiagnosticsSnapshot, DiscoveredPeerItem, IpcClient, IpcRequest,
@@ -314,6 +314,14 @@ impl WindowManager for SharedWindowMgr {
 
     fn input_blocked(&self) -> bool {
         self.0.input_blocked()
+    }
+
+    fn active_drag_window(&self) -> Option<WindowId> {
+        self.0.active_drag_window()
+    }
+
+    fn cancel_drag_and_clamp(&self, window_id: WindowId) {
+        self.0.cancel_drag_and_clamp(window_id);
     }
 
     fn stay_awake(&self, screen_too: bool) {
@@ -1376,6 +1384,9 @@ async fn held_mouse_button_blocks_accidental_edge_switch_and_releases_on_disconn
 
     // Dropping SessionCoordinator while inbound Button 2 is held also releases Button 2 locally.
     sess_a
+        .send_control(ControlMessage::ScreenEdgeEnter { x: 1, y: 540 })
+        .unwrap();
+    sess_a
         .send_control(kvm_proto::ControlMessage::MouseButton {
             button: 2,
             pressed: true,
@@ -1498,31 +1509,33 @@ async fn cursor_lock_pauses_edge_transitions_until_unlocked() {
 
 /// Moves the mock cursor the way Windows would, on a 1920x1080 monitor with another one, the
 /// virtual one, at its bottom right corner.
-/// The cursor of a PC, and how often it was put somewhere instead of moved. Another program there
-/// is slow to look at keys, and less so at the wheel.
+/// Another program is slow to look at keys and clicks, and less so at the wheel. The left button
+/// drags a window.
 #[derive(Clone)]
-struct CursorEmu(Arc<MockWindowManager>, Arc<AtomicU32>);
+struct CursorEmu(Arc<MockWindowManager>);
 
 impl InputEmulation for CursorEmu {
     fn emit(&mut self, event: EmulatedInputEvent) -> Result<(), EmulationError> {
         let (x, y) = self.0.cursor_pos().unwrap_or((960, 540));
         let next = match event {
-            EmulatedInputEvent::MouseMoveAbs { x, y } => {
-                self.1.fetch_add(1, Ordering::Relaxed);
-                (x, y)
-            }
+            EmulatedInputEvent::MouseMoveAbs { x, y } => (x, y),
             EmulatedInputEvent::MouseMoveDelta { dx, dy } => (x + dx, y + dy),
             EmulatedInputEvent::Key { .. } => {
                 std::thread::sleep(Duration::from_millis(40));
                 return Ok(());
             }
-            _ => {
+            EmulatedInputEvent::MouseButton { button, pressed } => {
+                // Windows counts the button as up before it is done with the click.
+                press(&self.0, button, pressed);
+                std::thread::sleep(Duration::from_millis(20));
+                return Ok(());
+            }
+            EmulatedInputEvent::MouseWheel { .. } => {
                 std::thread::sleep(Duration::from_millis(1));
                 return Ok(());
             }
         };
-        let virtual_monitor = next.0 >= 1920 && next.1 >= 1080;
-        self.0.set_cursor_pos(Some(if virtual_monitor {
+        self.0.set_cursor_pos(Some(if on_virtual_monitor(next) {
             next
         } else {
             (next.0.clamp(0, 1919), next.1.clamp(0, 1079))
@@ -1532,6 +1545,43 @@ impl InputEmulation for CursorEmu {
 
     fn release_modifiers(&mut self, _held: &[kvm_core::ModifierKey]) -> Result<(), EmulationError> {
         Ok(())
+    }
+}
+
+fn press(wm: &MockWindowManager, button: u8, pressed: bool) {
+    wm.set_mouse_button_held(pressed);
+    if button == 1 {
+        wm.set_dragged_window(pressed.then_some(WindowId(55)));
+    }
+}
+
+/// Counts how often the cursor was put somewhere on the real monitor instead of moved. On the
+/// virtual one the viewer of an app puts it.
+struct CountPlaced(QueuedEmulation, Arc<AtomicU32>);
+
+fn on_virtual_monitor((x, y): (i32, i32)) -> bool {
+    x >= 1920 && y >= 1080
+}
+
+impl InputEmulation for CountPlaced {
+    fn emit(&mut self, event: EmulatedInputEvent) -> Result<(), EmulationError> {
+        if matches!(event, EmulatedInputEvent::MouseMoveAbs { x, y } if !on_virtual_monitor((x, y)))
+        {
+            self.1.fetch_add(1, Ordering::Relaxed);
+        }
+        self.0.emit(event)
+    }
+
+    fn release_modifiers(&mut self, held: &[kvm_core::ModifierKey]) -> Result<(), EmulationError> {
+        self.0.release_modifiers(held)
+    }
+
+    fn mouse_pending(&self) -> bool {
+        self.0.mouse_pending()
+    }
+
+    fn before_next(&mut self, work: Box<dyn FnOnce() + Send>) {
+        self.0.before_next(work);
     }
 }
 
@@ -1562,15 +1612,17 @@ fn link(
         dpi_scale: DpiScale(100),
     };
     let start = |sess, id, wm: &Arc<MockWindowManager>, placed: &Arc<AtomicU32>| {
-        let emulation = CursorEmu(Arc::clone(wm), Arc::clone(placed));
+        let emulation = CursorEmu(Arc::clone(wm));
+        let queued = QueuedEmulation::new(
+            Box::new(emulation.clone()),
+            Box::new(emulation),
+            MouseJobs::default(),
+        );
         let mut coord = SessionCoordinator::start_full(
             sess,
             id,
             Box::new(MockInputCapture::new()),
-            Box::new(QueuedEmulation::new(
-                Box::new(emulation.clone()),
-                Box::new(emulation),
-            )),
+            Box::new(CountPlaced(queued, Arc::clone(placed))),
             Box::new(SharedWindowMgr(Arc::clone(wm))),
             Box::new(MockClipboardProvider::default()),
             None,
@@ -1604,69 +1656,67 @@ fn link(
     ([coord_a, coord_b], wms, placed)
 }
 
-async fn step_for(coord: &mut SessionCoordinator, wm: &MockWindowManager, rounds: usize) {
+async fn step_for(coord: &mut SessionCoordinator, rounds: usize) {
     for _ in 0..rounds {
         let _ = tokio::time::timeout(Duration::from_millis(15), coord.step()).await;
-        if !coord.is_forwarding_active()
-            && let Some((x, y)) = wm.cursor_pos()
-        {
-            let _ = coord.process_local_cursor_pos(x, y);
+        if !coord.is_forwarding_active() {
+            let _ = coord.watch_cursor();
         }
     }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn movement_sent_before_the_return_arrives_does_not_take_over_the_other_pc() {
-    let (mut coord_a, wm_a, mut coord_b, wm_b) = linked_pair().await;
+    let (mut coord_a, _wm_a, mut coord_b, wm_b) = linked_pair().await;
 
     assert!(coord_a.process_local_cursor_pos(1919, 540).is_some());
-    step_for(&mut coord_b, &wm_b, 4).await;
+    step_for(&mut coord_b, 4).await;
     assert!(coord_b.is_remote_controlling_us());
 
     // The mouse goes back over the left edge of PC-2 while PC-1 is busy closing a stream, so
     // PC-1 keeps sending movement for a while after PC-2 has handed the cursor back.
     for _ in 0..12 {
         coord_a.coalescer().push_delta(-400, -20);
-        step_for(&mut coord_b, &wm_b, 2).await;
+        step_for(&mut coord_b, 2).await;
     }
     assert!(
         !coord_b.is_forwarding_active(),
         "PC-2 must not start controlling PC-1 with PC-1's own mouse"
     );
 
-    step_for(&mut coord_a, &wm_a, 8).await;
-    step_for(&mut coord_b, &wm_b, 8).await;
+    step_for(&mut coord_a, 8).await;
+    step_for(&mut coord_b, 8).await;
     assert!(!coord_a.is_forwarding_active());
     assert!(!coord_a.is_remote_controlling_us());
 
     // The mouse can cross again.
     let _ = coord_a.process_local_cursor_pos(960, 540);
     assert!(coord_a.process_local_cursor_pos(1919, 540).is_some());
-    step_for(&mut coord_b, &wm_b, 4).await;
+    step_for(&mut coord_b, 4).await;
     let (before, _) = wm_b.cursor_pos().unwrap();
     coord_a.coalescer().push_delta(200, 0);
-    step_for(&mut coord_b, &wm_b, 4).await;
+    step_for(&mut coord_b, 4).await;
     assert!(coord_b.is_remote_controlling_us());
     assert_eq!(wm_b.cursor_pos().unwrap().0, before + 200);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn switching_away_while_controlled_does_not_block_the_edge_afterwards() {
-    let (mut coord_a, wm_a, mut coord_b, wm_b) = linked_pair().await;
+    let (mut coord_a, _wm_a, mut coord_b, _wm_b) = linked_pair().await;
     let (id_a, id_b) = (
         coord_a.switcher().local_peer_id(),
         coord_b.switcher().local_peer_id(),
     );
 
     assert!(coord_b.process_local_cursor_pos(0, 540).is_some());
-    step_for(&mut coord_a, &wm_a, 4).await;
+    step_for(&mut coord_a, 4).await;
     assert!(coord_a.is_remote_controlling_us());
 
     // Someone at PC-1 switches to a window on PC-2, then back to one here.
     coord_a.focus_window_via_ipc(id_b, WindowId(20));
-    step_for(&mut coord_b, &wm_b, 4).await;
+    step_for(&mut coord_b, 4).await;
     coord_a.focus_window_via_ipc(id_a, WindowId(10));
-    step_for(&mut coord_b, &wm_b, 4).await;
+    step_for(&mut coord_b, 4).await;
 
     assert!(!coord_a.is_remote_controlling_us());
     let _ = coord_a.process_local_cursor_pos(960, 540);
@@ -1675,14 +1725,14 @@ async fn switching_away_while_controlled_does_not_block_the_edge_afterwards() {
 
 #[tokio::test]
 async fn a_disconnect_by_the_user_reaches_the_other_pc() {
-    let (coord_a, _wm_a, mut coord_b, wm_b) = linked_pair().await;
+    let (coord_a, _wm_a, mut coord_b, _wm_b) = linked_pair().await;
     let (tx, rx) = flume::unbounded();
     coord_b.set_p2p_event_sender(tx);
 
     coord_a
         .send_control_message(kvm_proto::ControlMessage::SessionEnd)
         .unwrap();
-    step_for(&mut coord_b, &wm_b, 6).await;
+    step_for(&mut coord_b, 6).await;
 
     assert!(
         rx.drain()
@@ -1723,7 +1773,7 @@ async fn the_switch_hotkey_moves_control_over_and_back_without_moving_the_cursor
 
     // The first time PC-2 has no earlier place, so its cursor starts in the middle.
     coord_a.switch_pc();
-    step_for(&mut coord_b, &wm_b, 4).await;
+    step_for(&mut coord_b, 4).await;
     assert!(coord_a.is_forwarding_active() && coord_b.is_remote_controlling_us());
     assert_eq!(wm_a.cursor_pos(), Some((1919, 810)), "parked");
     assert_eq!(wm_a.cursor_cover(), Some((1919, 810)), "and hidden");
@@ -1731,9 +1781,9 @@ async fn the_switch_hotkey_moves_control_over_and_back_without_moving_the_cursor
     assert_eq!(wm_b.cursor_cover(), None);
 
     coord_a.coalescer().push_delta(-40, 60);
-    step_for(&mut coord_b, &wm_b, 4).await;
+    step_for(&mut coord_b, 4).await;
     coord_a.switch_pc();
-    step_for(&mut coord_b, &wm_b, 4).await;
+    step_for(&mut coord_b, 4).await;
     assert!(!coord_a.is_forwarding_active() && !coord_b.is_remote_controlling_us());
     assert_eq!(wm_a.cursor_pos(), Some((300, 200)));
     assert_eq!(wm_b.cursor_pos(), Some((1919, 810)), "parked");
@@ -1741,12 +1791,12 @@ async fn the_switch_hotkey_moves_control_over_and_back_without_moving_the_cursor
     assert_eq!(wm_b.cursor_cover(), Some((1919, 810)), "and hidden");
 
     coord_a.switch_pc();
-    step_for(&mut coord_b, &wm_b, 4).await;
+    step_for(&mut coord_b, 4).await;
     assert_eq!(wm_b.cursor_pos(), Some((920, 600)), "where it was left");
 
     // From PC-2's own keyboard the hotkey takes over PC-1 instead.
     coord_b.switch_pc();
-    step_for(&mut coord_a, &wm_a, 4).await;
+    step_for(&mut coord_a, 4).await;
     assert!(coord_b.is_forwarding_active() && coord_a.is_remote_controlling_us());
     assert!(!coord_a.is_forwarding_active() && !coord_b.is_remote_controlling_us());
 
@@ -1764,30 +1814,30 @@ async fn a_cursor_waiting_at_the_linked_edge_stays_there() {
 
     // Left there by the last connection.
     wm_a.set_cursor_pos(Some(place));
-    step_for(&mut coord_a, &wm_a, 2).await;
+    step_for(&mut coord_a, 2).await;
     assert!(!coord_a.is_forwarding_active(), "on connect");
 
     wm_b.set_cursor_pos(Some((700, 800)));
     coord_b.switch_pc();
-    step_for(&mut coord_a, &wm_a, 4).await;
+    step_for(&mut coord_a, 4).await;
     coord_b.switch_pc();
-    step_for(&mut coord_a, &wm_a, 4).await;
+    step_for(&mut coord_a, 4).await;
     assert_eq!(wm_a.cursor_pos(), Some(place));
     assert!(!coord_a.is_forwarding_active(), "after PC-2 went home");
 
     // The virtual monitor goes away and Windows moves the cursor for a moment.
     wm_a.set_cursor_pos(Some((960, 540)));
-    step_for(&mut coord_a, &wm_a, 2).await;
+    step_for(&mut coord_a, 2).await;
     coord_a.note_display_change();
     coord_a.keep_cursor_parked();
     assert_eq!(wm_a.cursor_pos(), Some(place));
-    step_for(&mut coord_a, &wm_a, 2).await;
+    step_for(&mut coord_a, 2).await;
     assert!(!coord_a.is_forwarding_active(), "after a display change");
 
     // Someone takes the mouse of PC-1 and pushes it against that edge.
     wm_a.set_cursor_pos(Some((1500, 1000)));
     coord_a.keep_cursor_parked();
-    step_for(&mut coord_a, &wm_a, 2).await;
+    step_for(&mut coord_a, 2).await;
     let (x, y) = place;
     assert!(coord_a.process_local_cursor_pos(x, y).is_some());
     assert!(coord_a.is_forwarding_active());
@@ -1806,9 +1856,9 @@ async fn a_waiting_cursor_that_windows_moved_goes_back_to_its_place() {
     assert_eq!(wm_a.cursor_pos(), place);
 
     // PC-2 waits while PC-1 uses its own mouse.
-    step_for(&mut coord_b, &wm_b, 4).await;
+    step_for(&mut coord_b, 4).await;
     coord_a.switch_pc();
-    step_for(&mut coord_b, &wm_b, 4).await;
+    step_for(&mut coord_b, 4).await;
     assert_eq!(wm_b.cursor_pos(), place);
     // The cursor moves first; that the monitors changed is only known a moment later.
     wm_b.set_cursor_pos(centre);
@@ -1853,7 +1903,7 @@ async fn an_app_window_the_mouse_has_left_does_not_pull_the_cursor_back() {
     };
 
     coord_a.send_control_message(at(65_535)).unwrap();
-    step_for(&mut coord_b, &wm_b, 3).await;
+    step_for(&mut coord_b, 3).await;
     assert_eq!(wm_b.cursor_pos(), Some((1799, 750)), "used from PC-1");
 
     // The window still reports where the mouse was when it has already crossed.
@@ -1862,21 +1912,21 @@ async fn an_app_window_the_mouse_has_left_does_not_pull_the_cursor_back() {
     coord_a
         .send_control_message(mouse(StreamInputEvent::MouseDelta { dx: 90, dy: 0 }))
         .unwrap();
-    step_for(&mut coord_b, &wm_b, 6).await;
+    step_for(&mut coord_b, 6).await;
     assert!(coord_b.is_remote_controlling_us());
     assert_eq!(wm_b.cursor_pos(), Some((1, 540)));
 
     // Back on PC-1 the window works again.
     coord_a.panic_reclaim();
-    step_for(&mut coord_b, &wm_b, 4).await;
+    step_for(&mut coord_b, 4).await;
     coord_a.send_control_message(at(0)).unwrap();
-    step_for(&mut coord_b, &wm_b, 3).await;
+    step_for(&mut coord_b, 3).await;
     assert_eq!(wm_b.cursor_pos(), Some((1000, 750)));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_fast_move_through_the_corner_next_to_the_virtual_monitor_crosses() {
-    let (mut coord_a, _wm_a, mut coord_b, wm_b) = linked_pair().await;
+    let (mut coord_a, _wm_a, mut coord_b, _wm_b) = linked_pair().await;
     coord_a.set_virtual_rects(vec![(1920, 1080, 3840, 2160)]);
 
     // Down along the screen and past its bottom: PC-2 is not there.
@@ -1891,37 +1941,58 @@ async fn a_fast_move_through_the_corner_next_to_the_virtual_monitor_crosses() {
     let (edge, at) = coord_a.process_local_cursor_pos(1930, 1085).unwrap();
     assert_eq!((edge, at.x), (ScreenEdge::Right, 1));
     assert!((1030..1080).contains(&at.y), "{}", at.y);
-    step_for(&mut coord_b, &wm_b, 4).await;
+    step_for(&mut coord_b, 4).await;
     assert!(coord_b.is_remote_controlling_us());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_mouse_goes_home_through_the_corner_next_to_the_virtual_monitor() {
     // PC-2 controls PC-1, whose right edge leads home. Its virtual monitor is at that corner.
-    let (mut coord_a, wm_a, mut coord_b, wm_b) = linked_pair().await;
+    let (mut coord_a, wm_a, mut coord_b, _wm_b) = linked_pair().await;
     let virtual_monitor = (1920, 1080, 3840, 2160);
     coord_a.set_virtual_rects(vec![virtual_monitor]);
     assert!(coord_b.process_local_cursor_pos(0, 1000).is_some());
-    step_for(&mut coord_a, &wm_a, 4).await;
+    step_for(&mut coord_a, 4).await;
     assert!(coord_a.is_remote_controlling_us());
     wm_a.set_cursor_pos(Some((1700, 1040)));
-    step_for(&mut coord_a, &wm_a, 1).await;
+    step_for(&mut coord_a, 1).await;
 
     coord_b.coalescer().push_delta(240, 50);
-    step_for(&mut coord_a, &wm_a, 4).await;
+    step_for(&mut coord_a, 4).await;
     assert!(!coord_a.is_remote_controlling_us());
-    step_for(&mut coord_b, &wm_b, 4).await;
+    step_for(&mut coord_b, 4).await;
     assert!(!coord_b.is_forwarding_active());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_drag_with_the_peers_mouse_does_not_get_lost_on_the_virtual_monitor() {
+    let (mut coord_a, wm_a, mut coord_b, _wm_b) = linked_pair().await;
+    coord_a.set_virtual_rects(vec![(1920, 1080, 3840, 2160)]);
+    assert!(coord_b.process_local_cursor_pos(0, 540).is_some());
+    step_for(&mut coord_a, 4).await;
+    assert!(coord_a.is_remote_controlling_us());
+    coord_b
+        .send_control_message(ControlMessage::MouseButton {
+            button: 1,
+            pressed: true,
+        })
+        .unwrap();
+    for (dx, dy) in [(-100, 500), (300, 80)] {
+        coord_b.coalescer().push_delta(dx, dy);
+        step_for(&mut coord_a, 4).await;
+    }
+    let at = wm_a.cursor_pos().unwrap();
+    assert!(!on_virtual_monitor(at), "nobody can see it at {at:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_cursor_crosses_again_soon_after_it_came_back() {
-    let (mut coord_a, wm_a, mut coord_b, wm_b) = linked_pair().await;
+    let (mut coord_a, _wm_a, mut coord_b, _wm_b) = linked_pair().await;
     assert!(coord_a.process_local_cursor_pos(1919, 540).is_some());
-    step_for(&mut coord_b, &wm_b, 4).await;
+    step_for(&mut coord_b, 4).await;
     coord_a.coalescer().push_delta(-3, 0);
-    step_for(&mut coord_b, &wm_b, 4).await;
-    step_for(&mut coord_a, &wm_a, 4).await;
+    step_for(&mut coord_b, 4).await;
+    step_for(&mut coord_a, 4).await;
     assert!(!coord_a.is_forwarding_active(), "a twitch of the hand");
 
     // It is only a few pixels from the edge, and pushing on has to work.
@@ -1931,19 +2002,19 @@ async fn the_cursor_crosses_again_soon_after_it_came_back() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_cursor_that_is_taken_back_to_where_it_waited_is_sent_home_again() {
-    let (mut coord_a, wm_a, mut coord_b, wm_b) = linked_pair().await;
+    let (mut coord_a, _wm_a, mut coord_b, wm_b) = linked_pair().await;
     for by_hotkey in [false, true] {
         wm_b.set_cursor_pos(Some((0, 540)));
         assert!(coord_b.process_local_cursor_pos(0, 540).is_some());
         let (x, y) = wm_b.cursor_pos().unwrap();
         assert!(x > 1800, "it waits on the other side");
-        step_for(&mut coord_a, &wm_a, 4).await;
+        step_for(&mut coord_a, 4).await;
         if by_hotkey {
             coord_b.switch_pc();
         } else {
             coord_b.coalescer().push_delta(3, 0);
-            step_for(&mut coord_a, &wm_a, 4).await;
-            step_for(&mut coord_b, &wm_b, 4).await;
+            step_for(&mut coord_a, 4).await;
+            step_for(&mut coord_b, 4).await;
         }
         assert!(!coord_b.is_forwarding_active());
         let home = wm_b.cursor_pos().unwrap();
@@ -1963,7 +2034,7 @@ async fn a_cursor_that_is_taken_back_to_where_it_waited_is_sent_home_again() {
             assert_eq!(coord_b.process_local_cursor_pos(at.0, at.1), None);
             assert_eq!(wm_b.cursor_pos(), Some(at));
         }
-        step_for(&mut coord_a, &wm_a, 4).await;
+        step_for(&mut coord_a, 4).await;
         tokio::time::sleep(Duration::from_millis(300)).await;
     }
 }
@@ -1972,14 +2043,14 @@ async fn a_cursor_that_is_taken_back_to_where_it_waited_is_sent_home_again() {
 async fn a_cursor_brought_home_by_the_hotkey_waits_at_the_edge() {
     let (mut coord_a, wm_a, _coord_b, _wm_b) = linked_pair().await;
     wm_a.set_cursor_pos(Some((1919, 540)));
-    step_for(&mut coord_a, &wm_a, 1).await;
+    step_for(&mut coord_a, 1).await;
     assert!(coord_a.is_forwarding_active());
     coord_a.switch_pc();
     assert_eq!(wm_a.cursor_pos(), Some((1919, 540)));
 
-    step_for(&mut coord_a, &wm_a, 2).await;
+    step_for(&mut coord_a, 2).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
-    step_for(&mut coord_a, &wm_a, 2).await;
+    step_for(&mut coord_a, 2).await;
     assert!(!coord_a.is_forwarding_active());
 }
 
@@ -1994,23 +2065,30 @@ fn send_movement_now(coord: &SessionCoordinator, dx: i32, dy: i32) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn movement_that_arrives_after_the_mouse_went_home_leaves_the_waiting_cursor_alone() {
+async fn input_that_arrives_after_the_mouse_went_home_leaves_the_waiting_cursor_alone() {
     // The mouse is on PC-2. PC-1 only waits, at the edge that leads there.
-    let (mut coord_a, wm_a, mut coord_b, wm_b) = linked_pair().await;
+    let (mut coord_a, wm_a, mut coord_b, _wm_b) = linked_pair().await;
+    coord_a.set_window_streaming_flags(true, true);
     assert!(coord_b.process_local_cursor_pos(0, 540).is_some());
-    step_for(&mut coord_a, &wm_a, 4).await;
+    step_for(&mut coord_a, 4).await;
     assert!(coord_a.is_remote_controlling_us());
     coord_b.coalescer().push_delta(90, 0);
-    step_for(&mut coord_a, &wm_a, 4).await;
-    step_for(&mut coord_b, &wm_b, 4).await;
-    step_for(&mut coord_a, &wm_a, 4).await;
+    step_for(&mut coord_a, 4).await;
+    step_for(&mut coord_b, 4).await;
+    step_for(&mut coord_a, 4).await;
     assert!(!coord_a.is_remote_controlling_us());
     let waits = wm_a.cursor_pos();
 
     send_movement_now(&coord_b, 60, -45);
-    step_for(&mut coord_a, &wm_a, 4).await;
+    let late_click = ControlMessage::MouseButton {
+        button: 1,
+        pressed: true,
+    };
+    coord_b.send_control_message(late_click).unwrap();
+    step_for(&mut coord_a, 4).await;
+    assert!(!wm_a.any_mouse_button_held(), "it was meant for PC-2");
     tokio::time::sleep(Duration::from_millis(300)).await;
-    step_for(&mut coord_a, &wm_a, 4).await;
+    step_for(&mut coord_a, 4).await;
     assert_eq!(
         (coord_a.is_forwarding_active(), wm_a.cursor_pos()),
         (false, waits),
@@ -2019,16 +2097,49 @@ async fn movement_that_arrives_after_the_mouse_went_home_leaves_the_waiting_curs
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_window_dragged_out_leaves_the_waiting_cursor_alone() {
+    // The mouse of PC-2 drags a window of PC-1 over the edge.
+    let (mut coord_a, wm_a, mut coord_b, _wm_b) = linked_pair().await;
+    coord_a.set_window_streaming_flags(true, true);
+    assert!(coord_b.process_local_cursor_pos(0, 540).is_some());
+    step_for(&mut coord_a, 4).await;
+    assert!(coord_a.is_remote_controlling_us());
+    coord_b
+        .send_control_message(ControlMessage::MouseButton {
+            button: 1,
+            pressed: true,
+        })
+        .unwrap();
+    coord_b.coalescer().push_delta(90, -300);
+    let end = tokio::time::Instant::now() + Duration::from_millis(300);
+    while tokio::time::Instant::now() < end {
+        // As often as a session does.
+        let _ = tokio::time::timeout(Duration::from_millis(4), coord_a.step()).await;
+        let _ = coord_a.watch_cursor();
+    }
+
+    assert_eq!(wm_a.active_drag_window(), None, "PC-2 has the window now");
+    assert_eq!(
+        (coord_a.is_forwarding_active(), wm_a.cursor_pos()),
+        (false, Some((1919, 810))),
+        "nobody touches the mouse of PC-1"
+    );
+    step_for(&mut coord_b, 4).await;
+    assert!(!coord_b.is_forwarding_active());
+    assert!(!coord_b.is_remote_controlling_us());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn movement_that_arrives_before_the_mouse_is_not_lost() {
     let (mut coord_a, _wm_a, mut coord_b, wm_b) = linked_pair().await;
     wm_b.set_cursor_pos(Some((1919, 810)));
     send_movement_now(&coord_a, 200, 10);
     send_movement_now(&coord_a, 100, 10);
-    step_for(&mut coord_b, &wm_b, 2).await;
+    step_for(&mut coord_b, 2).await;
     assert_eq!(wm_b.cursor_pos(), Some((1919, 810)), "not here yet");
 
     assert!(coord_a.process_local_cursor_pos(1919, 540).is_some());
-    step_for(&mut coord_b, &wm_b, 2).await;
+    step_for(&mut coord_b, 2).await;
     assert_eq!(wm_b.cursor_pos(), Some((301, 560)));
 }
 
@@ -2040,17 +2151,13 @@ async fn settle(coord: &mut SessionCoordinator, wm: &MockWindowManager, placed: 
         let state =
             |c: &SessionCoordinator| (c.is_forwarding_active(), c.is_remote_controlling_us());
         let before = (state(coord), placed.load(Ordering::Relaxed));
-        let on_virtual_monitor = |(x, y): (i32, i32)| x >= 1920 && y >= 1080;
         let mut hidden = wm.cursor_pos().is_some_and(on_virtual_monitor);
         let step = tokio::time::timeout(Duration::from_millis(3), coord.step()).await;
         let done = step.map(|result| result.unwrap()).is_err();
         // Movement that waited behind a wheel step may have arrived by now.
         hidden |= wm.cursor_pos().is_some_and(on_virtual_monitor);
-        if done
-            && !coord.is_forwarding_active()
-            && let Some((x, y)) = wm.cursor_pos()
-        {
-            let _ = coord.process_local_cursor_pos(x, y);
+        if done && !coord.is_forwarding_active() {
+            let _ = coord.watch_cursor();
         }
         // Someone who uses an app on the virtual monitor from the other PC takes the cursor there.
         hidden |= wm.cursor_pos().is_some_and(on_virtual_monitor);
@@ -2063,14 +2170,15 @@ async fn settle(coord: &mut SessionCoordinator, wm: &MockWindowManager, placed: 
     }
 }
 
-/// One hand on the mouse of PC-2, with fast and slow movement over both PCs. A window on PC-2
-/// shows an app that runs on the virtual monitor of PC-1. Nobody touches the mouse of PC-1.
-/// Returns how often the mouse changed PCs and what went wrong.
-async fn play(seed: u64, turns: u32, bad_network: bool) -> (u32, Vec<String>) {
+/// One hand on the mouse of PC-2, with fast and slow movement, clicks and dragged windows over
+/// both PCs. A window on PC-2 shows an app that runs on the virtual monitor of PC-1. Nobody
+/// touches the mouse of PC-1. Returns how often the mouse changed PCs, how often it took a window
+/// along, and what went wrong.
+async fn play(seed: u64, turns: u32, bad_network: bool) -> (u32, u32, Vec<String>) {
     let sessions = connect_sessions(bad_network.then(|| BadNetwork::new(seed))).await;
     let hand = Arc::clone(&sessions.3);
     let ([mut coord_a, mut coord_b], [wm_a, wm_b], [placed_a, placed_b]) = link(sessions);
-    let hidden = |at: Option<(i32, i32)>| at.is_some_and(|(x, y)| x >= 1920 && y >= 1080);
+    let hidden = |at: Option<(i32, i32)>| at.is_some_and(on_virtual_monitor);
     coord_a.set_virtual_rects(vec![(1920, 1080, 3840, 2160)]);
     coord_a.register_outbound_stream(
         9,
@@ -2082,9 +2190,13 @@ async fn play(seed: u64, turns: u32, bad_network: bool) -> (u32, Vec<String>) {
             rect_h: 1080,
         },
     );
+    coord_a.set_window_streaming_flags(true, true);
+    coord_b.set_window_streaming_flags(true, true);
     wm_a.set_cursor_pos(Some((1919, 810)));
     wm_b.set_cursor_pos(Some((900, 500)));
     let mut wrong = Vec::new();
+    let mut button = None;
+    let mut taken_along = 0;
     let mut random = Random(seed);
     let (mut dx, mut dy) = (0, 0);
     let mut crossings = 0;
@@ -2099,6 +2211,23 @@ async fn play(seed: u64, turns: u32, bad_network: bool) -> (u32, Vec<String>) {
             }
         }
         let on_pc1 = coord_b.is_forwarding_active();
+        let click = match button {
+            None if random.below(12) == 0 => Some((1 + random.below(2) as u8, true)),
+            Some(button) if random.below(3) == 0 => Some((button, false)),
+            _ => None,
+        };
+        if let Some((which, pressed)) = click {
+            button = pressed.then_some(which);
+            if on_pc1 {
+                hand.send_control(ControlMessage::MouseButton {
+                    button: which,
+                    pressed,
+                })
+                .unwrap();
+            } else {
+                press(&wm_b, which, pressed);
+            }
+        }
         if on_pc1 {
             let also = match random.below(8) {
                 0 | 1 => Some(ControlMessage::KeyEvent {
@@ -2128,23 +2257,36 @@ async fn play(seed: u64, turns: u32, bad_network: bool) -> (u32, Vec<String>) {
                         v_norm: ((y - 100) * 65_535 / 799) as u16,
                     },
                 );
+                if random.below(6) == 0 {
+                    for pressed in [true, false] {
+                        let event = StreamInputEvent::MouseButton { button: 2, pressed };
+                        coord_b.send_stream_input(9, event);
+                    }
+                }
             }
         }
         let before = (wm_a.cursor_pos(), wm_b.cursor_pos());
         let mut unasked = (0, 0);
-        let rests = random.below(12) == 0;
+        // A window goes along when it is held at the edge.
+        let rests = random.below(if button == Some(1) { 3 } else { 12 }) == 0;
         let rounds = match (bad_network, rests) {
             (true, false) => 1,
             // Long enough for everything that is still on its way.
             (true, true) => 40,
             (false, _) => 3,
         };
-        for round in 0..rounds {
+        let (mut round, mut late) = (0, false);
+        while round < rounds {
             unasked.1 += settle(&mut coord_b, &wm_b, &placed_b).await;
             unasked.0 += settle(&mut coord_a, &wm_a, &placed_a).await;
             let came_home = on_pc1 && !coord_a.is_remote_controlling_us();
-            if !bad_network && round == 1 && came_home && random.below(2) == 0 {
+            if !bad_network && round == 1 && came_home && !late && random.below(2) == 0 {
                 send_movement_now(&coord_b, dx, dy);
+                late = true;
+            }
+            // Clicks take their time.
+            if bad_network || !(coord_a.mouse_pending() || coord_b.mouse_pending()) {
+                round += 1;
             }
             if rests {
                 tokio::time::sleep(Duration::from_millis(if bad_network { 5 } else { 90 })).await;
@@ -2153,7 +2295,10 @@ async fn play(seed: u64, turns: u32, bad_network: bool) -> (u32, Vec<String>) {
         let after = (wm_a.cursor_pos(), wm_b.cursor_pos());
         let still_there = on_pc1 && coord_b.is_forwarding_active();
         let still_home = !on_pc1 && !coord_b.is_forwarding_active();
-        crossings += u32::from(!still_there && !still_home);
+        if !still_there && !still_home {
+            crossings += 1;
+            taken_along += u32::from(button == Some(1));
+        }
         let mut report = |what: &str| {
             wrong.push(format!(
                 "{turn}: {what}, {:?}, {before:?} to {after:?}",
@@ -2191,14 +2336,16 @@ async fn play(seed: u64, turns: u32, bad_network: bool) -> (u32, Vec<String>) {
         let moved = before
             .0
             .map(|(x, y)| ((x + dx).clamp(0, 1919), (y + dy).clamp(0, 1079)));
-        if !bad_network && still_there && after.0 != moved && !hidden(before.0) {
+        // With a button held it comes back from the virtual monitor to where it was.
+        let slipped = button.is_some() && hidden(before.0.map(|(x, y)| (x + dx, y + dy)));
+        if !bad_network && still_there && after.0 != moved && !hidden(before.0) && !slipped {
             report("the cursor of PC-1 went elsewhere");
         }
         if wrong.len() > 8 {
             break;
         }
     }
-    (crossings, wrong)
+    (crossings, taken_along, wrong)
 }
 
 /// More of it: `SEEDS=40 cargo test -p kvm-daemon only_the_hand -- --nocapture`
@@ -2207,8 +2354,8 @@ async fn play_often(bad_network: bool) {
     let seeds = seeds.unwrap_or(1);
     let mut total = 0;
     for seed in 1..=seeds {
-        let (crossings, wrong) = play(seed, 100, bad_network).await;
-        println!("seed {seed}: {crossings} crossings");
+        let (crossings, with_window, wrong) = play(seed, 150, bad_network).await;
+        println!("seed {seed}: {crossings} crossings, {with_window} with a window");
         assert!(wrong.is_empty(), "seed {seed}:\n{}", wrong.join("\n"));
         total += crossings;
     }
@@ -2230,7 +2377,7 @@ async fn only_the_hand_moves_the_mouse_over_a_bad_network() {
 async fn a_lost_connection_puts_the_cursor_back_where_it_left() {
     let (mut coord_a, wm_a, coord_b, _wm_b) = linked_pair().await;
     wm_a.set_cursor_pos(Some((1919, 300)));
-    step_for(&mut coord_a, &wm_a, 1).await;
+    step_for(&mut coord_a, 1).await;
     assert!(coord_a.is_forwarding_active());
     assert_eq!(wm_a.cursor_pos(), Some((1919, 810)), "it waits");
 
@@ -2241,15 +2388,11 @@ async fn a_lost_connection_puts_the_cursor_back_where_it_left() {
 }
 
 /// Lets both PCs work for a while, like their session loops do.
-async fn run_both(
-    [coord_a, coord_b]: [&mut SessionCoordinator; 2],
-    [wm_a, wm_b]: [&MockWindowManager; 2],
-    time: Duration,
-) {
+async fn run_both([coord_a, coord_b]: [&mut SessionCoordinator; 2], time: Duration) {
     let end = tokio::time::Instant::now() + time;
     while tokio::time::Instant::now() < end {
-        for (coord, wm) in [(&mut *coord_a, wm_a), (&mut *coord_b, wm_b)] {
-            step_for(coord, wm, 1).await;
+        for coord in [&mut *coord_a, &mut *coord_b] {
+            step_for(coord, 1).await;
             coord.leave_unusable_pc();
         }
     }
@@ -2259,13 +2402,12 @@ async fn run_both(
 async fn a_pc_that_gets_locked_gives_the_mouse_back() {
     let (mut coord_a, wm_a, mut coord_b, wm_b) = linked_pair().await;
     let short = Duration::from_millis(200);
-    let wms = [&*wm_a, &*wm_b];
     wm_a.set_cursor_pos(Some((1919, 300)));
-    run_both([&mut coord_a, &mut coord_b], wms, short).await;
+    run_both([&mut coord_a, &mut coord_b], short).await;
     assert!(coord_a.is_forwarding_active() && coord_b.is_remote_controlling_us());
 
     wm_b.set_input_blocked(true);
-    run_both([&mut coord_a, &mut coord_b], wms, short).await;
+    run_both([&mut coord_a, &mut coord_b], short).await;
     assert!(!coord_a.is_forwarding_active() && !coord_b.is_remote_controlling_us());
     let (x, _) = wm_a.cursor_pos().unwrap();
     assert!(
@@ -2283,7 +2425,7 @@ async fn a_pc_that_gets_locked_gives_the_mouse_back() {
 
     wm_b.set_input_blocked(false);
     wm_a.set_cursor_pos(Some((960, 540)));
-    run_both([&mut coord_a, &mut coord_b], wms, short).await;
+    run_both([&mut coord_a, &mut coord_b], short).await;
     assert_eq!(coord_a.peer_problem(), None);
     assert!(coord_a.process_local_cursor_pos(1919, 540).is_some());
 }
@@ -2292,16 +2434,16 @@ async fn a_pc_that_gets_locked_gives_the_mouse_back() {
 async fn a_pc_that_is_used_keeps_the_other_awake_when_asked_or_when_the_mouse_is_there() {
     let (mut coord_a, wm_a, mut coord_b, wm_b) = linked_pair().await;
     coord_a.keep_awake(false);
-    step_for(&mut coord_b, &wm_b, 3).await;
+    step_for(&mut coord_b, 3).await;
     assert_eq!((wm_a.kept_awake(), wm_b.kept_awake()), (vec![], vec![]));
 
     coord_a.keep_awake(true);
-    step_for(&mut coord_b, &wm_b, 3).await;
+    step_for(&mut coord_b, 3).await;
     assert_eq!((wm_a.kept_awake(), wm_b.kept_awake()), (vec![], vec![true]));
 
     coord_a.switch_pc();
     coord_a.keep_awake(false);
-    step_for(&mut coord_b, &wm_b, 3).await;
+    step_for(&mut coord_b, 3).await;
     assert_eq!(wm_a.kept_awake(), [true], "Windows sees no input here");
     assert_eq!(wm_b.kept_awake(), [true, true]);
     coord_a.switch_pc();
@@ -2310,20 +2452,19 @@ async fn a_pc_that_is_used_keeps_the_other_awake_when_asked_or_when_the_mouse_is
     wm_b.set_input_blocked(true);
     coord_b.leave_unusable_pc();
     coord_a.keep_awake(true);
-    step_for(&mut coord_b, &wm_b, 5).await;
+    step_for(&mut coord_b, 5).await;
     assert_eq!(wm_b.kept_awake(), [true, true, false]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_mouse_that_arrives_just_after_the_lock_goes_straight_back() {
-    let (mut coord_a, wm_a, mut coord_b, wm_b) = linked_pair().await;
+    let (mut coord_a, _wm_a, mut coord_b, wm_b) = linked_pair().await;
     wm_b.set_input_blocked(true);
     coord_b.leave_unusable_pc();
     // PC-1 has not heard of it yet.
     assert!(coord_a.process_local_cursor_pos(1919, 540).is_some());
     let time = Duration::from_millis(200);
-    let wms = [&*wm_a, &*wm_b];
-    run_both([&mut coord_a, &mut coord_b], wms, time).await;
+    run_both([&mut coord_a, &mut coord_b], time).await;
     assert!(!coord_a.is_forwarding_active() && !coord_b.is_remote_controlling_us());
 }
 
@@ -2404,15 +2545,9 @@ async fn locking_the_pc_with_the_mouse_brings_it_home_and_lets_go_of_the_keys() 
 async fn the_mouse_comes_home_from_a_pc_that_no_longer_answers() {
     let net = BadNetwork::new(7);
     let sessions = connect_sessions(Some(Arc::clone(&net))).await;
-    let ([mut coord_a, mut coord_b], [wm_a, wm_b], _) = link(sessions);
-    let wms = [&*wm_a, &*wm_b];
+    let ([mut coord_a, mut coord_b], [wm_a, _wm_b], _) = link(sessions);
     wm_a.set_cursor_pos(Some((1919, 300)));
-    run_both(
-        [&mut coord_a, &mut coord_b],
-        wms,
-        Duration::from_millis(1200),
-    )
-    .await;
+    run_both([&mut coord_a, &mut coord_b], Duration::from_millis(1200)).await;
     assert!(
         coord_a.is_forwarding_active(),
         "delays are no reason to go home"
@@ -2420,12 +2555,7 @@ async fn the_mouse_comes_home_from_a_pc_that_no_longer_answers() {
     assert!(coord_b.is_remote_controlling_us());
 
     net.cut(true);
-    run_both(
-        [&mut coord_a, &mut coord_b],
-        wms,
-        Duration::from_millis(2600),
-    )
-    .await;
+    run_both([&mut coord_a, &mut coord_b], Duration::from_millis(2600)).await;
     assert_eq!(coord_a.peer_problem(), Some(PeerProblem::Silent));
     assert!(!coord_a.is_forwarding_active());
     assert_eq!(wm_a.cursor_pos(), Some((1919, 300)));
@@ -2434,19 +2564,9 @@ async fn the_mouse_comes_home_from_a_pc_that_no_longer_answers() {
 
     net.cut(false);
     wm_a.set_cursor_pos(Some((960, 540)));
-    run_both(
-        [&mut coord_a, &mut coord_b],
-        wms,
-        Duration::from_millis(1200),
-    )
-    .await;
+    run_both([&mut coord_a, &mut coord_b], Duration::from_millis(1200)).await;
     assert!(!coord_a.is_remote_controlling_us() && !coord_b.is_remote_controlling_us());
     wm_a.set_cursor_pos(Some((1919, 540)));
-    run_both(
-        [&mut coord_a, &mut coord_b],
-        wms,
-        Duration::from_millis(1200),
-    )
-    .await;
+    run_both([&mut coord_a, &mut coord_b], Duration::from_millis(1200)).await;
     assert!(coord_a.is_forwarding_active() && coord_b.is_remote_controlling_us());
 }
