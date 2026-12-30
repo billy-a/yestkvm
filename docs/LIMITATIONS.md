@@ -54,7 +54,6 @@ What Yest KVM 1.0 can't do, or only does under conditions. [Feature status](FEAT
 - Off by default, and with one PC at a time. The same goes for Alt+Tab over both PCs and for direct Wi-Fi.
 - What you see is a video of the window. The program keeps running on the first PC and closes with it.
 - To take a window off the first screen, the free Virtual Display Driver is needed. Settings installs it.
-- When the first window goes to the other PC, the mouse can stop for two to three seconds. Windows turns on the virtual monitor then and holds up every program. The next windows don't have that.
 - At most four windows at once. Windows of administrator programs can't be moved.
 - Menus that reach outside the window are cut off, and need Windows 11 24H2 to show up at all.
 - Both PCs share one cursor and one active window while you use a streamed program.

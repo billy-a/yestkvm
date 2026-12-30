@@ -43,7 +43,7 @@ cargo run -p kvm-update --example sign_release -- back-up <file>
 cargo run -p kvm-update --example sign_release -- restore <file>
 ```
 
-Whoever has the file can sign updates. If it gets into other hands, make a new key with `new-key`, put its public half in `PUBLIC_KEY`, and release a version that people install by hand.
+Write the file outside of this repository, git doesn't ignore it. Whoever has it can sign updates. If it gets into other hands, make a new key with `new-key`, put its public half in `PUBLIC_KEY`, and release a version that people install by hand.
 
 ## Trying an update before it is published
 
