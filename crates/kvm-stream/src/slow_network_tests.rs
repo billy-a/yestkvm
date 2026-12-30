@@ -38,6 +38,7 @@ const NOISE_H: usize = 180;
 
 /// Moving noise, about as hard to compress as a video.
 static NOISE: Mutex<(u64, Vec<u32>)> = Mutex::new((1, Vec::new()));
+static MOVING: AtomicBool = AtomicBool::new(true);
 
 unsafe extern "system" fn busy_proc(
     window: HWND,
@@ -47,9 +48,11 @@ unsafe extern "system" fn busy_proc(
 ) -> LRESULT {
     match msg {
         WM_TIMER => {
-            // SAFETY: Repaints the test's own window.
-            unsafe {
-                let _ = InvalidateRect(Some(window), None, false);
+            if MOVING.load(Ordering::Acquire) {
+                // SAFETY: Repaints the test's own window.
+                unsafe {
+                    let _ = InvalidateRect(Some(window), None, false);
+                }
             }
             LRESULT(0)
         }
@@ -293,7 +296,7 @@ fn keep_short_sleeps() {
 }
 
 /// Streams a busy window for `phases` of `(megabits per second, seconds)`. 0 is no limit, which
-/// the first one has to be.
+/// the first one has to be. The window stands still in phases of less than a second.
 pub(crate) fn stream_through(
     codec: VideoCodec,
     quality: &str,
@@ -307,6 +310,8 @@ pub(crate) fn stream_through(
     // SAFETY: Paired below. The relay needs short sleeps.
     unsafe { timeBeginPeriod(1) };
     keep_short_sleeps();
+    // The daemon looks for the encoders when it starts.
+    crate::probe_local_stream_capabilities();
     let result = rt.block_on(async {
         let (window, thread) = spawn_busy_window(size.0, size.1);
         let socket = TcpSocket::new_v4().unwrap();
@@ -353,6 +358,7 @@ pub(crate) fn stream_through(
         let mut rates = Vec::new();
         for (mbps, secs) in phases {
             bits.store((mbps * 1e6) as u64, Ordering::Release);
+            MOVING.store(*secs >= 1.0, Ordering::Release);
             tokio::time::sleep(Duration::from_secs_f64(*secs)).await;
             edges.push(Instant::now());
             rates.push(sender.stats().bitrate_kbps);
@@ -394,6 +400,28 @@ fn slow_network_keeps_the_stream_current() {
 #[ignore = "opens a window and uses the real encoder for half a minute"]
 fn slow_network_keeps_an_hevc_stream_current() {
     keeps_current(VideoCodec::Hevc);
+}
+
+/// A window that stands still for a moment gets sent again in exact pixels, which is a lot.
+#[test]
+#[ignore = "opens a window and uses the real encoder"]
+fn moving_on_does_not_wait_for_exact_pixels() {
+    let limits = [
+        (0.0, 3.0),
+        (2.0, 4.0),
+        (2.0, 0.8),
+        (2.0, 3.0),
+        (2.0, 0.6),
+        (2.0, 3.0),
+    ];
+    let phases = stream_through(VideoCodec::H264, "balanced", (1280, 720), &limits);
+    for (limit, p) in limits.iter().zip(&phases) {
+        eprintln!("{limit:?}: {p:?}");
+    }
+    for p in [&phases[3], &phases[5]] {
+        assert!(p.longest_gap_ms < 700, "the video waited: {p:?}");
+        assert!(p.fps > 15.0, "frames keep coming: {p:?}");
+    }
 }
 
 fn keeps_current(codec: VideoCodec) {

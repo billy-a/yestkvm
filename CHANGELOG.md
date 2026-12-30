@@ -60,7 +60,8 @@ What it does:
 - Starting a stream, resizing a streamed app and changing the quality no longer freeze the picture, and the start no
   longer holds up the mouse. On a laptop with two graphics cards that took up to three seconds. Yest KVM also starts
   faster there.
-- On a slow network streamed apps wait less behind the mouse, and recover sooner when the network does.
+- On a slow network streamed apps wait less behind the mouse, and recover sooner when the network does. Scrolling on
+  after a short stop no longer freezes them for seconds, while the sharp text of what was on the screen before was sent.
 - Apps streamed from a PC with an AMD graphics card showed every change one picture late, so the last letter you typed
   could take a quarter of a second to appear. They also used up the whole bitrate on a still screen. Both came from
   padding that AMD's encoder adds, which is no longer sent.

@@ -277,6 +277,8 @@ struct Queue {
     lossless: Option<EncodedVideoFrame>,
     /// Since when the sender waits for the network to take something.
     writing: Option<Instant>,
+    /// What it takes is a lossless frame.
+    writing_lossless: bool,
     used: LinkUse,
 }
 
@@ -304,10 +306,11 @@ impl LatestFrameSlot {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Whether everything before was handed to the network, so a frame encoded now leaves at once.
+    /// Whether all video before was handed to the network, so a frame encoded now leaves at once.
+    /// During a lossless frame it leaves right after it, before the next one of those.
     pub fn ready(&self) -> bool {
         let queue = self.queue();
-        queue.video.is_empty() && queue.writing.is_none()
+        queue.video.is_empty() && (queue.writing.is_none() || queue.writing_lossless)
     }
 
     /// Queues `frame`. When far too many wait, they are dropped and it returns `true`: the next
@@ -360,6 +363,7 @@ impl LatestFrameSlot {
                 let mut queue = self.queue();
                 if let Some(frame) = queue.video.pop_front().or_else(|| queue.lossless.take()) {
                     queue.writing = Some(Instant::now());
+                    queue.writing_lossless = frame.codec == crate::StreamCodec::LosslessTiles;
                     return Some(frame);
                 }
             }
@@ -471,6 +475,23 @@ mod tests {
         slot.written(5, true);
         assert!(slot.ready());
         assert_eq!(slot.take_use().bytes, 15);
+
+        // Exact tiles come one after the other, so video has to get in between.
+        let mut tiles = f1.clone();
+        tiles.codec = StreamCodec::LosslessTiles;
+        slot.push_lossless(tiles.clone()).unwrap();
+        slot.pop_async().await.unwrap();
+        slot.push_lossless(tiles).unwrap();
+        assert!(slot.ready());
+        assert!(!slot.push(f2.clone()));
+        assert!(!slot.ready());
+        slot.written(10, true);
+        assert_eq!(slot.pop_async().await.unwrap().codec, f2.codec);
+        assert!(!slot.ready());
+        slot.written(10, true);
+        slot.pop_async().await.unwrap();
+        slot.written(10, true);
+        slot.take_use();
         assert_eq!(slot.take_use(), LinkUse::default());
 
         for _ in 0..MOST_WAITING {

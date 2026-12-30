@@ -8,9 +8,9 @@
 
 use crate::{EncodedVideoFrame, LatestFrameSlot, StreamCodec};
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 /// Tile edge in pixels.
@@ -436,6 +436,8 @@ pub struct Refiner {
     jobs: Option<mpsc::Sender<TileJob>>,
     done: mpsc::Receiver<()>,
     busy: bool,
+    /// Generations the tiles changed to since the job started.
+    changed: Arc<Mutex<HashMap<u32, u32>>>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -443,12 +445,14 @@ impl Refiner {
     pub fn spawn(slot: Arc<LatestFrameSlot>, stop: Arc<AtomicBool>) -> Result<Self, String> {
         let (jobs_tx, jobs_rx) = mpsc::channel::<TileJob>();
         let (done_tx, done_rx) = mpsc::channel();
+        let changed = Arc::new(Mutex::new(HashMap::new()));
+        let changed_since = Arc::clone(&changed);
         let thread = std::thread::Builder::new()
             .name("yestkvm-stream-refine".into())
             .spawn(move || {
                 let mut seq = 0u64;
                 while let Ok(job) = jobs_rx.recv() {
-                    run_job(job, &slot, &stop, &mut seq);
+                    run_job(job, &changed_since, &slot, &stop, &mut seq);
                     if done_tx.send(()).is_err() {
                         break;
                     }
@@ -459,6 +463,7 @@ impl Refiner {
             jobs: Some(jobs_tx),
             done: done_rx,
             busy: false,
+            changed,
             thread: Some(thread),
         })
     }
@@ -471,7 +476,20 @@ impl Refiner {
         !self.busy
     }
 
+    /// These tiles show something else now, so what the job has of them is not sent any more.
+    pub fn changed(&self, stamps: &[TileStamp]) {
+        if self.busy
+            && !stamps.is_empty()
+            && let Ok(mut changed) = self.changed.lock()
+        {
+            changed.extend(stamps.iter().map(|s| (s.index, s.generation)));
+        }
+    }
+
     pub fn submit(&mut self, job: TileJob) {
+        if let Ok(mut changed) = self.changed.lock() {
+            changed.clear();
+        }
         if let Some(jobs) = &self.jobs
             && jobs.send(job).is_ok()
         {
@@ -489,11 +507,23 @@ impl Drop for Refiner {
     }
 }
 
-fn run_job(job: TileJob, slot: &LatestFrameSlot, stop: &AtomicBool, seq: &mut u64) {
+fn run_job(
+    job: TileJob,
+    changed: &Mutex<HashMap<u32, u32>>,
+    slot: &LatestFrameSlot,
+    stop: &AtomicBool,
+    seq: &mut u64,
+) {
     let grid = TileGrid::new(job.width, job.height);
     let mut batch = Vec::new();
     let mut batch_bytes = 0;
     for (stamp, pixels) in job.tiles {
+        let newer = changed
+            .lock()
+            .is_ok_and(|c| c.get(&stamp.index).is_some_and(|g| *g > stamp.generation));
+        if newer {
+            continue;
+        }
         let (_, _, w, h) = grid.rect(stamp.index);
         let png = match encode_tile(&pixels, w as usize * 4, (0, 0, w, h)) {
             Ok(png) => png,
@@ -719,6 +749,31 @@ mod tests {
             2,
             "same generation keeps the exact pixels"
         );
+    }
+
+    #[tokio::test]
+    async fn tiles_that_changed_since_are_not_sent() {
+        let tile = |index| {
+            let stamp = TileStamp {
+                index,
+                generation: 4,
+            };
+            (stamp, picture(TILE, TILE, index as u8))
+        };
+        let job = TileJob {
+            width: TILE * 4,
+            height: TILE,
+            frame_budget: usize::MAX,
+            tiles: (0..4).map(tile).collect(),
+        };
+        // Tile 1 moved on, and what is known of tile 2 is what the job has.
+        let changed = Mutex::new(HashMap::from([(1, 5), (2, 4)]));
+        let slot = LatestFrameSlot::new();
+        run_job(job, &changed, &slot, &AtomicBool::new(false), &mut 0);
+        let frame = slot.pop_async().await.unwrap();
+        let sent: LosslessTiles = postcard::from_bytes(&frame.payload).unwrap();
+        let sent: Vec<_> = sent.tiles.iter().map(|t| t.index).collect();
+        assert_eq!(sent, [0, 2, 3]);
     }
 
     #[test]

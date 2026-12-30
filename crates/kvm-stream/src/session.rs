@@ -605,6 +605,7 @@ fn run_windows_capture_encode_loop(
                 let first = tracker.as_ref().map_or(1, |t| t.next_generation());
                 let t = tracker.insert(crate::refine::TileTracker::new(enc_w, enc_h, now, first));
                 changed_tiles = t.all_stamps();
+                refiner.changed(&changed_tiles);
                 t
             }
         };
@@ -645,6 +646,7 @@ fn run_windows_capture_encode_loop(
             } else {
                 stamps = tiles.forget(&tiles.tiles_under(None), now);
             }
+            refiner.changed(&stamps);
             crate::refine::merge_stamps(&mut changed_tiles, &stamps);
         }
         if refinable {
@@ -1569,6 +1571,7 @@ mod live_quality_tests {
     #[test]
     #[ignore = "opens a window and uses the real encoder"]
     fn live_quality_change_keeps_the_stream_running() {
+        crate::probe_local_stream_capabilities();
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
@@ -1599,7 +1602,11 @@ mod live_quality_tests {
                 None,
             )
             .unwrap();
-            tokio::time::sleep(Duration::from_millis(800)).await;
+            while sender.stats().frames_processed < 10 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            // Past the change to the exact size of the window.
+            tokio::time::sleep(Duration::from_millis(1500)).await;
             let before = sender.stats();
             assert!(before.height <= 360, "{}x{}", before.width, before.height);
             assert_eq!(before.bitrate_kbps, 2_000);
@@ -1607,24 +1614,30 @@ mod live_quality_tests {
             sender.set_quality(StreamQualityPreset::from_str_lossy(
                 "custom native 60fps 30mbps",
             ));
-            tokio::time::sleep(Duration::from_millis(400)).await;
-            let switched = sender.stats();
-            tokio::time::sleep(Duration::from_millis(800)).await;
+            // The picture goes on at the old size until the encoder for the new one is ready.
+            let asked = Instant::now();
+            let (mut sent, mut since, mut gap) = (0, asked, Duration::ZERO);
+            let mut grown = None;
+            while asked.elapsed() < Duration::from_secs(3) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                let now = sender.stats();
+                if now.frames_processed != sent {
+                    (sent, since) = (now.frames_processed, Instant::now());
+                }
+                gap = gap.max(since.elapsed());
+                if now.height > before.height {
+                    grown.get_or_insert(asked.elapsed());
+                }
+            }
             let after = sender.stats();
             drop(sender);
             close_hwnd(hwnd);
             drop(source);
 
-            assert_eq!(switched.bitrate_kbps, 30_000);
-            assert!(
-                switched.height > before.height,
-                "{}x{} -> {}x{}",
-                before.width,
-                before.height,
-                switched.width,
-                switched.height
-            );
-            assert!(after.frames_processed > switched.frames_processed);
+            eprintln!("new size after {grown:?}, longest gap {gap:?}");
+            assert!(grown.is_some(), "still {}x{}", after.width, after.height);
+            assert_eq!(after.bitrate_kbps, 30_000);
+            assert!(gap < Duration::from_millis(200), "the picture froze");
         });
     }
 
