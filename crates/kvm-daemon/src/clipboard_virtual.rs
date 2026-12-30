@@ -759,7 +759,14 @@ mod tests {
         let single = src.0.join("catatan é.txt");
         std::fs::write(&single, b"hello").unwrap();
 
-        let lb = loopback(&[album, single.clone()]);
+        let grows = src.0.join("grows.log");
+        let shrinks = src.0.join("shrinks.txt");
+        std::fs::write(&grows, &big[..1000]).unwrap();
+        std::fs::write(&shrinks, &big[..FILE_CHUNK as usize * 3]).unwrap();
+
+        let lb = loopback(&[album, single.clone(), grows.clone(), shrinks.clone()]);
+        std::fs::write(&grows, &big).unwrap();
+        std::fs::write(&shrinks, b"less").unwrap();
         let (manifest, fetcher) = (lb.manifest.clone(), Arc::clone(&lb.fetcher));
         let data = on_ole_thread(move || VirtualFiles {
             manifest,
@@ -794,6 +801,9 @@ mod tests {
         });
         assert!(std::fs::read(dst.0.join("album/sub/big.bin")).unwrap() == big);
         assert_eq!(std::fs::read(dst.0.join("album/zero.txt")).unwrap(), b"");
+        // As they are now, not as they were when they were copied.
+        assert!(std::fs::read(dst.0.join("grows.log")).unwrap() == big);
+        assert_eq!(std::fs::read(dst.0.join("shrinks.txt")).unwrap(), b"less");
         assert_eq!(
             std::fs::read(dst.0.join("catatan é.txt")).unwrap(),
             b"hello"

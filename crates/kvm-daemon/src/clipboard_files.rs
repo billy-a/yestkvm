@@ -20,6 +20,12 @@ pub const MIME_FILES: &str = "application/x-yestkvm-files";
 /// Bytes per `FileData`. Small enough that one message fits one encrypted TCP frame, so a key
 /// press never waits behind more than one frame of file data.
 pub const FILE_CHUNK: u32 = 56 * 1024;
+/// Added to the index of a file that changed after it was copied, to read it as it is now. PCs
+/// that don't know this answer that there is no such file.
+const AS_IT_IS_NOW: u32 = 1 << 31;
+/// The offset that asks how large such a file is. The answer is 8 bytes, lowest first. Until the
+/// next time this is asked, the file must stay as it was.
+const ASK_SIZE: u64 = u64::MAX;
 /// `FileRead`s kept in flight per file being pasted.
 const READ_AHEAD: usize = 16;
 /// Most files and folders one copy may hold.
@@ -326,6 +332,8 @@ struct Transfer {
     id: u64,
     /// Local path, listed size and listed write time of each file, `None` for folders.
     sources: Vec<Option<(PathBuf, u64, u64)>>,
+    /// Size and write time of files that are read as they are now, from when that began.
+    now: HashMap<u32, (u64, u64)>,
 }
 
 /// Lists `paths` into a transfer and its encoded manifest.
@@ -352,6 +360,7 @@ fn prepare_offer(paths: &[PathBuf]) -> Result<(Transfer, Vec<u8>), String> {
     let transfer = Transfer {
         id: manifest.transfer_id,
         sources,
+        now: HashMap::new(),
     };
     Ok((transfer, wire))
 }
@@ -385,8 +394,8 @@ fn serve_files(jobs: &flume::Receiver<ServerJob>, out: &Outbox, problems: &flume
                 offset,
                 len,
             } => {
-                let reply = match read_piece(&transfers, &mut open, transfer_id, index, offset, len)
-                {
+                let piece = (index, offset, len);
+                let reply = match read_piece(&mut transfers, &mut open, transfer_id, piece) {
                     Ok(data) => ControlMessage::FileData { req_id, data },
                     Err(message) => {
                         open = None;
@@ -400,36 +409,51 @@ fn serve_files(jobs: &flume::Receiver<ServerJob>, out: &Outbox, problems: &flume
 }
 
 fn read_piece(
-    transfers: &VecDeque<Transfer>,
+    transfers: &mut VecDeque<Transfer>,
     open: &mut Option<((u64, u32), File)>,
     transfer_id: u64,
-    index: u32,
-    offset: u64,
-    len: u32,
+    (index, offset, len): (u32, u64, u32),
 ) -> Result<Vec<u8>, String> {
     if len > FILE_CHUNK {
         return Err("asked for too much at once".into());
     }
     let key = (transfer_id, index);
-    if open.as_ref().map(|(k, _)| *k) != Some(key) {
+    let as_it_is_now = index & AS_IT_IS_NOW != 0;
+    let begins = if as_it_is_now {
+        offset == ASK_SIZE
+    } else {
+        offset == 0
+    };
+    if begins || open.as_ref().map(|(k, _)| *k) != Some(key) {
         let transfer = transfers
-            .iter()
+            .iter_mut()
             .find(|t| t.id == transfer_id)
             .ok_or("these files are no longer on the other PC's clipboard")?;
         let (path, listed_size, listed_time) = transfer
             .sources
-            .get(index as usize)
+            .get((index & !AS_IT_IS_NOW) as usize)
             .and_then(Option::as_ref)
             .ok_or("no such file")?;
         let file = File::open(path).map_err(|e| format!("can't open {}: {e}", path.display()))?;
         // The other PC only asks for the size it was told, so a file that grew would arrive cut.
-        // The write time also catches an edit that kept the size, which matters when a paste goes
-        // on after a reconnect.
+        // It has to ask for the size again then. The write time also catches an edit that kept the
+        // size, which matters when a paste goes on after a reconnect.
         let now = file
             .metadata()
             .map_err(|e| format!("can't read file: {e}"))?;
         let time = now.modified().map(filetime_ticks).unwrap_or(0);
-        if now.len() != *listed_size || time != *listed_time {
+        let now = (now.len(), time);
+        if as_it_is_now && begins {
+            transfer.now.insert(index, now);
+            *open = Some((key, file));
+            return Ok(now.0.to_le_bytes().to_vec());
+        }
+        let expected = if as_it_is_now {
+            transfer.now.get(&index).copied()
+        } else {
+            Some((*listed_size, *listed_time))
+        };
+        if expected != Some(now) {
             return Err(format!("{} changed after it was copied", path.display()));
         }
         *open = Some((key, file));
@@ -447,6 +471,8 @@ fn read_piece(
 enum ReadError {
     /// The connection dropped while the answer was on its way. Ask again once it is back.
     ConnectionLost,
+    /// The other PC can't or won't send it.
+    Refused(String),
     Failed(String),
 }
 
@@ -540,7 +566,7 @@ impl FileFetcher {
         let (req_id, reply) = match msg {
             ControlMessage::FileData { req_id, data } => (req_id, Ok(data)),
             ControlMessage::FileError { req_id, message } => {
-                (req_id, Err(ReadError::Failed(message)))
+                (req_id, Err(ReadError::Refused(message)))
             }
             _ => return,
         };
@@ -613,6 +639,8 @@ pub struct RemoteFile {
     buf: Vec<u8>,
     buf_offset: u64,
     timeout: Duration,
+    /// Whether the size was asked for again, because the file changed after it was copied.
+    asked_size: bool,
 }
 
 impl RemoteFile {
@@ -628,6 +656,7 @@ impl RemoteFile {
             buf: Vec::new(),
             buf_offset: 0,
             timeout: READ_TIMEOUT,
+            asked_size: false,
         }
     }
 
@@ -663,7 +692,14 @@ impl RemoteFile {
     }
 
     fn read_some(&mut self, out: &mut [u8]) -> Result<usize, String> {
-        if out.is_empty() || self.pos >= self.size {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        if self.size == 0 {
+            // It may have been empty only when it was copied.
+            self.read_as_it_is_now()?;
+        }
+        if self.pos >= self.size {
             return Ok(0);
         }
         let buffered =
@@ -675,20 +711,21 @@ impl RemoteFile {
             }
             self.fill()?;
             let piece = self.ahead.pop_front().expect("fill queued a read");
-            let data = match piece.rx.recv_timeout(self.timeout) {
-                Ok(Ok(data)) => data,
-                Ok(Err(ReadError::Failed(err))) => return Err(err),
-                Ok(Err(ReadError::ConnectionLost)) => {
+            let data = match self.wait_for(piece.req_id, &piece.rx) {
+                Ok(data) => data,
+                Err(ReadError::Failed(err)) => return Err(err),
+                Err(ReadError::Refused(err)) => {
+                    // Windows copies a file as it is when it is pasted. Nothing of the old one
+                    // was handed out yet, so this can do the same.
+                    if self.buf.is_empty() && self.pos == 0 && self.read_as_it_is_now()? {
+                        return self.read_some(out);
+                    }
+                    return Err(err);
+                }
+                Err(ReadError::ConnectionLost) => {
                     self.drop_ahead();
                     self.next_offset = self.pos;
                     return self.read_some(out);
-                }
-                Err(flume::RecvTimeoutError::Timeout) => {
-                    self.fetcher.forget(piece.req_id);
-                    return Err("the other PC stopped sending the file".into());
-                }
-                Err(flume::RecvTimeoutError::Disconnected) => {
-                    return Err("the connection to the other PC is closed".into());
                 }
             };
             if data.len() != piece.len as usize {
@@ -703,6 +740,44 @@ impl RemoteFile {
         out[..n].copy_from_slice(&self.buf[start..start + n]);
         self.pos += n as u64;
         Ok(n)
+    }
+
+    fn wait_for(&self, req_id: u64, rx: &flume::Receiver<Reply>) -> Reply {
+        rx.recv_timeout(self.timeout).unwrap_or_else(|err| {
+            self.fetcher.forget(req_id);
+            Err(ReadError::Failed(
+                match err {
+                    flume::RecvTimeoutError::Timeout => "the other PC stopped sending the file",
+                    flume::RecvTimeoutError::Disconnected => {
+                        "the connection to the other PC is closed"
+                    }
+                }
+                .into(),
+            ))
+        })
+    }
+
+    /// Asks for the size again and reads the file as it is now. False when the other PC can't.
+    fn read_as_it_is_now(&mut self) -> Result<bool, String> {
+        if std::mem::replace(&mut self.asked_size, true) {
+            return Ok(false);
+        }
+        self.drop_ahead();
+        let index = self.index | AS_IT_IS_NOW;
+        let size = loop {
+            let (req_id, rx) = self.fetcher.request(self.transfer_id, index, ASK_SIZE, 8)?;
+            match self.wait_for(req_id, &rx) {
+                Ok(data) => match <[u8; 8]>::try_from(data) {
+                    Ok(bytes) => break u64::from_le_bytes(bytes),
+                    Err(_) => return Ok(false),
+                },
+                Err(ReadError::ConnectionLost) => {}
+                Err(ReadError::Refused(_)) => return Ok(false),
+                Err(ReadError::Failed(err)) => return Err(err),
+            }
+        };
+        (self.index, self.size, self.next_offset) = (index, size, 0);
+        Ok(true)
     }
 
     fn fill(&mut self) -> Result<(), String> {
@@ -1087,15 +1162,69 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_file_that_changed_after_the_copy_is_refused() {
+    fn a_file_that_changed_after_the_copy_is_pasted_as_it_is_now() {
         let tmp = TempDir::new("changed");
         let path = tmp.0.join("notes.txt");
+        for copied in [&b"short"[..], b""] {
+            std::fs::write(&path, copied).unwrap();
+            let lb = loopback(std::slice::from_ref(&path));
+            let paste = || {
+                let size = lb.manifest.entries[0].size;
+                let id = lb.manifest.transfer_id;
+                RemoteFile::new(Arc::clone(&lb.fetcher), id, 0, size)
+            };
+            let long = pattern(FILE_CHUNK as usize * 20 + 5, 4);
+            for now in [copied, b"a longer version", b"tiny", b"", &long] {
+                std::fs::write(&path, now).unwrap();
+                let mut got = vec![0u8; long.len() + 1];
+                let n = paste().read_full(&mut got).unwrap();
+                assert!(got[..n] == *now, "{} bytes, got {n}", now.len());
+            }
+
+            // A log that is written to all the time.
+            let mut file = paste();
+            let mut got = vec![0u8; long.len() + 1];
+            assert_eq!(file.read_full(&mut got[..10]), Ok(10));
+            let mut log = File::options().append(true).open(&path).unwrap();
+            std::io::Write::write_all(&mut log, b"one more line").unwrap();
+            let n = 10 + file.read_full(&mut got[10..]).unwrap();
+            assert!(got[..n] == long);
+        }
+    }
+
+    #[test]
+    fn a_changed_file_is_refused_when_one_pc_has_an_older_version() {
+        let tmp = TempDir::new("changed-old");
+        let path = tmp.0.join("notes.txt");
         std::fs::write(&path, b"short").unwrap();
+
+        // The older one pastes: it asks for the size from the list, which would cut the file.
         let lb = loopback(std::slice::from_ref(&path));
         std::fs::write(&path, b"a longer version").unwrap();
-        let mut file = RemoteFile::new(Arc::clone(&lb.fetcher), lb.manifest.transfer_id, 0, 5);
-        let err = file.read_full(&mut [0u8; 5]).expect_err("stale size");
+        let id = lb.manifest.transfer_id;
+        let mut newer = RemoteFile::new(Arc::clone(&lb.fetcher), id, 0, 5);
+        assert_eq!(newer.read_full(&mut [0u8; 99]), Ok(16));
+        let mut older = RemoteFile::new(Arc::clone(&lb.fetcher), id, 0, 5);
+        older.asked_size = true;
+        let err = older.read_full(&mut [0u8; 5]).expect_err("stale size");
         assert!(err.contains("changed"), "{err}");
+
+        // The older one has the file.
+        let (out, reads) = flume::unbounded();
+        let fetcher = FileFetcher::new(Outbox::new(out));
+        let to = Arc::clone(&fetcher);
+        let older = std::thread::spawn(move || {
+            for message in ["changed", "no such file"] {
+                let Ok(ControlMessage::FileRead { req_id, .. }) = reads.recv() else {
+                    panic!("no read");
+                };
+                let message = message.into();
+                to.deliver(ControlMessage::FileError { req_id, message });
+            }
+        });
+        let mut file = RemoteFile::new(fetcher, 1, 0, 5);
+        assert_eq!(file.read_full(&mut [0u8; 5]), Err("changed".into()));
+        older.join().unwrap();
     }
 
     #[test]

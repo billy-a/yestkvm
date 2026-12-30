@@ -53,6 +53,8 @@ What it does:
 - The installer adds one "Yest KVM" entry with an icon to the Start menu instead of two entries.
 - Streaming keeps up on a slow network. The bitrate you pick is the most it uses: it goes down when the network can't
   take it and up again when it can, and old frames are skipped instead of queued.
+- A file that changed after you copied it, such as a log that is still being written, is pasted as it is now. Before,
+  the paste stopped with a network error.
 
 ### Removed
 - Dragging files to the other PC, which the last betas had. Windows blocks it while Yest KVM runs as administrator, and
