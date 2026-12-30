@@ -544,6 +544,19 @@ fn open_system_display_settings() {
     }
 }
 
+fn open_log_folder() {
+    let Some(dir) = kvm_daemon::log_file::log_dir() else {
+        return;
+    };
+    #[cfg(windows)]
+    let program = "explorer.exe";
+    #[cfg(not(windows))]
+    let program = "open";
+    if let Err(err) = Command::new(program).arg(&dir).spawn() {
+        tracing::warn!(%err, "could not open the log folder");
+    }
+}
+
 fn rgba_to_slint_image(width: u32, height: u32, rgba: &[u8]) -> Option<Image> {
     let expected = (width as usize)
         .checked_mul(height as usize)?
@@ -2226,12 +2239,7 @@ fn main() {
         LaunchMode::Gui { start_minimized } => start_minimized,
     };
 
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .try_init();
+    kvm_daemon::log_file::start_logging("window");
 
     // Switching to administrator while running: let the old copy finish quitting first.
     if let Some(pid) = after_pid {
@@ -2769,6 +2777,7 @@ fn main() {
         }
     });
 
+    settings.on_open_log_folder(open_log_folder);
     settings.on_open_display_settings(|| {
         open_system_display_settings();
     });
@@ -3547,6 +3556,18 @@ mod tests {
         ui.show().unwrap();
         write_window_png(&window, 980, 2200, "settings-wide");
         write_window_png(&window, 740, 2200, "settings-narrow");
+    }
+
+    /// Renders the Diagnostics page to `target/diagnostics-*.png` for a look.
+    #[test]
+    #[ignore = "writes images; run alone: cargo test -p kvm-ui -- --ignored render_diagnostics"]
+    fn render_diagnostics_preview() {
+        let window = offscreen_window();
+        let ui = SettingsWindow::new().unwrap();
+        ui.set_active_tab(3);
+        ui.show().unwrap();
+        write_window_png(&window, 980, 760, "diagnostics-wide");
+        write_window_png(&window, 740, 760, "diagnostics-narrow");
     }
 
     fn offscreen_window() -> Rc<slint::platform::software_renderer::MinimalSoftwareWindow> {

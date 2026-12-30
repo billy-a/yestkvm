@@ -916,6 +916,7 @@ export component SettingsWindow inherits Window {
     callback extend-vdd();
     callback detach-vdd();
     callback open-display-settings();
+    callback open-log-folder();
     callback refresh-displays();
     callback connect-peer(string);
     callback change-driver(/* id */ string, /* install */ bool);
@@ -3619,6 +3620,12 @@ export component SettingsWindow inherits Window {
                             label: "Preview Alt+Tab";
                             variant: "secondary";
                             clicked => { root.open-overlay-requested(); }
+                        }
+
+                        WinButton {
+                            label: "Open log folder";
+                            variant: "secondary";
+                            clicked => { root.open-log-folder(); }
                         }
 
                         Rectangle { horizontal-stretch: 1; }

@@ -28,8 +28,9 @@ Only drivers, and only when you click Install: the virtual display driver throug
 
 - Settings, and the names and addresses of paired PCs, in `%LOCALAPPDATA%\yestkvm`.
 - The private key of this PC and the public keys of paired PCs, in Windows Credential Manager.
+- A log of what Yest KVM did, in `%LOCALAPPDATA%\yestkvm\logs`: when it connected, when the mouse went to another PC and where, and what went wrong. It has names and addresses of your PCs and names of apps, but no keys you typed, no clipboard contents and no window titles. It keeps the last few megabytes and is never sent anywhere.
 
-Diagnostics shows recent events and counts. It never contains keys you typed or clipboard contents, and it is gone when you close Yest KVM.
+Diagnostics shows recent events and counts. It never contains keys you typed or clipboard contents either, and it is gone when you close Yest KVM.
 
 ## Which Windows features it uses
 

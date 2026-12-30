@@ -39,4 +39,4 @@ body:
     id: more
     attributes:
       label: Anything else
-      description: The Diagnostics tab and a screenshot often help. Remove names or addresses you don't want to be public.
+      description: The log helps most. Diagnostics > Open log folder shows it; add yestkvm.log from both PCs. A screenshot often helps too. Remove names or addresses you don't want to be public.

@@ -426,6 +426,9 @@ impl SessionCoordinator {
     }
 
     pub fn set_forwarding_active(&mut self, active: bool) {
+        if self.forwarding_active != active {
+            tracing::info!(cursor = ?self.switcher.cursor_pos(), on_other_pc = active, "mouse");
+        }
         if self.forwarding_active && !active {
             self.release_remote_modifiers_and_leave();
             self.parked = None;
@@ -1060,6 +1063,8 @@ impl SessionCoordinator {
 
     /// Gives the cursor back to the peer that is controlling this PC.
     fn return_cursor(&mut self, edge: ScreenEdge, transition: &EdgeTransition) {
+        let (x, y) = (transition.x, transition.y);
+        tracing::info!(cursor = ?self.switcher.cursor_pos(), ?edge, x, y, "mouse goes back");
         self.remote_controlling_us = false;
         self.entered_at = None;
         self.release_local_inbound_modifiers();
@@ -1267,6 +1272,7 @@ impl SessionCoordinator {
         if transition.target_peer != self.session.peer_id() {
             return None;
         }
+        tracing::info!(cursor_x, cursor_y, ?edge, to = ?(transition.x, transition.y), "mouse crosses");
         let _ = self.pump.flush_now();
         let _ = self.session.send_control(ControlMessage::ScreenEdgeEnter {
             x: transition.x,
@@ -1724,7 +1730,8 @@ impl SessionCoordinator {
                     virtual_key,
                     pressed,
                 }) {
-                    tracing::warn!(%err, virtual_key, "SendInput key skipped (UIPI or desktop state)");
+                    // Not which key: it may be part of a password.
+                    tracing::warn!(%err, "SendInput key skipped (UIPI or desktop state)");
                 }
             }
             ControlMessage::MouseButton { button, pressed } => {
@@ -1756,6 +1763,7 @@ impl SessionCoordinator {
                 }
             }
             ControlMessage::ScreenEdgeEnter { x, y } => {
+                tracing::info!(x, y, "mouse of the other PC comes in");
                 self.last_input_activity = Instant::now();
                 if let Err(err) = self
                     .emulation
@@ -1800,7 +1808,8 @@ impl SessionCoordinator {
                     self.park_local_cursor();
                 }
             }
-            ControlMessage::ScreenEdgeReturn { edge: _, x, y } => {
+            ControlMessage::ScreenEdgeReturn { edge, x, y } => {
+                tracing::info!(?edge, x, y, "mouse handed back");
                 self.drag_held = self.outbound_mouse_buttons.any_pressed();
                 self.set_forwarding_active(false);
                 self.remote_controlling_us = false;

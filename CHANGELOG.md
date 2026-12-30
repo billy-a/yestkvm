@@ -45,6 +45,8 @@ What it does:
   PC needs a cable and has to allow its network adapter to wake it. Connect to it once with this version first.
 - **Keep the other PCs awake** (Settings, off until you turn it on). Connected PCs don't go to sleep while you use this
   one. A PC whose window you have open here, and your own PC while its mouse is on another one, stay awake without it.
+- Yest KVM keeps a log on your PC, without keys, clipboard contents or window titles. Diagnostics > Open log folder shows
+  it. It is never sent anywhere.
 
 ### Changed
 - Balanced streams an app at its own size instead of 1080p at most, so text stays sharp on a larger screen.

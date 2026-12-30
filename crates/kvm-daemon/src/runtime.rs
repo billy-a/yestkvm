@@ -114,7 +114,7 @@ impl Default for PersistedPrefs {
     }
 }
 
-fn prefs_file_path() -> Option<PathBuf> {
+pub(crate) fn prefs_file_path() -> Option<PathBuf> {
     #[cfg(windows)]
     {
         std::env::var_os("LOCALAPPDATA")
@@ -616,12 +616,7 @@ pub fn run_daemon_blocking(args: DaemonArgs) {
     #[cfg(target_os = "windows")]
     enable_daemon_dpi_awareness();
 
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .try_init();
+    crate::log_file::start_logging("yestkvm");
 
     if args.check {
         let count = verify_self_check().expect("Phase 1B self-check passes");
@@ -2908,7 +2903,13 @@ impl App {
         match self.dial(target_addr, policy).await {
             Ok(session) => {
                 let (_next, replaced) = flume::unbounded();
-                run_active_session((session, Some(target_addr)), self, None, &replaced).await;
+                watched(run_active_session(
+                    (session, Some(target_addr)),
+                    self,
+                    None,
+                    &replaced,
+                ))
+                .await;
             }
             Err(err) => {
                 tracing::error!(%err, %target_addr, "failed connecting to peer");
@@ -3351,7 +3352,8 @@ impl App {
         };
         let mut current = Some(first);
         while let Some(session) = current.take() {
-            let (exit, was_main) = run_active_session(session, self, video.clone(), replaced).await;
+            let (exit, was_main) =
+                watched(run_active_session(session, self, video.clone(), replaced)).await;
             if was_main && !matches!(exit, SessionExitReason::SwitchToDirectP2p { .. }) {
                 self.p2p_mgr.stop().await;
             }
@@ -5208,6 +5210,23 @@ impl ActiveVideoStreams {
         coordinator.set_extended_display_active(self.has_extended_display());
         count
     }
+}
+
+/// Logs when `session` blocks its thread. The mouse stands still for that time, because the session
+/// is also what moves it.
+async fn watched<T>(session: impl Future<Output = T>) -> T {
+    const TOO_LONG: Duration = Duration::from_millis(80);
+    let mut session = std::pin::pin!(session);
+    std::future::poll_fn(|cx| {
+        let start = Instant::now();
+        let result = session.as_mut().poll(cx);
+        let took = start.elapsed();
+        if took > TOO_LONG {
+            tracing::warn!(?took, "something held up the mouse");
+        }
+        result
+    })
+    .await
 }
 
 /// Runs one session until it ends, and says whether it was the main one. `replaced` gets the
