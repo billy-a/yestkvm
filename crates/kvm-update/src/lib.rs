@@ -32,11 +32,12 @@ pub enum Source {
 }
 
 impl Source {
-    /// The folder in `YESTKVM_UPDATE_FOLDER`, or GitHub.
+    /// The folder in `YESTKVM_UPDATE_FOLDER`, or GitHub if there is none.
     pub fn from_environment() -> Self {
         std::env::var_os("YESTKVM_UPDATE_FOLDER")
-            .filter(|folder| !folder.is_empty())
-            .map_or(Self::GitHub, |folder| Self::Folder(folder.into()))
+            .map(PathBuf::from)
+            .filter(|folder| folder.is_dir())
+            .map_or(Self::GitHub, Self::Folder)
     }
 
     /// A file of the release that GitHub calls the latest, which is never a pre-release.
