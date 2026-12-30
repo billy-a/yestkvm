@@ -13,6 +13,6 @@ AppsAndFeaturesEntries:
 Installers:
   - Architecture: x64
     InstallerUrl: https://github.com/billy-a/yestkvm/releases/download/v1.0.0/yestkvm-1.0.0-windows-x86_64.msi
-    InstallerSha256: REPLACE_WITH_RELEASE_SHA256
+    InstallerSha256: 8163F1D42B79C8E0593B866126BC2348E8F249D9F3562434940488BB9DB081F6
 ManifestType: installer
 ManifestVersion: 1.6.0

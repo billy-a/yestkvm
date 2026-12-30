@@ -6,7 +6,7 @@
   "architecture": {
     "64bit": {
       "url": "https://github.com/billy-a/yestkvm/releases/download/v1.0.0/yestkvm-1.0.0-windows-x86_64.zip",
-      "hash": "REPLACE_WITH_RELEASE_SHA256"
+      "hash": "ce745c3dbee016e5905fe4670f5024fc8d2a6a334dcb2369b9d8a9cb043de1ad"
     }
   },
   "bin": [
