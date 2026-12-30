@@ -1967,6 +1967,11 @@ pub fn spawn_self_test_source_window() -> Result<(u64, JoinHandle<()>), String> 
         lparam: LPARAM,
     ) -> LRESULT {
         match msg {
+            // An app that hangs, for tests.
+            m if m == windows::Win32::UI::WindowsAndMessaging::WM_APP + 77 => {
+                std::thread::sleep(std::time::Duration::from_millis(wparam.0 as u64));
+                LRESULT(0)
+            }
             WM_TIMER => {
                 SELF_TEST_TICK.fetch_add(1, Ordering::Relaxed);
                 unsafe {

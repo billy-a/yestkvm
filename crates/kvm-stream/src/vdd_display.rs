@@ -13,7 +13,9 @@ use windows::Win32::Devices::Display::{
     QueryDisplayConfig, SDC_ALLOW_CHANGES, SDC_APPLY, SDC_SAVE_TO_DATABASE, SDC_TOPOLOGY_EXTEND,
     SDC_USE_SUPPLIED_DISPLAY_CONFIG, SetDisplayConfig,
 };
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, POINTL, RECT, WPARAM};
+use windows::Win32::Foundation::{
+    ERROR_ACCESS_DENIED, GetLastError, HWND, LPARAM, LRESULT, POINT, POINTL, RECT, WPARAM,
+};
 use windows::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
     CDS_NORESET, CDS_TEST, CDS_TYPE, CDS_UPDATEREGISTRY, ChangeDisplaySettingsExW, DEVMODEW,
@@ -31,11 +33,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, EnumWindows, GA_ROOT, GWL_EXSTYLE,
     GWL_STYLE, GWLP_USERDATA, GetAncestor, GetClassNameW, GetCursorPos, GetMessageW,
     GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, IsHungAppWindow, IsIconic, IsWindow,
-    IsWindowVisible, IsZoomed, MSG, RegisterClassW, SW_MAXIMIZE, SW_MINIMIZE, SW_SHOWMAXIMIZED,
-    SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOZORDER,
-    SetWindowLongPtrW, SetWindowPlacement, SetWindowPos, ShowWindow, ShowWindowAsync,
-    TranslateMessage, WINDOW_EX_STYLE, WINDOWPLACEMENT, WM_DISPLAYCHANGE, WNDCLASSW,
-    WPF_ASYNCWINDOWPLACEMENT, WS_EX_TOOLWINDOW, WS_OVERLAPPED, WS_THICKFRAME, WindowFromPoint,
+    IsWindowVisible, IsZoomed, MSG, RegisterClassW, SMTO_ABORTIFHUNG, SW_MAXIMIZE, SW_MINIMIZE,
+    SW_SHOWMAXIMIZED, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE,
+    SWP_NOZORDER, SendMessageTimeoutW, SetWindowLongPtrW, SetWindowPlacement, SetWindowPos,
+    ShowWindow, ShowWindowAsync, TranslateMessage, WINDOW_EX_STYLE, WINDOWPLACEMENT,
+    WM_DISPLAYCHANGE, WM_NULL, WNDCLASSW, WPF_ASYNCWINDOWPLACEMENT, WS_EX_TOOLWINDOW,
+    WS_OVERLAPPED, WS_THICKFRAME, WindowFromPoint,
 };
 use windows::core::{BOOL, PCWSTR, w};
 
@@ -661,6 +664,35 @@ fn hwnd_from(window: u64) -> Result<HWND, String> {
     Ok(hwnd)
 }
 
+/// Whether the app behind `hwnd` handles messages right now. Windows only calls it hung after five
+/// seconds, and until then every call that waits for the window waits for the app.
+fn answers(hwnd: HWND) -> bool {
+    // SAFETY: Sends a message that does nothing and gives up after the timeout.
+    unsafe {
+        SendMessageTimeoutW(
+            hwnd,
+            WM_NULL,
+            WPARAM(0),
+            LPARAM(0),
+            SMTO_ABORTIFHUNG,
+            150,
+            None,
+        )
+        .0 != 0
+            || GetLastError() == ERROR_ACCESS_DENIED
+    }
+}
+
+/// Like [`hwnd_from`], for calls that wait until the app has handled them.
+fn answering(window: u64) -> Result<HWND, String> {
+    let hwnd = hwnd_from(window)?;
+    if answers(hwnd) {
+        Ok(hwnd)
+    } else {
+        Err("the app is not responding".into())
+    }
+}
+
 fn placement(hwnd: HWND) -> Result<WINDOWPLACEMENT, String> {
     let mut wp = WINDOWPLACEMENT {
         length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
@@ -731,7 +763,11 @@ pub fn unminimize_window(window: u64) -> bool {
         if !IsIconic(hwnd).as_bool() {
             return false;
         }
-        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        if answers(hwnd) {
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        } else {
+            let _ = ShowWindowAsync(hwnd, SW_SHOWNOACTIVATE);
+        }
     }
     true
 }
@@ -770,14 +806,14 @@ pub fn is_maximized(window: u64) -> bool {
 pub fn minimize_window(window: u64) {
     // SAFETY: Fails harmlessly for a closed window.
     unsafe {
-        let _ = ShowWindow(HWND(window as *mut std::ffi::c_void), SW_MINIMIZE);
+        let _ = ShowWindowAsync(HWND(window as *mut std::ffi::c_void), SW_MINIMIZE);
     }
 }
 
 /// Moves `window` onto the virtual monitor at `rect` and returns where it was.
 pub fn park_window(window: u64, rect: ScreenRect) -> Result<SavedPlacement, String> {
     let _dpi = DpiAware::enter();
-    let hwnd = hwnd_from(window)?;
+    let hwnd = answering(window)?;
     let saved = placement(hwnd)?;
     let mut now = RECT::default();
     // SAFETY: Moves a live window; access is refused by Windows for elevated apps.
@@ -827,6 +863,10 @@ pub fn unpark_window(window: u64, saved: Option<SavedPlacement>) -> Result<(), S
     };
     let maximized = target.showCmd == SW_SHOWMAXIMIZED.0 as u32;
     target.showCmd = SW_SHOWNOACTIVATE.0 as u32;
+    if !answers(hwnd) {
+        // It goes back once it answers again.
+        target.flags |= WPF_ASYNCWINDOWPLACEMENT;
+    }
     // SAFETY: Restores a placement Windows gave us. Twice, because crossing to a monitor with
     // another DPI rescales the window after the first call.
     unsafe {
@@ -903,6 +943,9 @@ pub fn resize_sent_window(
             }
         }
         if IsIconic(hwnd).as_bool() || IsZoomed(hwnd).as_bool() {
+            if !answers(hwnd) {
+                return resized;
+            }
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         }
         if GetWindowRect(hwnd, &raw mut outer).is_err()
@@ -1093,6 +1136,7 @@ pub fn watch_display_changes() -> flume::Receiver<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
     #[test]
     #[ignore = "opens a real window; run alone: cargo test -p kvm-stream -- --ignored minimize_and_show"]
@@ -1259,6 +1303,72 @@ mod tests {
         assert!(before.0.abs_diff(900) <= 1 && before.1.abs_diff(600) <= 1);
         assert!(!zoomed);
         assert_eq!(after, before);
+    }
+
+    /// Runs `action` while the thread of a window does not answer, and says how long it took.
+    fn while_hung<T>(window: u64, action: impl FnOnce() -> T) -> Duration {
+        // SAFETY: Asks the test's own window to sleep.
+        unsafe {
+            PostMessageW(
+                Some(HWND(window as *mut std::ffi::c_void)),
+                WM_APP + 77,
+                WPARAM(2_000),
+                LPARAM(0),
+            )
+        }
+        .unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        let start = std::time::Instant::now();
+        let _ = action();
+        let took = start.elapsed();
+        std::thread::sleep(Duration::from_millis(2_300).saturating_sub(took));
+        took
+    }
+
+    /// These run in the loop that also moves the mouse.
+    #[test]
+    #[ignore = "opens a real window; run alone: cargo test -p kvm-stream -- --ignored an_app_that_hangs"]
+    fn an_app_that_hangs_does_not_hold_up_the_mouse() {
+        let place = |window: u64| {
+            let mut rect = RECT::default();
+            // SAFETY: Reads the place of the test's own window.
+            unsafe { GetWindowRect(HWND(window as *mut std::ffi::c_void), &raw mut rect) }.unwrap();
+            (rect.left, rect.top, rect.right, rect.bottom)
+        };
+        let _dpi = DpiAware::enter();
+        let (window, _thread) = crate::win_viewer::spawn_self_test_source_window().unwrap();
+        let screen = (300, 200, 1600, 1000);
+        let before = place(window);
+        let mut times = vec![(
+            "park",
+            while_hung(window, || {
+                assert!(park_window(window, screen).is_err());
+            }),
+        )];
+        assert_eq!(place(window), before, "a window that hangs stays");
+        let saved = park_window(window, screen).unwrap();
+        assert_ne!(place(window), before);
+        times.push((
+            "unpark",
+            while_hung(window, || unpark_window(window, Some(saved)).unwrap()),
+        ));
+        assert_eq!(place(window), before, "it comes back when it answers again");
+        times.push((
+            "resize",
+            while_hung(window, || {
+                resize_sent_window(window, (700, 500), &[screen], None)
+            }),
+        ));
+        assert_ne!(place(window), before, "resized when it answers again");
+        times.push(("minimize", while_hung(window, || minimize_window(window))));
+        assert!(is_minimized(window));
+        times.push(("show", while_hung(window, || unminimize_window(window))));
+        assert!(!is_minimized(window));
+        crate::win_viewer::close_hwnd(window);
+        eprintln!("{times:?}");
+        for (what, took) in times {
+            assert!(took < Duration::from_millis(400), "{what} took {took:?}");
+        }
     }
 
     fn path(gdi: &str, friendly: &str, device: &str, active: bool) -> TargetPath {

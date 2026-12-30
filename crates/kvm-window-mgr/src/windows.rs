@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{SystemTime, UNIX_EPOCH};
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_ACCESS_DENIED, HANDLE, HWND, LPARAM, POINT, RECT, WPARAM,
+    CloseHandle, ERROR_ACCESS_DENIED, GetLastError, HANDLE, HWND, LPARAM, POINT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
     DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
@@ -58,16 +58,19 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, EnumWindows, GA_ROOTOWNER, GCLP_HICON, GCLP_HICONSM, GWL_EXSTYLE,
     GetAncestor, GetClassLongPtrW, GetClientRect, GetCursorInfo, GetCursorPos, GetForegroundWindow,
     GetIconInfo, GetLastActivePopup, GetMessageW, GetSystemMetrics, GetWindowLongPtrW,
-    GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, HCURSOR, HICON, ICON_BIG, ICON_SMALL,
-    ICON_SMALL2, ICONINFO, IsIconic, IsWindow, IsWindowVisible, IsZoomed, LoadCursorW, MSG,
-    PM_NOREMOVE, PW_RENDERFULLCONTENT, PeekMessageW, PostThreadMessageW, SM_MOUSEPRESENT,
-    SMTO_ABORTIFHUNG, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
-    SendMessageTimeoutW, SetForegroundWindow, SetWindowPos, ShowWindow, TranslateMessage,
-    WM_CANCELMODE, WM_GETICON, WM_QUIT, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, HCURSOR, HICON, HWND_TOP, ICON_BIG,
+    ICON_SMALL, ICON_SMALL2, ICONINFO, IsIconic, IsWindow, IsWindowVisible, IsZoomed, LoadCursorW,
+    MSG, PM_NOREMOVE, PW_RENDERFULLCONTENT, PeekMessageW, PostThreadMessageW, SM_MOUSEPRESENT,
+    SMTO_ABORTIFHUNG, SW_RESTORE, SW_SHOW, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_NOZORDER, SendMessageTimeoutW, SetForegroundWindow, SetWindowPos, ShowWindow,
+    ShowWindowAsync, TranslateMessage, WM_CANCELMODE, WM_GETICON, WM_NULL, WM_QUIT,
+    WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
 use windows::core::{BOOL, PCWSTR, PWSTR};
 
 const ICON_TIMEOUT_MS: u32 = 50;
+/// How long an app may take to answer before it is treated as one that hangs.
+const ANSWER_TIMEOUT_MS: u32 = 150;
 /// Larger icons are scaled down to this.
 const MAX_ICON_SIZE: u32 = 48;
 
@@ -348,7 +351,14 @@ impl WindowManager for WindowsWindowManager {
         // SAFETY: Reads current thread ID.
         let cur_tid = unsafe { GetCurrentThreadId() };
 
-        let attached_fg = if fg_tid != 0 && fg_tid != cur_tid {
+        // Sharing input with a thread that hangs would hang this one, which also moves the mouse.
+        let target_answers = answers(hwnd);
+        let fg_answers = if fg_hwnd == hwnd {
+            target_answers
+        } else {
+            answers(fg_hwnd)
+        };
+        let attached_fg = if fg_tid != 0 && fg_tid != cur_tid && fg_answers {
             // SAFETY: Temporarily attaches current thread input queue to foreground thread.
             unsafe { AttachThreadInput(cur_tid, fg_tid, true) }.as_bool()
         } else {
@@ -360,12 +370,13 @@ impl WindowManager for WindowsWindowManager {
             attached: attached_fg,
         };
 
-        let attached_target = if target_tid != 0 && target_tid != cur_tid && target_tid != fg_tid {
-            // SAFETY: Temporarily attaches current thread input queue to target window thread.
-            unsafe { AttachThreadInput(cur_tid, target_tid, true) }.as_bool()
-        } else {
-            false
-        };
+        let attached_target =
+            if target_answers && target_tid != 0 && target_tid != cur_tid && target_tid != fg_tid {
+                // SAFETY: Temporarily attaches current thread input queue to target window thread.
+                unsafe { AttachThreadInput(cur_tid, target_tid, true) }.as_bool()
+            } else {
+                false
+            };
         let _target_attach_guard = ThreadAttachGuard {
             fg_tid: cur_tid,
             cur_tid: target_tid,
@@ -374,12 +385,36 @@ impl WindowManager for WindowsWindowManager {
 
         // SAFETY: Restores minimized windows or ensures visible before foreground activation.
         unsafe {
-            if IsIconic(hwnd).as_bool() {
-                let _ = ShowWindow(hwnd, SW_RESTORE);
+            let show = if IsIconic(hwnd).as_bool() {
+                SW_RESTORE
             } else {
-                let _ = ShowWindow(hwnd, SW_SHOW);
+                SW_SHOW
+            };
+            if target_answers {
+                let _ = ShowWindow(hwnd, show);
+            } else {
+                let _ = ShowWindowAsync(hwnd, show);
             }
             let _ = AllowSetForegroundWindow(ASFW_ANY);
+        }
+
+        if !target_answers {
+            // It is drawn in front once it answers again.
+            // SAFETY: Neither call waits for the window.
+            unsafe {
+                let _ = SetWindowPos(
+                    hwnd,
+                    Some(HWND_TOP),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_ASYNCWINDOWPOS | SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+                let _ = SetForegroundWindow(hwnd);
+            }
+            self.note_foreground(window_id);
+            return Ok(FocusResult::Focused);
         }
 
         // SAFETY: Escalates z-order, foreground focus, and retries once if another window raced focus.
@@ -852,12 +887,31 @@ impl WindowManager for WindowsWindowManager {
                             clamped_y,
                             0,
                             0,
-                            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
                         );
                     }
                 }
             }
         }
+    }
+}
+
+/// Whether the app behind `hwnd` handles messages right now. Windows only calls it hung after five
+/// seconds, and until then every call that waits for the window waits for the app.
+fn answers(hwnd: HWND) -> bool {
+    // SAFETY: Sends a message that does nothing and gives up after the timeout.
+    unsafe {
+        SendMessageTimeoutW(
+            hwnd,
+            WM_NULL,
+            WPARAM(0),
+            LPARAM(0),
+            SMTO_ABORTIFHUNG,
+            ANSWER_TIMEOUT_MS,
+            None,
+        )
+        .0 != 0
+            || GetLastError() == ERROR_ACCESS_DENIED
     }
 }
 
@@ -1608,6 +1662,78 @@ unsafe extern "system" fn win_event_proc(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{Duration, Instant};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, PM_REMOVE, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    };
+    use windows::core::w;
+
+    /// Opens a window whose thread answers for `answers`, hangs for `hangs` and then closes it.
+    fn window_that_hangs(answers: Duration, hangs: Duration) -> WindowId {
+        let (tx, rx) = flume::bounded(1);
+        std::thread::spawn(move || {
+            // SAFETY: Creates, pumps and destroys a window on this one thread.
+            unsafe {
+                let hwnd = CreateWindowExW(
+                    WS_EX_TOPMOST,
+                    w!("STATIC"),
+                    w!("Yest KVM test: hangs"),
+                    WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                    40,
+                    40,
+                    320,
+                    120,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap();
+                tx.send(WindowsWindowManager::from_hwnd(hwnd)).unwrap();
+                let pump = |time: Duration| {
+                    let start = Instant::now();
+                    let mut msg = MSG::default();
+                    while start.elapsed() < time {
+                        while PeekMessageW(&raw mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                            DispatchMessageW(&raw const msg);
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                };
+                pump(answers);
+                std::thread::sleep(hangs);
+                pump(Duration::from_millis(500));
+                let _ = DestroyWindow(hwnd);
+            }
+        });
+        rx.recv().unwrap()
+    }
+
+    /// This runs in the loop that also moves the mouse.
+    #[test]
+    #[ignore = "takes the focus for 3 seconds: cargo test -p kvm-window-mgr -- --ignored app_that_hangs"]
+    fn focusing_an_app_that_hangs_does_not_hold_up_the_mouse() {
+        let mgr = WindowsWindowManager::new(PeerId([1; 32]), "test");
+        let settle = Duration::from_millis(300);
+        let window = window_that_hangs(settle, Duration::from_secs(2));
+        std::thread::sleep(settle + Duration::from_millis(100));
+
+        let start = Instant::now();
+        let result = mgr.focus_window(window);
+        let to_it = start.elapsed();
+
+        // Away from it again, while it still hangs in front.
+        let other = window_that_hangs(Duration::from_secs(2), Duration::ZERO);
+        let start = Instant::now();
+        let away = mgr.focus_window(other);
+        let from_it = start.elapsed();
+        println!("to it: {result:?} in {to_it:?}, away: {away:?} in {from_it:?}");
+        std::thread::sleep(Duration::from_secs(3));
+
+        assert!(to_it < Duration::from_millis(400), "took {to_it:?}");
+        assert!(from_it < Duration::from_millis(400), "took {from_it:?}");
+        assert_eq!(away.unwrap(), FocusResult::Focused);
+    }
 
     /// Prints for 20 seconds whether the lock screen or an administrator prompt is up.
     #[test]
