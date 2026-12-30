@@ -11,7 +11,7 @@ use kvm_core::{
 use kvm_input_capture::hub::{Seat, SharedCursor};
 use kvm_input_capture::logic::vk_to_modifier;
 use kvm_input_capture::{CaptureConfig, CapturedInputEvent, InputCapture};
-use kvm_input_emulation::{EmulatedInputEvent, InputEmulation};
+use kvm_input_emulation::{EmulatedInputEvent, EmulationError, InputEmulation};
 use kvm_ipc::{DiagnosticsSnapshot, OverlayIpcEvent};
 use kvm_proto::{
     CoalescerPump, ControlMessage, FocusOutcome, HybridSession, SessionEvent, TransportSession,
@@ -108,6 +108,9 @@ pub struct SessionCoordinator {
     last_visible_cursor: Option<(i32, i32)>,
     /// The last movement seen there and when.
     last_visible_step: Option<(Instant, (i32, i32))>,
+    landing: Option<Landing>,
+    /// How far the hand of the peer moved to the left and to the right since the mouse came in.
+    visit: (i32, i32),
     last_hidden_cursor: Option<(i32, i32)>,
     last_viewer_mouse: Option<Instant>,
     /// Last input the peer sent to one of the apps streamed from here.
@@ -116,6 +119,14 @@ pub struct SessionCoordinator {
 
 /// Moving the cursor there and reading it back can differ by a pixel or two.
 const ROUNDING_PX: i32 = 2;
+
+/// The cursor of this PC on its way from where it waited, because the mouse came back.
+struct Landing {
+    waited: (i32, i32),
+    to: (i32, i32),
+    since: Instant,
+    looked: bool,
+}
 
 const fn near(a: (i32, i32), b: (i32, i32), px: i32) -> bool {
     (a.0 - b.0).abs() <= px && (a.1 - b.1).abs() <= px
@@ -255,6 +266,8 @@ impl SessionCoordinator {
             virtual_rects: Vec::new(),
             last_visible_cursor: None,
             last_visible_step: None,
+            landing: None,
+            visit: (0, 0),
             last_hidden_cursor: None,
             last_viewer_mouse: None,
             last_stream_input: None,
@@ -322,7 +335,7 @@ impl SessionCoordinator {
         if locked {
             self.drag_edge_since = None;
             if self.forwarding_active {
-                self.set_forwarding_active(false);
+                self.come_home();
             }
         }
     }
@@ -538,14 +551,12 @@ impl SessionCoordinator {
         self.capture.set_overlay_active(false);
         self.emit_overlay_event(OverlayIpcEvent::Hide);
         self.edge_detector.mark_returned();
+        if let Some(centre) = self.topology.primary_center(self.switcher.local_peer_id()) {
+            let _ = self.land_cursor(centre);
+        }
         self.set_forwarding_active(false);
         self.remote_controlling_us = false;
         self.entered_at = None;
-        if let Some((cx, cy)) = self.topology.primary_center(self.switcher.local_peer_id()) {
-            let _ = self
-                .emulation
-                .emit(EmulatedInputEvent::MouseMoveAbs { x: cx, y: cy });
-        }
     }
 
     /// The cursor waits at `place` for the mouse to come back, or is in use again.
@@ -620,8 +631,8 @@ impl SessionCoordinator {
     /// Takes the mouse and keyboard back from the other PC.
     fn come_home(&mut self) {
         self.edge_detector.mark_returned();
-        self.set_forwarding_active(false);
         self.restore_cursor();
+        self.set_forwarding_active(false);
     }
 
     /// Why the mouse can't go to the peer now.
@@ -736,20 +747,70 @@ impl SessionCoordinator {
         self.hand_off_to_peer(ControlMessage::SwitchEnter);
     }
 
+    /// Sends the cursor of this PC from where it waited to `to`. Do this before
+    /// `set_forwarding_active(false)`. Windows works out where a movement of the hand leads before
+    /// it asks our hook, so one that is let through too early takes the cursor back to where it
+    /// waited, on the other side of the screen.
+    fn land_cursor(&mut self, to: (i32, i32)) -> Result<(), EmulationError> {
+        let (x, y) = to;
+        let waited = self.parked.or_else(|| {
+            let cursor = self.cursor.lock().expect("cursor poisoned");
+            cursor.waits_at
+        });
+        self.landing = waited.map(|waited| Landing {
+            waited,
+            to,
+            since: Instant::now(),
+            looked: false,
+        });
+        self.emulation
+            .emit(EmulatedInputEvent::MouseMoveAbs { x, y })
+    }
+
+    /// Whether the cursor is back where it waited although it was just sent away from there. It is
+    /// sent once more then.
+    fn landed_wrong(&mut self, cursor: (i32, i32)) -> bool {
+        // No hand moves the cursor as far as `APART` in this time.
+        const WATCH: Duration = Duration::from_millis(100);
+        const APART: i32 = 1200;
+        const REACH: i32 = 300;
+        let Some(landing) = self.landing.take() else {
+            return false;
+        };
+        let (x, y) = landing.to;
+        let in_time = !landing.looked || landing.since.elapsed() <= WATCH;
+        if !in_time || near(landing.waited, landing.to, APART) {
+            return false;
+        }
+        let back = near(landing.waited, cursor, REACH);
+        // Anywhere else the hand is moving it already.
+        if back || near(landing.to, cursor, REACH) {
+            self.landing = Some(Landing {
+                looked: true,
+                ..landing
+            });
+        }
+        if back {
+            tracing::warn!(?cursor, to = ?(x, y), "the cursor went back to where it waited, sending it again");
+            let _ = self
+                .emulation
+                .emit(EmulatedInputEvent::MouseMoveAbs { x, y });
+        }
+        back
+    }
+
     /// Puts the cursor where it was before the other PC got the mouse.
     fn restore_cursor(&mut self) {
         let local = self.switcher.local_peer_id();
         let mut cursor = self.cursor.lock().expect("cursor poisoned");
         let home = cursor.home.take();
         let place = home.or_else(|| self.topology.primary_center(local));
-        // It may have crossed there, and must not do so again by itself.
-        cursor.waits_at = place;
         drop(cursor);
-        if let Some((x, y)) = place {
-            let _ = self
-                .emulation
-                .emit(EmulatedInputEvent::MouseMoveAbs { x, y });
+        if let Some(place) = place {
+            let _ = self.land_cursor(place);
         }
+        // It may have crossed there, and must not do so again by itself.
+        self.cursor.lock().expect("cursor poisoned").waits_at = place;
     }
 
     /// Incorporates newly captured local thumbnails, notifies local UI, and syncs to remote peer.
@@ -1077,7 +1138,9 @@ impl SessionCoordinator {
     /// Gives the cursor back to the peer that is controlling this PC.
     fn return_cursor(&mut self, edge: ScreenEdge, transition: &EdgeTransition) {
         let (x, y) = (transition.x, transition.y);
-        tracing::info!(cursor = ?self.switcher.cursor_pos(), ?edge, x, y, "mouse goes back");
+        let after = self.entered_at.map(|t| t.elapsed());
+        let cursor = self.switcher.cursor_pos();
+        tracing::info!(?cursor, moved = ?self.visit, ?after, ?edge, x, y, "mouse goes back");
         self.remote_controlling_us = false;
         self.entered_at = None;
         self.release_local_inbound_modifiers();
@@ -1225,7 +1288,7 @@ impl SessionCoordinator {
     ) -> Option<(ScreenEdge, EdgeTransition)> {
         // Hands are never quite still, so this far does not count as moving a waiting cursor.
         const WAITING_PX: i32 = 16;
-        if self.away_with_another() {
+        if self.away_with_another() || self.landed_wrong((cursor_x, cursor_y)) {
             return None;
         }
         if self.on_virtual_monitor(cursor_x, cursor_y) {
@@ -1316,9 +1379,7 @@ impl SessionCoordinator {
             if was_remote
                 && let Some((cx, cy)) = center.or_else(|| self.topology.primary_center(target_peer))
             {
-                let _ = self
-                    .emulation
-                    .emit(EmulatedInputEvent::MouseMoveAbs { x: cx, y: cy });
+                let _ = self.land_cursor((cx, cy));
             }
             outcome
         } else {
@@ -1394,6 +1455,7 @@ impl SessionCoordinator {
             self.came_home = Some(Instant::now());
         }
         self.entered_at = Some(Instant::now());
+        self.visit = (0, 0);
         self.edge_detector.mark_returned();
     }
 
@@ -1479,6 +1541,8 @@ impl SessionCoordinator {
                             dy: raw_dy,
                         });
                         let (dx, dy) = if self.remote_controlling_us {
+                            self.visit.0 = self.visit.0.saturating_add(raw_dx.min(0));
+                            self.visit.1 = self.visit.1.saturating_add(raw_dx.max(0));
                             self.dpi_scaler.scale_delta(raw_dx, raw_dy)
                         } else {
                             self.keep_early_movement(raw_dx, raw_dy);
@@ -1695,9 +1759,7 @@ impl SessionCoordinator {
                             && let Some((cx, cy)) =
                                 center.or_else(|| self.topology.primary_center(target.peer_id))
                         {
-                            let _ = self
-                                .emulation
-                                .emit(EmulatedInputEvent::MouseMoveAbs { x: cx, y: cy });
+                            let _ = self.land_cursor((cx, cy));
                         }
                     } else {
                         let _ = self.pump.flush_now();
@@ -1824,16 +1886,13 @@ impl SessionCoordinator {
             ControlMessage::ScreenEdgeReturn { edge, x, y } => {
                 tracing::info!(?edge, x, y, "mouse handed back");
                 self.drag_held = self.outbound_mouse_buttons.any_pressed();
+                if let Err(err) = self.land_cursor((x, y)) {
+                    tracing::warn!(%err, "warp cursor on screen edge return skipped (UIPI)");
+                }
                 self.set_forwarding_active(false);
                 self.remote_controlling_us = false;
                 self.entered_at = None;
                 self.edge_detector.mark_returned();
-                if let Err(err) = self
-                    .emulation
-                    .emit(EmulatedInputEvent::MouseMoveAbs { x, y })
-                {
-                    tracing::warn!(%err, "warp cursor on screen edge return skipped (UIPI)");
-                }
             }
             ControlMessage::InputBlocked { blocked } => self.peer_blocked = blocked,
             ControlMessage::StayAwake => self.switcher.stay_awake(!self.input_blocked),

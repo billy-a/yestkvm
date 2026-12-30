@@ -1916,6 +1916,45 @@ async fn the_cursor_crosses_again_soon_after_it_came_back() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cursor_that_is_taken_back_to_where_it_waited_is_sent_home_again() {
+    let (mut coord_a, wm_a, mut coord_b, wm_b) = linked_pair().await;
+    for by_hotkey in [false, true] {
+        wm_b.set_cursor_pos(Some((0, 540)));
+        assert!(coord_b.process_local_cursor_pos(0, 540).is_some());
+        let (x, y) = wm_b.cursor_pos().unwrap();
+        assert!(x > 1800, "it waits on the other side");
+        step_for(&mut coord_a, &wm_a, 4).await;
+        if by_hotkey {
+            coord_b.switch_pc();
+        } else {
+            coord_b.coalescer().push_delta(3, 0);
+            step_for(&mut coord_a, &wm_a, 4).await;
+            step_for(&mut coord_b, &wm_b, 4).await;
+        }
+        assert!(!coord_b.is_forwarding_active());
+        let home = wm_b.cursor_pos().unwrap();
+        assert!(home.0 < 20, "{home:?}");
+
+        // Windows had worked out a movement of the hand before the cursor was sent home.
+        for _ in 0..2 {
+            wm_b.set_cursor_pos(Some((x - 9, y - 6)));
+            assert_eq!(coord_b.process_local_cursor_pos(x - 9, y - 6), None);
+            assert_eq!(wm_b.cursor_pos(), Some(home));
+            assert_eq!(coord_b.process_local_cursor_pos(home.0, home.1), None);
+        }
+
+        // The hand itself may go there.
+        for at in [(900, 600), (x - 9, y - 6)] {
+            wm_b.set_cursor_pos(Some(at));
+            assert_eq!(coord_b.process_local_cursor_pos(at.0, at.1), None);
+            assert_eq!(wm_b.cursor_pos(), Some(at));
+        }
+        step_for(&mut coord_a, &wm_a, 4).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_cursor_brought_home_by_the_hotkey_waits_at_the_edge() {
     let (mut coord_a, wm_a, _coord_b, _wm_b) = linked_pair().await;
     wm_a.set_cursor_pos(Some((1919, 540)));

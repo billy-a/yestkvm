@@ -67,7 +67,7 @@ What it does:
 - On a slow network streamed apps wait less behind the mouse, and recover sooner when the network does. Scrolling on
   after a short stop no longer freezes them for seconds, while the sharp text of what was on the screen before was sent.
 - An app that hangs no longer takes the mouse with it when you switch to it with Alt+Tab, or when its window goes to or
-  comes back from the other PC.
+  comes back from the other PC. Nor does one that takes a moment to draw itself there.
 - Copying a screenshot, or something from an app that takes a while to hand it over such as Excel, no longer stops the
   mouse for that time. A copy made while another app was using the clipboard is no longer missed.
 - Apps streamed from a PC with an AMD graphics card showed every change one picture late, so the last letter you typed
@@ -80,7 +80,8 @@ What it does:
 - The cursor of the PC you are not using is hidden. Before, it waited at the edge of the screen, where it brought up
   "Show desktop" or turned into a hand on whatever was there.
 - When the connection is lost while the mouse is on the other PC, the cursor comes back where it left the screen. It
-  used to stay where it waited, at the right.
+  used to stay where it waited, at the right. The same could happen when the mouse came back by itself while your hand
+  was still moving.
 - Locking your PC with Win+L while the mouse is on the other PC no longer leaves the Windows key held there.
 - The first part of a fast movement over the edge counts. On a slow network it was lost, or the cursor moved and then
   jumped back to the edge.

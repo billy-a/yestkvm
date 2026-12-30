@@ -16,7 +16,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 use std::thread::JoinHandle;
 use std::time::Duration;
-use windows::Win32::Foundation::{HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::System::Threading::{
@@ -30,12 +30,12 @@ use windows::Win32::UI::Input::{
     RID_INPUT, RIDEV_INPUTSINK, RIM_TYPEMOUSE, RegisterRawInputDevices,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-    GetSystemMetrics, HHOOK, HWND_MESSAGE, KBDLLHOOKSTRUCT, LLKHF_ALTDOWN, LLKHF_EXTENDED,
-    LLKHF_INJECTED, LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT, PostThreadMessageW, RegisterClassW,
-    SM_MOUSEPRESENT, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL,
-    WH_MOUSE_LL, WINDOW_EX_STYLE, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONUP, WM_QUIT,
-    WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSW, WS_OVERLAPPED,
+    CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos,
+    GetMessageW, GetSystemMetrics, HHOOK, HWND_MESSAGE, KBDLLHOOKSTRUCT, LLKHF_ALTDOWN,
+    LLKHF_EXTENDED, LLKHF_INJECTED, LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT, PostThreadMessageW,
+    RegisterClassW, SM_MOUSEPRESENT, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx,
+    WH_KEYBOARD_LL, WH_MOUSE_LL, WINDOW_EX_STYLE, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSW, WS_OVERLAPPED,
 };
 use windows::core::{PCWSTR, w};
 
@@ -59,10 +59,22 @@ pub fn idle_for() -> Duration {
     Duration::from_millis(idle.into())
 }
 
+/// How long after the mouse came back a movement may still lead to where the cursor waited.
+const JUST_BACK_MS: u32 = 250;
+
+/// Whether a movement that leads to `to` began somewhere else than at `cursor`. Windows works out
+/// where it leads before it asks the hook. When the cursor was sent home in between, letting it
+/// through would take the cursor back. No hand moves this far from one event to the next.
+const fn is_from_elsewhere(to: (i32, i32), cursor: (i32, i32)) -> bool {
+    const FAR: u32 = 400;
+    to.0.abs_diff(cursor.0) > FAR || to.1.abs_diff(cursor.1) > FAR
+}
+
 struct HookState {
     coalescer: Arc<LockFreeDeltaCoalescer>,
     events_tx: flume::Sender<CapturedInputEvent>,
     forwarding_active: Arc<AtomicBool>,
+    came_back: Arc<AtomicU32>,
     overlay_active: Arc<AtomicBool>,
     swallow_alt_tab: Arc<AtomicBool>,
     shift_held: AtomicBool,
@@ -80,6 +92,8 @@ pub fn has_physical_mouse() -> bool {
 /// Windows global low-level hook + mouse-only Raw Input capture backend.
 pub struct WindowsInputCapture {
     forwarding_active: Arc<AtomicBool>,
+    /// Tick count of when the mouse came back from another PC, 0 when it did not yet.
+    came_back: Arc<AtomicU32>,
     overlay_active: Arc<AtomicBool>,
     swallow_alt_tab: Arc<AtomicBool>,
     hotkeys: Arc<HotkeyMatcher>,
@@ -91,6 +105,7 @@ impl WindowsInputCapture {
     pub fn new() -> Self {
         Self {
             forwarding_active: Arc::new(AtomicBool::new(false)),
+            came_back: Arc::default(),
             overlay_active: Arc::new(AtomicBool::new(false)),
             swallow_alt_tab: Arc::new(AtomicBool::new(true)),
             hotkeys: Arc::new(HotkeyMatcher::default()),
@@ -132,6 +147,7 @@ impl InputCapture for WindowsInputCapture {
         self.swallow_alt_tab
             .store(config.swallow_alt_tab, Ordering::Release);
         let forwarding_active = Arc::clone(&self.forwarding_active);
+        let came_back = Arc::clone(&self.came_back);
         let overlay_active = Arc::clone(&self.overlay_active);
         let swallow_alt_tab = Arc::clone(&self.swallow_alt_tab);
         let hotkeys = Arc::clone(&self.hotkeys);
@@ -144,6 +160,7 @@ impl InputCapture for WindowsInputCapture {
                     coalescer,
                     events_tx,
                     forwarding_active,
+                    came_back,
                     overlay_active,
                     swallow_alt_tab,
                     hotkeys,
@@ -172,6 +189,11 @@ impl InputCapture for WindowsInputCapture {
     }
 
     fn set_forwarding_active(&mut self, active: bool) {
+        if !active && self.forwarding_active.load(Ordering::Acquire) {
+            // SAFETY: Reads the clock that input events are stamped with.
+            let now = unsafe { GetTickCount() };
+            self.came_back.store(now.max(1), Ordering::Release);
+        }
         self.forwarding_active.store(active, Ordering::Release);
     }
 
@@ -210,6 +232,7 @@ fn run_capture_thread(
     coalescer: Arc<LockFreeDeltaCoalescer>,
     events_tx: flume::Sender<CapturedInputEvent>,
     forwarding_active: Arc<AtomicBool>,
+    came_back: Arc<AtomicU32>,
     overlay_active: Arc<AtomicBool>,
     swallow_alt_tab: Arc<AtomicBool>,
     hotkeys: Arc<HotkeyMatcher>,
@@ -220,6 +243,7 @@ fn run_capture_thread(
         coalescer,
         events_tx,
         forwarding_active,
+        came_back,
         overlay_active,
         swallow_alt_tab,
         shift_held: AtomicBool::new(false),
@@ -524,6 +548,18 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPA
         return WindowsInputCapture::swallow_result();
     }
 
+    let came_back = state.came_back.load(Ordering::Acquire);
+    if came_back != 0 && wparam.0 as u32 == WM_MOUSEMOVE {
+        // SAFETY: Reads the clock that input events are stamped with.
+        let ago = unsafe { GetTickCount() }.wrapping_sub(came_back);
+        let mut cursor = POINT::default();
+        // SAFETY: Writes the place of the cursor to `cursor`.
+        let known = ago < JUST_BACK_MS && unsafe { GetCursorPos(&raw mut cursor) }.is_ok();
+        if known && is_from_elsewhere((ms.pt.x, ms.pt.y), (cursor.x, cursor.y)) {
+            return WindowsInputCapture::swallow_result();
+        }
+    }
+
     // A window dragged back from the peer follows the cursor until the button goes up here.
     if wparam.0 as u32 == WM_LBUTTONUP {
         let _ = state.events_tx.try_send(CapturedInputEvent::MouseButton {
@@ -595,4 +631,24 @@ unsafe extern "system" fn message_wnd_proc(
 
     // SAFETY: Standard default window procedure for non-`WM_INPUT` messages.
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_from_elsewhere;
+
+    #[test]
+    fn a_movement_from_before_the_cursor_came_home_is_told_apart() {
+        // Sent home to the left edge, while a movement began where the cursor waited.
+        assert!(is_from_elsewhere((1925, 806), (6, 490)));
+        assert!(
+            is_from_elsewhere((1300, 900), (1280, 6)),
+            "above each other"
+        );
+        // A quick hand with a slow mouse, also past the edge of the screen.
+        assert!(!is_from_elsewhere((260, 610), (6, 490)));
+        assert!(!is_from_elsewhere((-210, 400), (6, 490)));
+        // Not sent home yet.
+        assert!(!is_from_elsewhere((1925, 806), (1919, 810)));
+    }
 }
