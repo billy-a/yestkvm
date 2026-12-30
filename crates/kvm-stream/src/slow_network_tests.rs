@@ -223,6 +223,10 @@ pub(crate) struct Phase {
     pub mbps: f64,
     pub delay_ms: [u64; 3],
     pub longest_gap_ms: u64,
+    /// When that gap began, and how far apart its frames were captured. A short time there means
+    /// the frame waited in the encoder or the network, not in the window or the capture.
+    #[allow(dead_code)]
+    pub gap_began_captured_ms: (u64, Option<u64>),
     pub keyframes: usize,
     /// Percent of the bytes that went to whole pictures.
     #[allow(dead_code)]
@@ -250,9 +254,13 @@ fn phase(got: &[Got], kbps: u32, from: Instant, to: Instant, zero: Instant) -> P
             .copied()
             .unwrap_or(0)
     };
-    let mut times: Vec<_> = video.iter().map(|g| g.at).collect();
-    times.insert(0, from);
-    times.push(to);
+    let mut times: Vec<_> = video.iter().map(|g| (g.at, Some(g.frame.pts_us))).collect();
+    // Until the first frame the encoder opens, which takes longer while the PC is busy.
+    if got.iter().any(|g| g.at < from) {
+        times.insert(0, (from, None));
+    }
+    times.push((to, None));
+    let gap = times.windows(2).max_by_key(|w| w[1].0 - w[0].0).unwrap();
     let bytes: usize = all.iter().map(|g| g.bytes).sum();
     let keys: Vec<_> = video
         .iter()
@@ -264,11 +272,14 @@ fn phase(got: &[Got], kbps: u32, from: Instant, to: Instant, zero: Instant) -> P
         fps: (video.len() as f64 / secs * 10.0).round() / 10.0,
         mbps: (bytes as f64 * 8.0 / secs / 1e5).round() / 10.0,
         delay_ms: [pick(50), pick(95), pick(100)],
-        longest_gap_ms: times
-            .windows(2)
-            .map(|w| (w[1] - w[0]).as_millis() as u64)
-            .max()
-            .unwrap_or(0),
+        longest_gap_ms: (gap[1].0 - gap[0].0).as_millis() as u64,
+        gap_began_captured_ms: (
+            (gap[0].0 - from).as_millis() as u64,
+            gap[0]
+                .1
+                .zip(gap[1].1)
+                .map(|(a, b)| b.saturating_sub(a) / 1_000),
+        ),
         keyframes: keys.len(),
         keyframe_share: (keys.iter().map(|g| g.bytes).sum::<usize>() as f64 / bytes.max(1) as f64
             * 100.0)
@@ -379,6 +390,7 @@ pub(crate) fn stream_through(
             .map(|g| g.at - Duration::from_micros(g.frame.pts_us))
             .min()
             .expect("no frame arrived");
+        eprintln!("first frame after {:?}", got[0].at - edges[0]);
         edges
             .windows(2)
             .zip(rates)
@@ -441,7 +453,9 @@ fn keeps_current(codec: VideoCodec) {
     assert!(slower.delay_ms[0] < 800, "stays current: {slower:?}");
     // One whole picture on a slow network holds up everything after it.
     assert_eq!(slow.keyframes + slower.keyframes, 0);
-    assert!(slow.kbps < 4_500 && slower.kbps < 2_000);
+    // What the encoder is asked for. It often makes less, so this may be above the limit.
+    assert!(slow.kbps < 6_000 && slower.kbps < 3_000);
+    assert!(slow.mbps < 4.2 && slower.mbps < 1.7, "what is sent fits");
     assert!(slow.mbps > 2.0, "uses what the network has: {slow:?}");
     assert_eq!((free.kbps, free_again.kbps), (12_000, 12_000));
 }

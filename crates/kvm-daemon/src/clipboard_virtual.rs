@@ -867,7 +867,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "switches the whole process to a private window station, run it alone"]
+    #[ignore = "switches the whole process to a private window station, run it alone with --release"]
     fn slow_apps_and_screenshots_do_not_hold_up_the_session() {
         use_private_clipboard();
         let provider = WindowsClipboardProvider::new();
