@@ -48,5 +48,6 @@ The macOS app is not signed. Its bundle files are [`Info.plist`](../packaging/ma
 | [`crates/kvm-audio`](../crates/kvm-audio) | Records what this PC plays, without Yest KVM itself (WASAPI process loopback), and plays the other PC's sound through a small buffer. Does the same for the microphone, into VB-CABLE |
 | [`crates/kvm-gamepad`](../crates/kvm-gamepad) | Reads XInput gamepads, and shows those of another PC to games through the ViGEmBus driver |
 | [`crates/kvm-drivers`](../crates/kvm-drivers) | Installs and removes VB-CABLE and ViGEmBus. Downloads the file of the maker with WinHTTP, checks its SHA-256, and checks it again in the elevated copy of the program, which unpacks it into a folder only administrators can write to |
+| [`crates/kvm-update`](../crates/kvm-update) | Looks for a newer release on GitHub, checks the signature of its `SHA256SUMS.txt` (ECDSA P-256) and the hash of the installer, and starts it |
 | [`crates/kvm-ui`](../crates/kvm-ui) | Produces the single `yestkvm` executable bundling the Slint CPU Software Renderer (`--settings`, `--tray`, Unified Alt+Tab overlay), embedded background KVM daemon, and CLI (`--daemon`, `status`, etc.) |
 | [`crates/kvm-cli`](../crates/kvm-cli) | CLI control & diagnostics (`yestkvm-cli`: `status`, `config`, `monitors`, `clipboard`, `set`, `windows`, `peers`, `connect`, `disconnect`, `add-peer`, `unpair`) |

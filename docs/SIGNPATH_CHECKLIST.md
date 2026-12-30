@@ -9,8 +9,8 @@ Free code signing via [SignPath Foundation](https://signpath.org/) requires clea
 - [x] Documented signing & manual approver policy in [`CODE_SIGNING_POLICY.md`](../CODE_SIGNING_POLICY.md).
 - [x] Reproducible public GitHub Actions builds in [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) and [`.github/workflows/release.yml`](../.github/workflows/release.yml).
 - [x] Consistent Windows PE version resources via `winresource` (`yestkvm.exe`).
-- [x] Clean per-user WiX v4 MSI installer ([`packaging/wix/yestkvm.wxs`](../packaging/wix/yestkvm.wxs)) without `ServiceInstall` or `uiAccess="true"` pre-signing.
-- [x] `SHA256SUMS.txt` published for every release artifact.
+- [x] Clean per-user Inno Setup installer ([`packaging/inno/yestkvm.iss`](../packaging/inno/yestkvm.iss)) without `ServiceInstall` or `uiAccess="true"` pre-signing.
+- [x] `SHA256SUMS.txt` published for every release artifact, with a signature that the in-app update checks.
 
 ## Post-Launch SignPath Application Steps (Phase 1.5)
 
@@ -22,4 +22,4 @@ Free code signing via [SignPath Foundation](https://signpath.org/) requires clea
 4. Once EV Authenticode signing is active, unlock Phase 1.5 opt-in features:
    - Windows `uiAccess="true"` manifest in Program Files install for full UIPI Admin window focus control.
    - Optional `NT AUTHORITY\SYSTEM` service with quoted binary paths and strictly local ACL-restricted config.
-   - Verified Ed25519 / Authenticode-checked in-app auto-updater.
+   - Authenticode check of the installer in the in-app update, next to its own signature.

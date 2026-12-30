@@ -10,13 +10,14 @@ This document describes the build provenance and code-signing policy for `yestkv
 
 ## Build Provenance & Reproducibility
 
-1. All official release binaries (`.exe`, `.msi`, portable `.zip`) are compiled exclusively on public **GitHub Actions** runners (`windows-latest` targeting `x86_64-pc-windows-msvc`) directly from tagged commits on `main`.
+1. All official release binaries (installer `setup.exe`, portable `.zip`) are compiled exclusively on public **GitHub Actions** runners (`windows-latest` targeting `x86_64-pc-windows-msvc`) directly from tagged commits on `main`.
 2. Every release publishes a `SHA256SUMS.txt` checksum manifest alongside the build artifacts and links to the public GitHub Actions workflow run. From 1.0.0 on, the workflow also creates a GitHub build attestation for every file (`gh attestation verify <file> -R billy-a/yestkvm`).
 3. Windows PE version resources embedded via `winresource` maintain consistent `ProductName` (`yestkvm`) and `ProductVersion` attributes matching the tagged crate version across all artifacts.
 
 ## Signing Workflow & Approver Policy
 
-- **Pre-Signing ($0 Launch Phase)**: Prior to SignPath Foundation onboarding, releases are unsigned and accompanied by transparent Windows SmartScreen guidance, `SHA256SUMS.txt` verification hashes, and CI build logs. In-app auto-updating and Windows `uiAccess="true"` / `NT AUTHORITY\SYSTEM` service installation are intentionally deferred until EV code signing is active.
+- **Pre-Signing ($0 Launch Phase)**: Prior to SignPath Foundation onboarding, releases are unsigned and accompanied by transparent Windows SmartScreen guidance, `SHA256SUMS.txt` verification hashes, and CI build logs. Windows `uiAccess="true"` / `NT AUTHORITY\SYSTEM` service installation is intentionally deferred until EV code signing is active.
+- **In-App Updates**: From 1.1.0 on, the installed app can download and start the installer of a newer release when the user asks for it. It only does so if `SHA256SUMS.txt` has a valid ECDSA P-256 signature (`SHA256SUMS.txt.sig`) and the installer matches its hash there. The private key stays on the maintainer's PC and is not on GitHub.
 - **SignPath Foundation EV Authenticode (Phase 1.5)**:
   - Free code signing will be provided by SignPath.io, certificate by SignPath Foundation.
   - Signing requests will be submitted solely by the official release GitHub Actions workflow via `signpath/github-action-submit-signing-request`.

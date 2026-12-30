@@ -1,6 +1,6 @@
 # Privacy
 
-Yest KVM works between your own PCs, over your own network. There is no account, no server and no telemetry. Nothing about you or how you use it is sent to the developer or to anybody else.
+Yest KVM works between your own PCs, over your own network. There is no account, no server and no telemetry. Nothing about you or how you use it is sent to the developer or to anybody else. The only contact with the internet is listed under [What it downloads](#what-it-downloads).
 
 ## What goes to a paired PC
 
@@ -22,7 +22,11 @@ Yest KVM announces the name of the PC, its address and a device ID, so that your
 
 ## What it downloads
 
-Only drivers, and only when you click Install: the virtual display driver through Windows Package Manager (WinGet), VB-CABLE from vb-audio.com and ViGEmBus from github.com. Those sites see your IP address, as with any download.
+- Once a day it asks github.com which version of Yest KVM is the latest. The request says nothing about you or your PC. Turn it off in Settings > Updates.
+- A new version from github.com, only when you click Update and restart.
+- Drivers, only when you click Install: the virtual display driver through Windows Package Manager (WinGet), VB-CABLE from vb-audio.com and ViGEmBus from github.com.
+
+Those sites see your IP address, as with any download.
 
 ## What is stored on your PC
 

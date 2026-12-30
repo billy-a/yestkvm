@@ -4,6 +4,17 @@ Release notes are taken from the section that matches the tag, so add one before
 
 ## [Unreleased]
 
+### Added
+- Yest KVM tells you when there is a new version, in its window and once in a Windows notification. Click Update and
+  restart and it installs it and opens again. It looks once a day; Settings > Updates turns that off or looks right
+  away. With the zip or Scoop you still download it yourself.
+- An update is only installed if it was signed with the key of this project, which is not on GitHub.
+
+### Changed
+- A new installer. It shows what it does, lets you pick the folder and a desktop shortcut, and opens Yest KVM at the
+  end. The old one disappeared without a word. It replaces 1.0 and asks a running Yest KVM to quit by itself. From now
+  on the file is a `setup.exe` instead of an `.msi`.
+
 ### Fixed
 - The mouse no longer stops for up to three seconds when the first window goes to the other PC on a laptop with two
   graphics cards. Yest KVM wakes the second card before Windows turns on the virtual monitor.

@@ -26,18 +26,41 @@ The workflow stops if the tag, `Cargo.toml` and the changelog don't agree, if a 
 
 ## Publishing the draft
 
-1. Download the files from the draft and compare them with `SHA256SUMS.txt`.
-2. Check where they were built: `gh attestation verify <file> -R billy-a/yestkvm`.
-3. Install the MSI on a PC and start it.
-4. Publish: `gh release edit v1.0.0 --draft=false --latest`. Leave out `--latest` for a version with a suffix such as `-beta.1`; the workflow marks those as a pre-release.
+1. Run `bash scripts/sign-release.sh 1.1.0`. It downloads the files into `target/release-1.1.0`, compares them with `SHA256SUMS.txt`, checks that the workflow built them from the tag, and adds `SHA256SUMS.txt.sig` to the draft. Without that file no installed copy offers the version.
+2. Install the `setup.exe` on a PC and start it.
+3. Publish: `gh release edit v1.0.0 --draft=false --latest`. Leave out `--latest` for a version with a suffix such as `-beta.1`; the workflow marks those as a pre-release.
 
 With immutable releases turned on in the repository settings, the files and the tag can't be changed after this, and the name of a deleted tag can't be used again. A mistake is fixed with a new version.
+
+## The release key
+
+Installed copies only accept an update that is signed with this key, so somebody who gets into the GitHub account can't send one. The public half is `PUBLIC_KEY` in [`kvm-update`](../crates/kvm-update/src/lib.rs). The private half is in the Credential Manager of the PC that signs releases, as "Yest KVM release key", and nowhere on GitHub.
+
+Keep a copy away from that PC. If the key is lost, everybody has to install the next version by hand:
+
+```sh
+cargo run -p kvm-update --example sign_release -- back-up <file>
+cargo run -p kvm-update --example sign_release -- restore <file>
+```
+
+Whoever has the file can sign updates. If it gets into other hands, make a new key with `new-key`, put its public half in `PUBLIC_KEY`, and release a version that people install by hand.
+
+## Trying an update before it is published
+
+Put the `setup.exe` of a higher version into a folder, write the list and sign it:
+
+```sh
+sha256sum yestkvm-*-setup.exe > SHA256SUMS.txt
+cargo run -p kvm-update --example sign_release -- sign SHA256SUMS.txt
+```
+
+Then set the environment variable `YESTKVM_UPDATE_FOLDER` to that folder, start an installed copy of the lower version and click Settings > Updates > Check now.
 
 ## After publishing
 
 Run `bash scripts/update-packaging.sh 1.0.0` and commit the result. It writes the version, the checksums and the release date into the Scoop and WinGet manifests. Leave the manifests on the last stable version for a pre-release.
 
-For WinGet, test the manifest with `winget validate --manifest packaging/winget`, then put the three files in `manifests/b/billy-a/YestKVM/<version>/` of a fork of [microsoft/winget-pkgs](https://github.com/microsoft/winget-pkgs) and open a pull request, one version each. The title is `New package: billy-a.YestKVM version 1.0.0` the first time and `Update: billy-a.YestKVM to 1.0.1` after that. Its template names the manifest schema to use.
+For WinGet, test the manifest with `winget validate --manifest packaging/winget`, then put the three files in `manifests/b/billy-a/YestKVM/<version>/` of a fork of [microsoft/winget-pkgs](https://github.com/microsoft/winget-pkgs) and open a pull request, one version each. The title is `New package: billy-a.YestKVM version 1.1.0` the first time and `Update: billy-a.YestKVM to 1.1.1` after that. Its template names the manifest schema to use.
 
 ## macOS
 

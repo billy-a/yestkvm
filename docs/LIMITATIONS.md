@@ -14,7 +14,8 @@ What Yest KVM 1.0 can't do, or only does under conditions. [Feature status](FEAT
 ## Installing and updating
 
 - The files are not code-signed, so SmartScreen warns the first time.
-- There is no automatic update. Install the new version on every PC; the settings and paired PCs stay.
+- Updates need your click on every PC. The settings and paired PCs stay. While one restarts, the other PC loses the connection for a moment.
+- Only a copy from the installer (1.1.0 or later) can update itself. With the zip or Scoop, Yest KVM tells you about a new version and you download it.
 - Use the same version on all PCs. New pairing needs 1.0 or later on both. A beta that is already paired can still connect.
 - It doesn't start with Windows by itself. To do that, put a shortcut to `yestkvm.exe --tray` in the folder that `shell:startup` opens. It then runs after you sign in, not on the sign-in screen.
 - Uninstalling leaves the settings in `%LOCALAPPDATA%\yestkvm`, the keys in Credential Manager and any drivers you installed. Remove the drivers in Settings first. [Privacy](../PRIVACY.md) explains the rest.

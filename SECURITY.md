@@ -37,6 +37,6 @@ More in [Limitations](docs/LIMITATIONS.md) and [Privacy](PRIVACY.md).
 The files are not code-signed yet. Each release has a `SHA256SUMS.txt`, and from 1.0.0 on GitHub also keeps a signed record that the file was built from this repository:
 
 ```powershell
-Get-FileHash .\yestkvm-1.0.0-windows-x86_64.msi
-gh attestation verify .\yestkvm-1.0.0-windows-x86_64.msi -R billy-a/yestkvm
+Get-FileHash .\yestkvm-1.1.0-windows-x86_64-setup.exe
+gh attestation verify .\yestkvm-1.1.0-windows-x86_64-setup.exe -R billy-a/yestkvm
 ```

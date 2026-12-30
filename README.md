@@ -45,7 +45,7 @@ You can also drag a window to the screen edge and use it on the other PC while i
 
 ## Setup
 
-You need Yest KVM on both PCs, in the same version. Get it from [Releases](https://github.com/billy-a/yestkvm/releases): either the installer, or the zip if you would rather just run `yestkvm.exe` from a folder. It is a single file and needs nothing next to it.
+You need Yest KVM on both PCs, in the same version. Get it from [Releases](https://github.com/billy-a/yestkvm/releases): either the installer (`setup.exe`, no administrator rights needed), or the zip if you would rather just run `yestkvm.exe` from a folder. It is a single file and needs nothing next to it.
 
 1. Open Yest KVM on both PCs. A settings window opens and an icon appears in the tray. If Windows asks about the network, allow it for private networks.
 2. On one PC, click Connect next to the other PC. If it is not listed, type its IP address.
@@ -56,6 +56,8 @@ You need Yest KVM on both PCs, in the same version. Get it from [Releases](https
 Now push the cursor past that edge. If it ever gets stuck on the wrong side, press `Ctrl+Alt+Backspace` or tap `Scroll Lock` twice and you have your mouse back.
 
 The files are not code-signed yet, so Windows SmartScreen will warn you the first time. [Security](SECURITY.md#checking-a-download) shows how to check that a download was built from this repository.
+
+When there is a new version, Yest KVM says so in its window and in a notification. Click Update and restart, on every PC. With the zip or Scoop you download it yourself. To turn the daily check off, go to Settings > Updates.
 
 ## Command line
 
@@ -117,7 +119,7 @@ GitHub Actions builds every release from this repository ([`release.yml`](.githu
 scoop install https://raw.githubusercontent.com/billy-a/yestkvm/main/packaging/scoop/yestkvm.json
 ```
 
-Yest KVM does not update itself and does not run as a system service. Both stay off until the files are signed through SignPath Foundation. The plan is in the [code signing policy](CODE_SIGNING_POLICY.md) and the [SignPath checklist](docs/SIGNPATH_CHECKLIST.md), and the [release guide](docs/RELEASE_GUIDE.md) covers how a release is made.
+An update is only installed when you ask for it, and only if its signature fits a key that is not on GitHub. Yest KVM does not run as a system service. That stays off until the files are signed through SignPath Foundation. The plan is in the [code signing policy](CODE_SIGNING_POLICY.md) and the [SignPath checklist](docs/SIGNPATH_CHECKLIST.md), and the [release guide](docs/RELEASE_GUIDE.md) covers how a release is made.
 
 ## Contributors
 
