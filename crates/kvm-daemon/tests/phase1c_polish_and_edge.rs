@@ -11,6 +11,7 @@ use kvm_daemon::{
 use kvm_discovery::{DeviceIdentity, InMemorySecretStore};
 use kvm_input_capture::mock::MockInputCapture;
 use kvm_input_capture::{CaptureConfig, CaptureError, CapturedInputEvent, InputCapture};
+use kvm_input_emulation::queued::QueuedEmulation;
 use kvm_input_emulation::{EmulatedInputEvent, EmulationError, InputEmulation};
 use kvm_ipc::{
     DaemonConfigSummary, DiagnosticsSnapshot, DiscoveredPeerItem, IpcClient, IpcRequest,
@@ -1497,7 +1498,9 @@ async fn cursor_lock_pauses_edge_transitions_until_unlocked() {
 
 /// Moves the mock cursor the way Windows would, on a 1920x1080 monitor with another one, the
 /// virtual one, at its bottom right corner.
-/// The cursor of a PC, and how often it was put somewhere instead of moved.
+/// The cursor of a PC, and how often it was put somewhere instead of moved. Another program there
+/// is slow to look at keys, and less so at the wheel.
+#[derive(Clone)]
 struct CursorEmu(Arc<MockWindowManager>, Arc<AtomicU32>);
 
 impl InputEmulation for CursorEmu {
@@ -1509,7 +1512,14 @@ impl InputEmulation for CursorEmu {
                 (x, y)
             }
             EmulatedInputEvent::MouseMoveDelta { dx, dy } => (x + dx, y + dy),
-            _ => return Ok(()),
+            EmulatedInputEvent::Key { .. } => {
+                std::thread::sleep(Duration::from_millis(40));
+                return Ok(());
+            }
+            _ => {
+                std::thread::sleep(Duration::from_millis(1));
+                return Ok(());
+            }
         };
         let virtual_monitor = next.0 >= 1920 && next.1 >= 1080;
         self.0.set_cursor_pos(Some(if virtual_monitor {
@@ -1552,11 +1562,15 @@ fn link(
         dpi_scale: DpiScale(100),
     };
     let start = |sess, id, wm: &Arc<MockWindowManager>, placed: &Arc<AtomicU32>| {
+        let emulation = CursorEmu(Arc::clone(wm), Arc::clone(placed));
         let mut coord = SessionCoordinator::start_full(
             sess,
             id,
             Box::new(MockInputCapture::new()),
-            Box::new(CursorEmu(Arc::clone(wm), Arc::clone(placed))),
+            Box::new(QueuedEmulation::new(
+                Box::new(emulation.clone()),
+                Box::new(emulation),
+            )),
             Box::new(SharedWindowMgr(Arc::clone(wm))),
             Box::new(MockClipboardProvider::default()),
             None,
@@ -2030,6 +2044,8 @@ async fn settle(coord: &mut SessionCoordinator, wm: &MockWindowManager, placed: 
         let mut hidden = wm.cursor_pos().is_some_and(on_virtual_monitor);
         let step = tokio::time::timeout(Duration::from_millis(3), coord.step()).await;
         let done = step.map(|result| result.unwrap()).is_err();
+        // Movement that waited behind a wheel step may have arrived by now.
+        hidden |= wm.cursor_pos().is_some_and(on_virtual_monitor);
         if done
             && !coord.is_forwarding_active()
             && let Some((x, y)) = wm.cursor_pos()
@@ -2052,6 +2068,7 @@ async fn settle(coord: &mut SessionCoordinator, wm: &MockWindowManager, placed: 
 /// Returns how often the mouse changed PCs and what went wrong.
 async fn play(seed: u64, turns: u32, bad_network: bool) -> (u32, Vec<String>) {
     let sessions = connect_sessions(bad_network.then(|| BadNetwork::new(seed))).await;
+    let hand = Arc::clone(&sessions.3);
     let ([mut coord_a, mut coord_b], [wm_a, wm_b], [placed_a, placed_b]) = link(sessions);
     let hidden = |at: Option<(i32, i32)>| at.is_some_and(|(x, y)| x >= 1920 && y >= 1080);
     coord_a.set_virtual_rects(vec![(1920, 1080, 3840, 2160)]);
@@ -2083,6 +2100,21 @@ async fn play(seed: u64, turns: u32, bad_network: bool) -> (u32, Vec<String>) {
         }
         let on_pc1 = coord_b.is_forwarding_active();
         if on_pc1 {
+            let also = match random.below(8) {
+                0 | 1 => Some(ControlMessage::KeyEvent {
+                    scan_code: 0,
+                    virtual_key: 0xE8,
+                    pressed: random.below(2) == 0,
+                }),
+                2 => Some(ControlMessage::MouseWheel {
+                    delta_x: 0,
+                    delta_y: 120,
+                }),
+                _ => None,
+            };
+            if let Some(also) = also {
+                hand.send_control(also).unwrap();
+            }
             send_movement_now(&coord_b, dx, dy);
         } else {
             let (x, y) = wm_b.cursor_pos().unwrap();

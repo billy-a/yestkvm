@@ -2920,6 +2920,7 @@ version = "1.0.0"
 dependencies = [
  "kvm-core",
  "thiserror 2.0.21",
+ "tracing",
  "windows 0.101.0",
 ]
 

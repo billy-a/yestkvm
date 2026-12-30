@@ -1,3 +1,4 @@
+use crate::held_up::step;
 use kvm_core::{
     OverlaySessionState, PeerId, StreamCursor, UnifiedWindowAggregator, WindowId, WindowInfo,
 };
@@ -601,6 +602,7 @@ impl UnifiedSwitcherEngine {
         window_id: WindowId,
         warp_cursor: bool,
     ) -> (FocusOutcome, Option<(i32, i32)>) {
+        step("bringing a window to the front");
         let outcome = match self.window_mgr.focus_window(window_id) {
             Ok(FocusResult::Focused) => FocusOutcome::Focused,
             Ok(FocusResult::ElevatedDenied) => FocusOutcome::ElevatedDenied,
@@ -671,6 +673,10 @@ impl UnifiedSwitcherEngine {
 
     pub fn window_capture_rect(&self, window_id: WindowId) -> Option<(i32, i32, i32, i32)> {
         self.window_mgr.window_capture_rect(window_id)
+    }
+
+    pub fn window_manager(&self) -> Arc<dyn WindowManager> {
+        Arc::clone(&self.window_mgr)
     }
 
     pub fn is_foreground_window(&self, window_id: WindowId) -> bool {

@@ -70,6 +70,8 @@ What it does:
   comes back from the other PC. Nor does one that takes a moment to draw itself there.
 - Opening an app no longer stops the mouse for up to a third of a second. Yest KVM asked the app for its icon and waited,
   while the app was still starting. It also waited for its own window, for as long as that was busy.
+- A program that watches the keyboard and doesn't answer no longer stops the mouse for 0.3 seconds with every key you
+  type on the other PC. Nor does a streamed app that hangs while you scroll or type in it.
 - Copying a screenshot, or something from an app that takes a while to hand it over such as Excel, no longer stops the
   mouse for that time. A copy made while another app was using the clipboard is no longer missed.
 - Apps streamed from a PC with an AMD graphics card showed every change one picture late, so the last letter you typed

@@ -21,8 +21,8 @@ use kvm_stream::ScreenRect;
 use kvm_window_mgr::WindowManager;
 use kvm_window_mgr::mock::MockWindowManager;
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::task::JoinHandle;
 
@@ -116,6 +116,8 @@ pub struct SessionCoordinator {
     last_viewer_mouse: Option<Instant>,
     /// Last input the peer sent to one of the apps streamed from here.
     last_stream_input: Option<Instant>,
+    /// The streamed app that was last brought to the front for the peer, and when that was done.
+    last_stream_focus: Arc<Mutex<Option<(WindowId, Instant)>>>,
 }
 
 /// Moving the cursor there and reading it back can differ by a pixel or two.
@@ -272,6 +274,7 @@ impl SessionCoordinator {
             last_hidden_cursor: None,
             last_viewer_mouse: None,
             last_stream_input: None,
+            last_stream_focus: Arc::default(),
         })
     }
 
@@ -1808,7 +1811,7 @@ impl SessionCoordinator {
     }
 
     fn handle_remote_control(&mut self, msg: ControlMessage) -> Result<(), String> {
-        step("a message from the other PC");
+        step(name_of(&msg));
         match msg {
             ControlMessage::KeyEvent {
                 scan_code,
@@ -2102,18 +2105,18 @@ impl SessionCoordinator {
         ) {
             self.last_viewer_mouse = Some(self.last_input_activity);
         }
-        let needs_focus = matches!(
+        let asked = matches!(
             event,
-            StreamInputEvent::FocusRequest
-                | StreamInputEvent::MouseButton { pressed: true, .. }
-                | StreamInputEvent::MouseWheel { .. }
-                | StreamInputEvent::KeyEvent { pressed: true, .. }
+            StreamInputEvent::FocusRequest | StreamInputEvent::MouseButton { pressed: true, .. }
         );
-        if needs_focus
-            && let StreamTarget::Window(win_id) = target
-            && !self.switcher.is_foreground_window(*win_id)
-        {
-            let _ = self.switcher.focus_local(*win_id, false);
+        let needs_focus = asked
+            || matches!(
+                event,
+                StreamInputEvent::MouseWheel { .. }
+                    | StreamInputEvent::KeyEvent { pressed: true, .. }
+            );
+        if needs_focus && let StreamTarget::Window(win_id) = target {
+            self.focus_before_next(*win_id, asked);
         }
 
         match event {
@@ -2195,6 +2198,26 @@ impl SessionCoordinator {
         }
     }
 
+    /// Brings a streamed app to the front before the input that comes next. An app that hangs
+    /// takes a while, and may not count as in front afterwards. Only a click or the user asking for
+    /// it tries again right away then, not every key.
+    fn focus_before_next(&mut self, window: WindowId, asked: bool) {
+        const AGAIN_AFTER: Duration = Duration::from_secs(1);
+        let windows = self.switcher.window_manager();
+        let last = Arc::clone(&self.last_stream_focus);
+        self.emulation.before_next(Box::new(move || {
+            if windows.is_foreground_window(window) {
+                return;
+            }
+            let mut last = last.lock().expect("stream focus poisoned");
+            let just_tried = last.is_some_and(|(w, at)| w == window && at.elapsed() < AGAIN_AFTER);
+            if asked || !just_tried {
+                let _ = windows.focus_window(window);
+                *last = Some((window, Instant::now()));
+            }
+        }));
+    }
+
     fn release_remote_modifiers_only(&mut self) {
         let held = self.outbound_modifiers.drain_all_held();
         for key in held {
@@ -2256,6 +2279,31 @@ impl Drop for SessionCoordinator {
         if self.forwarding_active && !self.away_with_another() {
             self.restore_cursor();
         }
+    }
+}
+
+/// For the log, when handling it takes long.
+const fn name_of(msg: &ControlMessage) -> &'static str {
+    match msg {
+        ControlMessage::KeyEvent { .. } => "a key from the other PC",
+        ControlMessage::MouseButton { .. } => "a click from the other PC",
+        ControlMessage::MouseWheel { .. } => "the wheel of the other PC",
+        ControlMessage::ScreenEdgeEnter { .. } | ControlMessage::SwitchEnter => {
+            "the mouse coming in"
+        }
+        ControlMessage::ScreenEdgeLeave | ControlMessage::ScreenEdgeReturn { .. } => {
+            "the mouse going back"
+        }
+        ControlMessage::ClipboardOffer { .. } | ControlMessage::ClipboardChunk { .. } => {
+            "the clipboard of the other PC"
+        }
+        ControlMessage::WindowListSnapshot { .. } => "the window list of the other PC",
+        ControlMessage::WindowStreamInput { event, .. } => match event {
+            StreamInputEvent::Resize { .. } => "the size of a streamed app",
+            StreamInputEvent::KeyEvent { .. } => "a key for a streamed app",
+            _ => "the mouse in a streamed app",
+        },
+        _ => "a message from the other PC",
     }
 }
 

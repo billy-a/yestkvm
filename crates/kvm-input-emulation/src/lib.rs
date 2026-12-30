@@ -1,4 +1,5 @@
 pub mod mock;
+pub mod queued;
 
 #[cfg(target_os = "windows")]
 pub mod windows;
@@ -47,4 +48,9 @@ pub trait InputEmulation: Send {
 
     /// Releases every modifier key in `held` to guarantee zero stuck keys on focus leave/disconnect.
     fn release_modifiers(&mut self, held: &[ModifierKey]) -> Result<(), EmulationError>;
+
+    /// Does `work`, such as bringing a window to the front, before any input that comes after it.
+    fn before_next(&mut self, work: Box<dyn FnOnce() + Send>) {
+        work();
+    }
 }

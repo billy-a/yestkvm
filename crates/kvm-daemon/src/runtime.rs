@@ -905,7 +905,11 @@ fn create_platform_capture() -> Box<dyn InputCapture> {
 fn create_platform_emulation() -> Box<dyn InputEmulation> {
     #[cfg(all(target_os = "windows", not(test)))]
     {
-        Box::new(kvm_input_emulation::windows::WindowsInputEmulation::new())
+        use kvm_input_emulation::windows::WindowsInputEmulation;
+        Box::new(kvm_input_emulation::queued::QueuedEmulation::new(
+            Box::new(WindowsInputEmulation::new()),
+            Box::new(WindowsInputEmulation::new()),
+        ))
     }
     #[cfg(any(not(target_os = "windows"), test))]
     {

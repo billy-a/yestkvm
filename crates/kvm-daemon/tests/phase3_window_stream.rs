@@ -5,6 +5,7 @@ use kvm_core::{
 use kvm_daemon::{MockClipboardProvider, SessionCoordinator};
 use kvm_discovery::{DeviceIdentity, InMemorySecretStore};
 use kvm_input_capture::mock::MockInputCapture;
+use kvm_input_emulation::queued::QueuedEmulation;
 use kvm_input_emulation::{EmulatedInputEvent, EmulationError, InputEmulation};
 use kvm_proto::{
     ControlMessage, Decision, HybridConfig, HybridListener, HybridSession, PeerAuthPolicy,
@@ -16,9 +17,10 @@ use kvm_stream::{
     read_encrypted_video_frame, write_encrypted_video_frame,
 };
 use kvm_window_mgr::mock::MockWindowManager;
+use kvm_window_mgr::{FocusResult, IconBitmap, WindowManager, WindowMgrError};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 
@@ -1049,4 +1051,96 @@ async fn the_pc_that_shows_an_app_sets_its_size() {
         Some(150),
         "not from a stream it doesn't have"
     );
+}
+
+/// An app that hangs: bringing it to the front takes a while, and it does not count as in front.
+#[derive(Clone, Default)]
+struct HangingApp {
+    tries: Arc<Mutex<usize>>,
+}
+
+impl WindowManager for HangingApp {
+    fn list_windows(&self) -> Result<Vec<WindowInfo>, WindowMgrError> {
+        Ok(Vec::new())
+    }
+
+    fn extract_icon(&self, _: WindowId) -> Result<Option<IconBitmap>, WindowMgrError> {
+        Ok(None)
+    }
+
+    fn focus_window(&self, _: WindowId) -> Result<FocusResult, WindowMgrError> {
+        std::thread::sleep(Duration::from_millis(400));
+        *self.tries.lock().unwrap() += 1;
+        Ok(FocusResult::Focused)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_streamed_app_that_hangs_does_not_hold_up_the_mouse() {
+    let (id_a, sess_a, _id_b, sess_b, _listener) = make_paired_sessions().await;
+    let app = HangingApp::default();
+    let emitted = Arc::default();
+    let emulation = QueuedEmulation::new(
+        Box::new(SharedEmu(Arc::clone(&emitted))),
+        Box::new(SharedEmu(Arc::clone(&emitted))),
+    );
+    let mut coord = SessionCoordinator::start_full(
+        Arc::clone(&sess_a),
+        id_a,
+        Box::new(MockInputCapture::new()),
+        Box::new(emulation),
+        Box::new(app.clone()),
+        Box::new(MockClipboardProvider::default()),
+        None,
+        NetworkQuality::Ethernet,
+        false,
+        true,
+    )
+    .unwrap();
+    coord.register_outbound_stream(9, StreamTarget::Window(WindowId(5)));
+
+    let wheel = StreamInputEvent::MouseWheel {
+        delta_x: 0,
+        delta_y: 120,
+    };
+    let key = StreamInputEvent::KeyEvent {
+        scan_code: 0x11,
+        virtual_key: 0x57,
+        pressed: true,
+    };
+    let click = StreamInputEvent::MouseButton {
+        button: 1,
+        pressed: true,
+    };
+    let send = |event| {
+        let input = ControlMessage::WindowStreamInput {
+            stream_id: 9,
+            event,
+        };
+        sess_b.send_control(input).unwrap();
+    };
+    let sent = |count: usize| emitted.lock().unwrap().len() >= count;
+    for event in [wheel, wheel, key] {
+        send(event);
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    // Each takes a moment of the loop that also moves the mouse.
+    let start = Instant::now();
+    for _ in 0..20 {
+        let _ = tokio::time::timeout(Duration::from_millis(1), coord.step()).await;
+    }
+    assert!(!sent(1), "the app is still being brought to the front");
+    assert!(start.elapsed() < Duration::from_millis(390));
+    while !sent(3) {
+        assert!(start.elapsed() < Duration::from_secs(5));
+        let _ = tokio::time::timeout(Duration::from_millis(10), coord.step()).await;
+    }
+    assert_eq!(*app.tries.lock().unwrap(), 1, "not once for every key");
+
+    send(click);
+    while !sent(4) {
+        assert!(start.elapsed() < Duration::from_secs(5));
+        let _ = tokio::time::timeout(Duration::from_millis(10), coord.step()).await;
+    }
+    assert_eq!(*app.tries.lock().unwrap(), 2, "a click tries again");
 }

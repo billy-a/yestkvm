@@ -846,8 +846,13 @@ impl WindowManager for WindowsWindowManager {
 
     fn is_foreground_window(&self, window_id: WindowId) -> bool {
         let hwnd = Self::to_hwnd(window_id);
-        // SAFETY: Compares active foreground handle with target `HWND`.
-        unsafe { GetForegroundWindow() == hwnd }
+        // A dialog of the app counts as the app: the app itself can't be used until it is closed.
+        // SAFETY: Reads which window is in front and which one it belongs to.
+        unsafe {
+            let in_front = GetForegroundWindow();
+            in_front == hwnd
+                || (!in_front.is_invalid() && GetAncestor(in_front, GA_ROOTOWNER) == hwnd)
+        }
     }
 
     fn cancel_drag_and_clamp(&self, window_id: WindowId) {
