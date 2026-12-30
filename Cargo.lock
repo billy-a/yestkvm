@@ -2809,7 +2809,7 @@ dependencies = [
 
 [[package]]
 name = "kvm-audio"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "flume",
  "tracing",
@@ -2819,7 +2819,7 @@ dependencies = [
 
 [[package]]
 name = "kvm-cli"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "kvm-core",
  "kvm-drivers",
@@ -2830,7 +2830,7 @@ dependencies = [
 
 [[package]]
 name = "kvm-core"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "nucleo-matcher",
  "serde",
@@ -2839,7 +2839,7 @@ dependencies = [
 
 [[package]]
 name = "kvm-daemon"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "flume",
  "getrandom 0.4.4",
@@ -2869,7 +2869,7 @@ dependencies = [
 
 [[package]]
 name = "kvm-discovery"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "flume",
  "kvm-core",
@@ -2885,7 +2885,7 @@ dependencies = [
 
 [[package]]
 name = "kvm-drivers"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "kvm-audio",
  "kvm-gamepad",
@@ -2896,7 +2896,7 @@ dependencies = [
 
 [[package]]
 name = "kvm-gamepad"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "flume",
  "kvm-core",
@@ -2906,7 +2906,7 @@ dependencies = [
 
 [[package]]
 name = "kvm-input-capture"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "flume",
  "kvm-core",
@@ -2916,7 +2916,7 @@ dependencies = [
 
 [[package]]
 name = "kvm-input-emulation"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "kvm-core",
  "thiserror 2.0.27",
@@ -2926,7 +2926,7 @@ dependencies = [
 
 [[package]]
 name = "kvm-ipc"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "kvm-core",
  "kvm-proto",
@@ -2938,7 +2938,7 @@ dependencies = [
 
 [[package]]
 name = "kvm-proto"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "chacha20poly1305",
  "flume",
@@ -2956,7 +2956,7 @@ dependencies = [
 
 [[package]]
 name = "kvm-stream"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "chacha20poly1305",
  "flume",
@@ -2975,7 +2975,7 @@ dependencies = [
 
 [[package]]
 name = "kvm-ui"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "flume",
  "kvm-cli",
@@ -2999,7 +2999,7 @@ dependencies = [
 
 [[package]]
 name = "kvm-window-mgr"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "flume",
  "kvm-core",

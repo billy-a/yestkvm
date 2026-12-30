@@ -13,7 +13,7 @@ body:
     attributes:
       label: Yest KVM version on each PC
       description: It is next to the name at the top of the window.
-      placeholder: 1.0.0 on both
+      placeholder: 1.0.1 on both
     validations:
       required: true
   - type: input

@@ -2,7 +2,7 @@
 
 Release notes are taken from the section that matches the tag, so add one before tagging.
 
-## [Unreleased]
+## [1.0.1]
 
 ### Fixed
 - When its port is still in use at the start, for example by a copy that is just closing, Yest KVM opens it as soon as
