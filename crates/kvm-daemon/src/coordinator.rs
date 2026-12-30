@@ -1,5 +1,6 @@
 use crate::clipboard::{ClipboardProvider, ClipboardSyncEngine, MockClipboardProvider};
 use crate::clipboard_files::{FileFetcher, FileServer, MIME_FILES};
+use crate::window_moves::in_background;
 use crate::window_sync::UnifiedSwitcherEngine;
 use kvm_core::{
     DpiDeltaScaler, DpiScale, EdgeDetector, EdgeTransition, LockFreeDeltaCoalescer, ModifierKey,
@@ -365,8 +366,10 @@ impl SessionCoordinator {
     pub fn unregister_outbound_stream(&mut self, stream_id: u64) {
         self.viewer_sizes.remove(&stream_id);
         if let Some(target) = self.outbound_streams.remove(&stream_id) {
-            if let StreamTarget::Window(window) = target {
-                self.undo_resize(window);
+            if let StreamTarget::Window(window) = target
+                && let Some(resized) = self.take_resized(window)
+            {
+                in_background(move || kvm_stream::undo_resize(window.0, resized));
             }
             self.hide_streamed_sources();
             self.release_stream_input();
@@ -374,10 +377,8 @@ impl SessionCoordinator {
     }
 
     /// Gives a window on a real monitor the size it had before it was streamed.
-    pub fn undo_resize(&mut self, window: WindowId) {
-        if let Some(resized) = self.resized.remove(&window) {
-            kvm_stream::undo_resize(window.0, resized);
-        }
+    pub fn take_resized(&mut self, window: WindowId) -> Option<kvm_stream::ResizedWindow> {
+        self.resized.remove(&window)
     }
 
     /// Releases every key and button that stream viewers are holding on this PC.
@@ -399,7 +400,7 @@ impl SessionCoordinator {
         self.outbound_streams.clear();
         self.viewer_sizes.clear();
         for (window, resized) in self.resized.drain() {
-            kvm_stream::undo_resize(window.0, resized);
+            in_background(move || kvm_stream::undo_resize(window.0, resized));
         }
         self.hide_streamed_sources();
         self.extended_display_active = false;

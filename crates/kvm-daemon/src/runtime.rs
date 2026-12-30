@@ -5,6 +5,7 @@ use crate::p2p::{
     generate_p2p_pin, is_p2p_ip, probe_local_p2p_capability,
 };
 use crate::peers::{LastPeer, MAX_PEERS, PeerBook, free_edge, replaces};
+use crate::window_moves::{self, in_background};
 use crate::{
     ClipboardPayload, ClipboardSyncEngine, MockClipboardProvider, SessionCoordinator,
     UnifiedSwitcherEngine, encode_icon_blob, encode_thumbnail_blob,
@@ -47,8 +48,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs, UdpSocket};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
@@ -3839,10 +3840,26 @@ fn tell_video_codecs(session: Arc<HybridSession>, state: SharedState) {
 }
 
 struct ParkedWindow {
-    /// `None` when the window opened on the virtual monitor by itself.
-    came_from: Option<kvm_stream::SavedPlacement>,
+    came_from: Origin,
     since: Instant,
 }
+
+/// Where a window was before it went to the virtual monitor. Empty until it is there, and for one
+/// that opened there by itself.
+type Origin = Arc<OnceLock<kvm_stream::SavedPlacement>>;
+
+/// A window on its way, and what happens when it has arrived.
+enum Moving {
+    /// To the virtual monitor. `then` streams it from there.
+    Out { then: Option<StreamSpawnMode> },
+    /// There again, because the app put itself back.
+    Again,
+    /// Back to this screen.
+    Home { focus: bool },
+}
+
+/// The window, the number of the move and how it went.
+type Moved = (WindowId, u64, Result<(), String>);
 
 struct ActiveVideoStreams {
     next_id: u64,
@@ -3868,6 +3885,11 @@ struct ActiveVideoStreams {
     inbound_extended_ids: HashSet<u64>,
     /// Windows sitting on the virtual monitor, each shown on the peer as its own window.
     parked: HashMap<WindowId, ParkedWindow>,
+    /// Windows on their way there or back, with the number of the last move.
+    moving: HashMap<WindowId, (u64, Moving)>,
+    moves: u64,
+    moved_tx: flume::Sender<Moved>,
+    moved_rx: flume::Receiver<Moved>,
     /// Windows on the virtual monitor that must not be offered again until they leave it.
     not_offered: HashSet<WindowId>,
     /// Streamed apps Windows did not let us move, such as elevated ones.
@@ -3912,6 +3934,7 @@ impl ActiveVideoStreams {
         let (input_tx, input_rx) = flume::unbounded();
         let (request_tx, request_rx) = flume::unbounded();
         let (ended_tx, ended_rx) = flume::unbounded();
+        let (moved_tx, moved_rx) = flume::unbounded();
         let (broker, listener_port) = video.unzip();
         let seed_hi = u64::from(std::process::id()) << 32;
         Self {
@@ -3932,6 +3955,10 @@ impl ActiveVideoStreams {
             display_paths: HashMap::new(),
             inbound_extended_ids: HashSet::new(),
             parked: HashMap::new(),
+            moving: HashMap::new(),
+            moves: 0,
+            moved_tx,
+            moved_rx,
             not_offered: HashSet::new(),
             not_movable: HashSet::new(),
             active_parked: None,
@@ -4007,55 +4034,137 @@ impl ActiveVideoStreams {
         self.closing.retain(|t| !t.is_finished());
     }
 
-    /// Moves a window about to be shown on the peer onto the virtual monitor, off this screen.
-    /// Without a virtual monitor it stays where it is and is streamed from there.
-    fn park(&mut self, window_id: WindowId, coordinator: &mut SessionCoordinator) {
+    /// Starts moving a window about to be shown on the peer onto the virtual monitor, off this
+    /// screen. `then` streams it when it is there. Returns false when there is nothing to move:
+    /// it is there already, or there is no virtual monitor and it is streamed from this screen.
+    fn park(
+        &mut self,
+        window_id: WindowId,
+        then: Option<StreamSpawnMode>,
+        coordinator: &mut SessionCoordinator,
+    ) -> bool {
         let Some(rect) = coordinator.virtual_rects().first().copied() else {
-            return;
+            return false;
         };
         if self.parked.contains_key(&window_id)
+            && !self.moving.contains_key(&window_id)
             && kvm_stream::window_in_rects(window_id.0, &[rect]) == Some(true)
         {
+            return false;
+        }
+        let resized = coordinator.take_resized(window_id);
+        let parked = self
+            .parked
+            .entry(window_id)
+            .or_insert_with(|| ParkedWindow {
+                came_from: Origin::default(),
+                since: Instant::now(),
+            });
+        let came_from = Arc::clone(&parked.came_from);
+        self.start_move(window_id, Moving::Out { then }, move || {
+            // Its own size is the one to come back to.
+            if let Some(resized) = resized {
+                kvm_stream::undo_resize(window_id.0, resized);
+            }
+            let saved = kvm_stream::park_window(window_id.0, rect)?;
+            // When moved again after the app slipped off, the first position is the real one.
+            let _ = came_from.set(saved);
+            Ok(())
+        });
+        true
+    }
+
+    fn start_move(
+        &mut self,
+        window_id: WindowId,
+        what: Moving,
+        job: impl FnOnce() -> Result<(), String> + Send + 'static,
+    ) {
+        self.moves += 1;
+        let number = self.moves;
+        self.moving.insert(window_id, (number, what));
+        let moved = self.moved_tx.clone();
+        in_background(move || {
+            let _ = moved.send((window_id, number, job()));
+        });
+    }
+
+    /// Goes on with a window that has arrived or could not be moved.
+    fn handle_moved(
+        &mut self,
+        (window_id, number, result): Moved,
+        coordinator: &mut SessionCoordinator,
+        state: &SharedState,
+    ) {
+        // Otherwise it was sent somewhere else in the meantime.
+        if self.moving.get(&window_id).map(|(n, _)| *n) != Some(number) {
             return;
         }
-        // Its own size is the one to come back to.
-        coordinator.undo_resize(window_id);
-        match kvm_stream::park_window(window_id.0, rect) {
-            Ok(saved) => {
-                // When moved again after the app slipped off, the first position is the real one.
-                let came_from = self
-                    .parked
-                    .get(&window_id)
-                    .and_then(|p| p.came_from)
-                    .or(Some(saved));
-                self.parked.insert(
-                    window_id,
-                    ParkedWindow {
-                        came_from,
-                        since: Instant::now(),
-                    },
-                );
+        let Some((_, what)) = self.moving.remove(&window_id) else {
+            return;
+        };
+        match (what, result) {
+            (Moving::Out { then }, result) => {
+                match result {
+                    Ok(()) => {
+                        if let Some(parked) = self.parked.get_mut(&window_id) {
+                            parked.since = Instant::now();
+                        }
+                        coordinator.refit_sent_windows();
+                    }
+                    Err(err) => {
+                        tracing::warn!(%err, ?window_id, "window stays on this screen");
+                        self.parked.remove(&window_id);
+                        self.not_movable.insert(window_id);
+                    }
+                }
+                if let Some(mode) = then {
+                    self.stream_dragged(window_id, mode, coordinator, state);
+                }
             }
-            Err(err) => tracing::warn!(%err, ?window_id, "window stays on this screen"),
+            (Moving::Home { focus }, Ok(())) => {
+                tracing::info!(?window_id, "app returned to this screen");
+                if focus {
+                    // Otherwise it comes back behind whatever else is open.
+                    let _ = coordinator.switcher().focus_local(window_id, false);
+                }
+            }
+            (Moving::Home { .. }, Err(err)) => {
+                tracing::debug!(%err, ?window_id, "app not returned");
+            }
+            (Moving::Again, Ok(())) => {}
+            (Moving::Again, Err(err)) => {
+                tracing::debug!(%err, ?window_id, "app left the virtual monitor");
+            }
         }
     }
 
-    fn send_home(&mut self, window_id: WindowId) -> bool {
+    /// Streams an app that was dragged to the other PC.
+    fn stream_dragged(
+        &mut self,
+        window_id: WindowId,
+        mode: StreamSpawnMode,
+        coordinator: &mut SessionCoordinator,
+        state: &SharedState,
+    ) {
+        match self.start_outbound_window(window_id, mode, coordinator) {
+            Ok(_) => turn_on_virtual_display_for_sent_app(state, coordinator),
+            Err(err) => {
+                tracing::debug!(%err, ?window_id, "drag-to-edge stream trigger skipped");
+            }
+        }
+    }
+
+    /// Starts moving an app back to this screen, and activates it there with `focus`.
+    fn send_home(&mut self, window_id: WindowId, focus: bool) {
         let Some(parked) = self.parked.remove(&window_id) else {
-            return false;
+            return;
         };
         // Skipped until it has left the virtual monitor, in case it cannot be moved.
         self.not_offered.insert(window_id);
-        match kvm_stream::unpark_window(window_id.0, parked.came_from) {
-            Ok(()) => {
-                tracing::info!(?window_id, "app returned to this screen");
-                true
-            }
-            Err(err) => {
-                tracing::debug!(%err, ?window_id, "app not returned");
-                false
-            }
-        }
+        self.start_move(window_id, Moving::Home { focus }, move || {
+            kvm_stream::unpark_window(window_id.0, parked.came_from.get().copied())
+        });
     }
 
     fn stop_window(&mut self, window_id: WindowId, coordinator: &mut SessionCoordinator) {
@@ -4077,18 +4186,35 @@ impl ActiveVideoStreams {
         }
     }
 
-    fn return_parked_windows(&mut self, coordinator: &mut SessionCoordinator) -> usize {
+    /// Starts moving every app back to this screen. The answer says how many came back.
+    fn return_parked_windows(
+        &mut self,
+        coordinator: &mut SessionCoordinator,
+    ) -> oneshot::Receiver<usize> {
         let virtual_displays: Vec<u64> = self.display_paths.keys().copied().collect();
         for id in virtual_displays {
             let _ = self.stop_matching(Some(id), coordinator, true);
         }
         let ids: Vec<WindowId> = self.parked.keys().copied().collect();
-        ids.into_iter()
-            .filter(|id| {
-                self.stop_window(*id, coordinator);
-                self.send_home(*id)
-            })
-            .count()
+        let returned = Arc::new(AtomicUsize::new(0));
+        for id in ids {
+            self.stop_window(id, coordinator);
+            let Some(parked) = self.parked.remove(&id) else {
+                continue;
+            };
+            self.not_offered.insert(id);
+            let returned = Arc::clone(&returned);
+            self.start_move(id, Moving::Home { focus: false }, move || {
+                kvm_stream::unpark_window(id.0, parked.came_from.get().copied())?;
+                returned.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            });
+        }
+        let (tx, rx) = oneshot::channel();
+        in_background(move || {
+            let _ = tx.send(returned.load(Ordering::Relaxed));
+        });
+        rx
     }
 
     /// Apps shown on the peer that are still on this screen, because the virtual monitor was not on
@@ -4120,18 +4246,18 @@ impl ActiveVideoStreams {
         let parked: Vec<(WindowId, Instant)> =
             self.parked.iter().map(|(id, p)| (*id, p.since)).collect();
         for (id, since) in parked {
+            if self.moving.contains_key(&id) {
+                continue;
+            }
             if !self.is_target_active(&StreamTarget::Window(id)) {
-                if self.send_home(id) {
-                    // Otherwise it comes back behind whatever else is open.
-                    let _ = coordinator.switcher().focus_local(id, false);
-                }
+                self.send_home(id, true);
             } else if !dragging && kvm_stream::window_in_rects(id.0, &rects) == Some(false) {
                 if since.elapsed() < SETTLE {
                     // The app was still handling the drag and put itself back under the cursor.
-                    if let Some(rect) = rects.first()
-                        && let Err(err) = kvm_stream::park_window(id.0, *rect)
-                    {
-                        tracing::debug!(%err, window_id = ?id, "app left the virtual monitor");
+                    if let Some(rect) = rects.first().copied() {
+                        self.start_move(id, Moving::Again, move || {
+                            kvm_stream::park_window(id.0, rect).map(|_| ())
+                        });
                     }
                 } else {
                     self.stop_window(id, coordinator);
@@ -4141,10 +4267,7 @@ impl ActiveVideoStreams {
         }
         if !dragging && !rects.is_empty() {
             for id in self.sent_but_still_visible() {
-                self.park(id, coordinator);
-                if !self.parked.contains_key(&id) {
-                    self.not_movable.insert(id);
-                }
+                self.park(id, None, coordinator);
             }
         }
         self.not_offered
@@ -4154,6 +4277,7 @@ impl ActiveVideoStreams {
         }
         for id in coordinator.switcher().local_window_ids() {
             if self.parked.contains_key(&id)
+                || self.moving.contains_key(&id)
                 || self.not_offered.contains(&id)
                 || self.is_target_active(&StreamTarget::Window(id))
                 || kvm_stream::window_in_rects(id.0, &rects) != Some(true)
@@ -4163,7 +4287,7 @@ impl ActiveVideoStreams {
             self.parked.insert(
                 id,
                 ParkedWindow {
-                    came_from: None,
+                    came_from: Origin::default(),
                     since: Instant::now(),
                 },
             );
@@ -4171,7 +4295,7 @@ impl ActiveVideoStreams {
                 self.start_outbound_window(id, StreamSpawnMode::NormalWindow, coordinator)
             {
                 tracing::debug!(%err, window_id = ?id, "app on the virtual monitor not streamed");
-                let _ = self.send_home(id);
+                self.send_home(id, false);
             }
         }
     }
@@ -5938,8 +6062,10 @@ async fn run_active_session(
                         video_streams.refresh_display_rects(&mut coordinator);
                     }
                     DaemonCommand::ReturnParkedWindows { reply } => {
-                        let count = video_streams.return_parked_windows(&mut coordinator);
-                        let _ = reply.send(count);
+                        let returned = video_streams.return_parked_windows(&mut coordinator);
+                        tokio::spawn(async move {
+                            let _ = reply.send(returned.await.unwrap_or(0));
+                        });
                     }
                     DaemonCommand::Disconnect => {
                         // Closing drops whatever is still queued, so let the message leave first.
@@ -5989,20 +6115,16 @@ async fn run_active_session(
             Ok((drag_wid, cx, cy)) = drag_stream_rx.recv_async() => {
                 // Dragged again while already shown on the peer: reopen it at the cursor.
                 video_streams.stop_window(drag_wid, &mut coordinator);
-                video_streams.park(drag_wid, &mut coordinator);
-                match video_streams.start_outbound_window(
-                    drag_wid,
-                    StreamSpawnMode::DragAtCursor {
-                        cursor_x: cx,
-                        cursor_y: cy,
-                    },
-                    &mut coordinator,
-                ) {
-                    Ok(_) => turn_on_virtual_display_for_sent_app(ipc_state, &coordinator),
-                    Err(err) => {
-                        tracing::debug!(%err, ?drag_wid, "drag-to-edge stream trigger skipped");
-                    }
+                let mode = StreamSpawnMode::DragAtCursor {
+                    cursor_x: cx,
+                    cursor_y: cy,
+                };
+                if !video_streams.park(drag_wid, Some(mode), &mut coordinator) {
+                    video_streams.stream_dragged(drag_wid, mode, &mut coordinator, ipc_state);
                 }
+            }
+            Ok(moved) = video_streams.moved_rx.recv_async() => {
+                video_streams.handle_moved(moved, &mut coordinator, ipc_state);
             }
             Ok(viewer) = viewer_return_rx.recv_async() => {
                 video_streams.return_viewer(viewer, &mut coordinator);
@@ -6165,8 +6287,11 @@ async fn run_active_session(
     file_links.disconnect(remote_peer_id, may_return);
 
     let _ = video_streams.stop_matching(None, &mut coordinator, true);
-    let _ = video_streams.return_parked_windows(&mut coordinator);
+    drop(video_streams.return_parked_windows(&mut coordinator));
     coordinator.clear_outbound_streams();
+    if !window_moves::finished(Duration::from_secs(2)).await {
+        tracing::warn!("an app takes long to go back to this screen");
+    }
     video_streams
         .wait_until_closed(Duration::from_secs(2))
         .await;
@@ -6794,6 +6919,162 @@ mod tests {
         assert_eq!(streams.stop_matching(None, &mut coordinator, true), 1);
         streams.wait_until_closed(Duration::from_secs(5)).await;
         assert!(streams.closing.is_empty());
+    }
+
+    /// Opens a window that takes `draws` to draw itself after every move, until it is closed.
+    #[cfg(target_os = "windows")]
+    fn window_that_draws_slowly(draws: Duration) -> WindowId {
+        use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, GetWindowLongPtrW, MSG,
+            PostQuitMessage, RegisterClassW, SetWindowLongPtrW, WINDOW_LONG_PTR_INDEX, WM_DESTROY,
+            WM_WINDOWPOSCHANGED, WNDCLASSW, WS_EX_NOACTIVATE, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+        };
+        use windows::core::w;
+        const DRAWS_MS: WINDOW_LONG_PTR_INDEX = WINDOW_LONG_PTR_INDEX(0);
+        unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+            // SAFETY: Runs on the thread of the test's own window.
+            unsafe {
+                if msg == WM_WINDOWPOSCHANGED {
+                    let ms = GetWindowLongPtrW(hwnd, DRAWS_MS);
+                    std::thread::sleep(Duration::from_millis(ms as u64));
+                }
+                if msg == WM_DESTROY {
+                    PostQuitMessage(0);
+                }
+                DefWindowProcW(hwnd, msg, w, l)
+            }
+        }
+        let (tx, rx) = flume::bounded(1);
+        std::thread::spawn(move || {
+            // SAFETY: A window and its messages on this thread.
+            unsafe {
+                let class = WNDCLASSW {
+                    lpfnWndProc: Some(proc),
+                    cbWndExtra: 8,
+                    lpszClassName: w!("yestkvm_test_draws_slowly"),
+                    ..Default::default()
+                };
+                RegisterClassW(&raw const class);
+                let hwnd = CreateWindowExW(
+                    WS_EX_NOACTIVATE,
+                    class.lpszClassName,
+                    w!("Yest KVM test"),
+                    WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                    900,
+                    500,
+                    400,
+                    300,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap();
+                SetWindowLongPtrW(hwnd, DRAWS_MS, draws.as_millis() as isize);
+                tx.send(WindowId(hwnd.0 as u64)).unwrap();
+                let mut msg = MSG::default();
+                while GetMessageW(&raw mut msg, None, 0, 0).0 > 0 {
+                    DispatchMessageW(&raw const msg);
+                }
+            }
+        });
+        rx.recv().unwrap()
+    }
+
+    #[cfg(target_os = "windows")]
+    #[tokio::test]
+    #[ignore = "opens a real window; run alone: cargo test -p kvm-daemon --lib -- --ignored draws_slowly"]
+    async fn an_app_that_draws_slowly_does_not_hold_up_the_session() {
+        use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, PostMessageW, WM_CLOSE};
+        const DRAWS: Duration = Duration::from_millis(150);
+        let window = window_that_draws_slowly(DRAWS);
+        let hwnd = window.0 as usize;
+        let place = move || {
+            let mut r = RECT::default();
+            // SAFETY: Reads the place of the test's own window.
+            unsafe { GetWindowRect(HWND(hwnd as *mut _), &raw mut r) }.unwrap();
+            (r.left, r.top, r.right, r.bottom)
+        };
+        let [(mut coordinator, mut streams), _peer] = two_pcs(vec![WindowInfo {
+            peer_id: PeerId::from_bytes([0u8; 32]),
+            peer_name: "A".into(),
+            window_id: window,
+            app_name: "test".into(),
+            title: "draws slowly".into(),
+            icon_hash: None,
+            thumbnail_hash: None,
+            is_elevated: false,
+            last_active_ms: 1,
+        }])
+        .await;
+        let state = quiet_state();
+        // Stands in for the virtual monitor.
+        let screen = (0, 0, 700, 450);
+        coordinator.set_virtual_rects(vec![screen]);
+        let on_it = || kvm_stream::window_in_rects(window.0, &[screen]) == Some(true);
+        let target = StreamTarget::Window(window);
+        let home = place();
+        let mut longest = Duration::ZERO;
+        let mut quick = |what: &str, start: Instant| {
+            println!("{what}: {:?}", start.elapsed());
+            longest = longest.max(start.elapsed());
+        };
+
+        // Dragged to the other PC: streamed once it is on the virtual monitor.
+        let start = Instant::now();
+        let mode = StreamSpawnMode::NormalWindow;
+        assert!(streams.park(window, Some(mode), &mut coordinator));
+        quick("park", start);
+        let start = Instant::now();
+        streams.sync_parked_windows(&mut coordinator);
+        quick("a tick meanwhile", start);
+        assert!(streams.parked.contains_key(&window) && !streams.is_target_active(&target));
+        let moved = streams.moved_rx.recv_async().await.unwrap();
+        assert!(start.elapsed() > DRAWS, "the window is not slow");
+        let start = Instant::now();
+        streams.handle_moved(moved, &mut coordinator, &state);
+        quick("moved", start);
+        assert!(on_it() && streams.moving.is_empty() && streams.is_target_active(&target));
+        assert!(!streams.park(window, Some(mode), &mut coordinator), "there");
+
+        // Its stream ends, so it comes back.
+        let start = Instant::now();
+        streams.stop_window(window, &mut coordinator);
+        streams.sync_parked_windows(&mut coordinator);
+        quick("send home", start);
+        let moved = streams.moved_rx.recv_async().await.unwrap();
+        streams.handle_moved(moved, &mut coordinator, &state);
+        assert_eq!(place(), home);
+        assert!(streams.parked.is_empty() && streams.moving.is_empty());
+
+        // Everything is returned while an app is still on its way there.
+        assert!(streams.park(window, Some(mode), &mut coordinator));
+        let start = Instant::now();
+        let returned = streams.return_parked_windows(&mut coordinator);
+        quick("return all", start);
+        assert_eq!(returned.await, Ok(1));
+        assert_eq!(place(), home);
+        for _ in 0..2 {
+            let moved = streams.moved_rx.recv_async().await.unwrap();
+            streams.handle_moved(moved, &mut coordinator, &state);
+        }
+        assert!(!streams.is_target_active(&target), "it was taken back");
+        assert!(streams.parked.is_empty() && streams.moving.is_empty());
+
+        // It is closed on the way.
+        // SAFETY: Closes the test's own window.
+        unsafe { PostMessageW(Some(HWND(hwnd as *mut _)), WM_CLOSE, WPARAM(0), LPARAM(0)) }
+            .unwrap();
+        tokio::time::sleep(DRAWS * 4).await;
+        assert!(streams.park(window, None, &mut coordinator));
+        let moved = streams.moved_rx.recv_async().await.unwrap();
+        assert!(moved.2.is_err());
+        streams.handle_moved(moved, &mut coordinator, &state);
+        assert!(streams.parked.is_empty() && streams.moving.is_empty());
+        assert!(streams.not_movable.contains(&window), "not tried again");
+        assert!(longest < Duration::from_millis(40), "took {longest:?}");
     }
 
     /// Runs every two seconds while connected, so it has to be quick.

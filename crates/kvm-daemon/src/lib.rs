@@ -11,6 +11,7 @@ pub mod log_file;
 pub mod p2p;
 mod peers;
 pub mod runtime;
+mod window_moves;
 pub mod window_sync;
 
 #[cfg(target_os = "windows")]
