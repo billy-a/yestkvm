@@ -1,6 +1,6 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.28.0.schema.json
 PackageIdentifier: billy-a.YestKVM
-PackageVersion: 1.0.0
+PackageVersion: 1.0.1
 Platform:
   - Windows.Desktop
 MinimumOSVersion: 10.0.19041.0
@@ -12,7 +12,7 @@ AppsAndFeaturesEntries:
   - UpgradeCode: "{8B7F4A21-3C90-4E52-91D6-7F2A8C4E1B03}"
 Installers:
   - Architecture: x64
-    InstallerUrl: https://github.com/billy-a/yestkvm/releases/download/v1.0.0/yestkvm-1.0.0-windows-x86_64.msi
-    InstallerSha256: 8163F1D42B79C8E0593B866126BC2348E8F249D9F3562434940488BB9DB081F6
+    InstallerUrl: https://github.com/billy-a/yestkvm/releases/download/v1.0.1/yestkvm-1.0.1-windows-x86_64.msi
+    InstallerSha256: AEB25496C779472CAF8A8D9A98BE2CBFC3C8E1979D157FD5D05FCAABCA484582
 ManifestType: installer
 ManifestVersion: 1.28.0
