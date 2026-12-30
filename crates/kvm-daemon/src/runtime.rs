@@ -773,14 +773,17 @@ fn parse_peer_endpoint(raw: &str, default_port: u16) -> Result<SocketAddr, Strin
     if trimmed.is_empty() {
         return Err("endpoint cannot be empty".into());
     }
-    if let Ok(addr) = trimmed.parse::<SocketAddr>() {
-        return Ok(addr);
-    }
-    if let Ok(ip) = trimmed.parse::<IpAddr>() {
-        return Ok(SocketAddr::new(ip, default_port));
+    let given = (trimmed.parse::<SocketAddr>().ok())
+        .or_else(|| Some(SocketAddr::new(trimmed.parse().ok()?, default_port)));
+    if let Some(addr) = given {
+        return if addr.is_ipv4() {
+            Ok(addr)
+        } else {
+            Err("Yest KVM needs the IPv4 address of the other PC, for example 192.168.1.50.".into())
+        };
     }
     if let Ok(mut resolved) = (trimmed, default_port).to_socket_addrs()
-        && let Some(first) = resolved.find(|a| a.is_ipv4()).or_else(|| resolved.next())
+        && let Some(first) = resolved.find(SocketAddr::is_ipv4)
     {
         return Ok(first);
     }
@@ -2674,7 +2677,6 @@ async fn async_main(args: DaemonArgs, shutdown_flag: Arc<AtomicBool>, shutdown: 
                             .addrs
                             .iter()
                             .find(|a| a.is_ipv4())
-                            .or_else(|| ep.addrs.first())
                             .map(|a| SocketAddr::new(a.ip(), ep.control_port))
                         {
                             let mut guard = disc_ipc.lock().expect("ipc snapshot mutex");
@@ -2865,6 +2867,28 @@ fn next_attempt() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
+/// What to tell the user about a failed connection.
+fn connect_failure(addr: SocketAddr, err: &TransportError) -> String {
+    use std::io::ErrorKind;
+    match err {
+        TransportError::Io(e) if e.kind() == ErrorKind::ConnectionRefused => {
+            format!("{addr} refused the connection. Yest KVM may not be running there.")
+        }
+        TransportError::Io(e)
+            if matches!(
+                e.kind(),
+                ErrorKind::TimedOut | ErrorKind::HostUnreachable | ErrorKind::NetworkUnreachable
+            ) =>
+        {
+            format!(
+                "No answer from {addr}. Check that Yest KVM is running on that PC, that both PCs are on the same \
+                 network and that the firewall there allows it."
+            )
+        }
+        _ => format!("Connect to {addr} failed: {err}"),
+    }
+}
+
 /// Why connecting to `addr` as well makes no sense.
 fn connect_refusal(state: &IpcSnapshotState, addr: SocketAddr) -> Option<String> {
     if state.connected_peers().len() >= MAX_PEERS {
@@ -2920,7 +2944,7 @@ impl App {
             }
             Err(err) => {
                 tracing::error!(%err, %target_addr, "failed connecting to peer");
-                self.lock().last_error = Some(format!("Connect to {target_addr} failed: {err}"));
+                self.lock().last_error = Some(connect_failure(target_addr, &err));
             }
         }
     }
@@ -3250,10 +3274,15 @@ impl App {
         let mut guard = self.lock();
         let (error, status) = match dialed {
             Ok(Ok(session)) => return Some(session),
-            Ok(Err(err)) => (
-                format!("Connect to {target_addr} failed: {err}"),
-                "Ready. Connection or pairing was rejected.",
-            ),
+            Ok(Err(err)) => {
+                tracing::warn!(%err, %target_addr, "could not connect");
+                let status = if matches!(err, TransportError::Io(_)) {
+                    "Ready. Could not connect."
+                } else {
+                    "Ready. Connection or pairing was rejected."
+                };
+                (connect_failure(target_addr, &err), status)
+            }
             Err(_) => (
                 format!("Timed out waiting for {target_addr}"),
                 "Ready. Connection timed out.",
@@ -7543,5 +7572,23 @@ mod tests {
             SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50)), 25000)
         );
         assert!(parse_peer_endpoint("", 24800).is_err());
+        for only_ipv6 in ["fe80::1c34:3046:753c:14a6", "[fe80::1]:24800", "::1"] {
+            let refused = parse_peer_endpoint(only_ipv6, 24800).unwrap_err();
+            assert!(refused.contains("IPv4"), "{refused}");
+        }
+    }
+
+    #[test]
+    fn a_failed_connection_says_what_to_check() {
+        let addr = "192.168.1.50:24800".parse().unwrap();
+        let failed =
+            |kind: std::io::ErrorKind| connect_failure(addr, &TransportError::Io(kind.into()));
+        assert!(failed(std::io::ErrorKind::TimedOut).starts_with("No answer from 192.168.1.50"));
+        assert!(failed(std::io::ErrorKind::ConnectionRefused).contains("may not be running"));
+        let refused = connect_failure(addr, &TransportError::Refused("codes differ".into()));
+        assert_eq!(
+            refused,
+            "Connect to 192.168.1.50:24800 failed: codes differ"
+        );
     }
 }

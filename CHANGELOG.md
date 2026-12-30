@@ -93,6 +93,10 @@ What it does:
   its old size back when it returns.
 - The network shown at the top is the one of your cable or Wi-Fi. A VPN such as Tailscale could make a public network
   look private. A change shows up after a few seconds, also in the IP address, without a restart.
+- Messages in the window have an X to close them, and long ones are no longer cut off. An error goes away by itself once
+  it no longer applies, for example when the PC is connected after all, and a PC that doesn't answer comes with what to
+  check.
+- A PC in the list could be offered with an IPv6 address, which Yest KVM doesn't use, so connecting to it failed.
 - The exe starts on a new Windows without the Visual C++ runtime.
 - Copied files with names that end in a dot or space, which Windows can't handle, are refused.
 

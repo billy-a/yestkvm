@@ -148,9 +148,12 @@ impl PeerDiscovery for MdnsPeerDiscovery {
                             );
 
                             let control_port = info.get_port();
+                            // Yest KVM listens on IPv4 only. A PC that was found over IPv6 is
+                            // announced again once its IPv4 address is known.
                             let addrs: Vec<SocketAddr> = info
                                 .get_addresses()
                                 .iter()
+                                .filter(|addr| addr.is_ipv4())
                                 .map(|addr| SocketAddr::new(addr.to_ip_addr(), control_port))
                                 .collect();
 

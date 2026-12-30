@@ -893,7 +893,7 @@ export component SettingsWindow inherits Window {
 
     in-out property <string> manual-endpoint: "";
     in-out property <string> connect-error-text: "";
-    in property <string> banner-message: "";
+    in-out property <string> banner-message: "";
     in property <bool> banner-is-error: false;
 
     callback toggle-clipboard(bool);
@@ -1277,21 +1277,59 @@ export component SettingsWindow inherits Window {
 
                 // Transient Notification Strip
                 if root.banner-message != "": Rectangle {
-                    height: 32px;
+                    min-height: 32px;
                     border-radius: 6px;
                     background: root.banner-is-error ? Theme.danger-subtle : Theme.success-subtle;
                     border-width: 1px;
                     border-color: root.banner-is-error ? Theme.danger-border : Theme.success-border;
 
-                    Text {
-                        x: 12px;
-                        width: parent.width - 24px;
-                        text: root.banner-message;
-                        color: root.banner-is-error ? Theme.danger : Theme.success;
-                        font-size: 11px;
-                        font-weight: 500;
-                        vertical-alignment: center;
-                        overflow: elide;
+                    HorizontalLayout {
+                        padding-left: 12px;
+                        padding-right: 5px;
+                        spacing: 8px;
+
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            padding-top: 8px;
+                            padding-bottom: 8px;
+
+                            Text {
+                                text: root.banner-message;
+                                color: root.banner-is-error ? Theme.danger : Theme.success;
+                                font-size: 11px;
+                                font-weight: 500;
+                                vertical-alignment: center;
+                                wrap: word-wrap;
+                            }
+                        }
+
+                        VerticalLayout {
+                            horizontal-stretch: 0;
+                            padding-top: 5px;
+                            alignment: start;
+
+                            Rectangle {
+                                width: 22px;
+                                height: 22px;
+                                border-radius: 4px;
+                                background: close-area.has-hover ? Theme.bg-surface : transparent;
+                                accessible-role: button;
+                                accessible-label: "Close this message";
+                                accessible-action-default => { root.banner-message = ""; }
+
+                                IconClose {
+                                    x: (parent.width - self.width) / 2;
+                                    y: (parent.height - self.height) / 2;
+                                    size: 11px;
+                                    color: root.banner-is-error ? Theme.danger : Theme.success;
+                                }
+
+                                close-area := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.banner-message = ""; }
+                                }
+                            }
+                        }
                     }
                 }
 

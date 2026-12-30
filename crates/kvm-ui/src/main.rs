@@ -1080,25 +1080,29 @@ fn apply_setup_snapshot(
         }
     }
 
-    if snap.last_error.is_some() && snap.last_error != cache.last_error_seen {
-        if let Some(err) = &snap.last_error {
+    let expired = !s.get_banner_is_error()
+        && cache
+            .banner_expires_at
+            .is_some_and(|exp| std::time::Instant::now() >= exp);
+    match next_notice(
+        &s.get_banner_message(),
+        cache.last_error_seen.as_deref(),
+        snap.last_error.as_deref(),
+        expired,
+    ) {
+        Some(NextNotice::Error(err)) => {
             push_diag_log(cache, d.uptime_secs, format!("ERROR {err}"));
-            s.set_banner_message(err.as_str().into());
+            s.set_banner_message(err.into());
             s.set_banner_is_error(true);
             cache.banner_expires_at = None;
         }
-        cache.last_error_seen = snap.last_error.clone();
-    } else if snap.last_error.is_none() {
-        cache.last_error_seen = None;
-        if !s.get_banner_is_error()
-            && cache
-                .banner_expires_at
-                .is_some_and(|exp| std::time::Instant::now() >= exp)
-        {
+        Some(NextNotice::Nothing) => {
             s.set_banner_message("".into());
             cache.banner_expires_at = None;
         }
+        None => {}
     }
+    cache.last_error_seen = snap.last_error.clone();
 
     let log_rows: Vec<SharedString> = cache
         .event_log
@@ -1108,6 +1112,27 @@ fn apply_setup_snapshot(
     s.set_diag_log_lines(ModelRc::from(Rc::new(VecModel::from(log_rows))));
 
     cache.latest_setup = Some(snap.clone());
+}
+
+#[derive(Debug, PartialEq)]
+enum NextNotice<'a> {
+    Error(&'a str),
+    Nothing,
+}
+
+/// What the notice in the main window changes to, now that the last error is `error` and was
+/// `seen` before. An error stays until it no longer applies or the user closes it.
+fn next_notice<'a>(
+    shown: &str,
+    seen: Option<&str>,
+    error: Option<&'a str>,
+    expired: bool,
+) -> Option<NextNotice<'a>> {
+    match error {
+        Some(error) if seen != Some(error) => Some(NextNotice::Error(error)),
+        None if seen == Some(shown) => Some(NextNotice::Nothing),
+        _ => expired.then_some(NextNotice::Nothing),
+    }
 }
 
 fn set_settings_banner(
@@ -3204,6 +3229,24 @@ mod tests {
     use kvm_core::{PeerId, WindowId};
 
     #[test]
+    fn an_error_is_shown_once_and_goes_away_with_its_cause() {
+        let failed = Some("No answer");
+        let show = Some(NextNotice::Error("No answer"));
+        assert_eq!(next_notice("", None, failed, false), show);
+        assert_eq!(next_notice("No answer", failed, failed, false), None);
+        // Closed by the user.
+        assert_eq!(next_notice("", failed, failed, false), None);
+        assert_eq!(next_notice("", Some("Other"), failed, false), show);
+        // Connected after all.
+        let gone = Some(NextNotice::Nothing);
+        assert_eq!(next_notice("No answer", failed, None, false), gone);
+        assert_eq!(next_notice("Saved.", failed, None, false), None);
+        // A short message also ends while there still is an error.
+        assert_eq!(next_notice("Saved.", failed, failed, true), gone);
+        assert_eq!(next_notice("Saved.", None, None, false), None);
+    }
+
+    #[test]
     fn maps_window_info_to_slint_entry() {
         let info = WindowInfo {
             peer_id: PeerId::from_bytes([2u8; 32]),
@@ -3556,6 +3599,47 @@ mod tests {
         ui.show().unwrap();
         write_window_png(&window, 980, 2200, "settings-wide");
         write_window_png(&window, 740, 2200, "settings-narrow");
+    }
+
+    /// Renders a long, a short and a good notice to `target/notice-*.png` for a look.
+    #[test]
+    #[ignore = "writes images; run alone: cargo test -p kvm-ui -- --ignored render_notice"]
+    fn render_notice_preview() {
+        let window = offscreen_window();
+        let ui = SettingsWindow::new().unwrap();
+        ui.show().unwrap();
+        for (name, text, is_error) in [
+            (
+                "long",
+                "No answer from 192.168.1.50:24800. Check that Yest KVM is running on that PC, that both PCs are on \
+                 the same network and that the firewall there allows it.",
+                true,
+            ),
+            ("short", "Already connected to that PC.", true),
+            ("good", "Saved.", false),
+        ] {
+            ui.set_banner_message(text.into());
+            ui.set_banner_is_error(is_error);
+            write_window_png(&window, 740, 400, &format!("notice-{name}"));
+        }
+
+        // The X closes it.
+        let position = slint::LogicalPosition::new(740.0 - 36.0, 0.0);
+        let click = |y: f32| {
+            use slint::platform::{PointerEventButton, WindowEvent};
+            let position = slint::LogicalPosition { y, ..position };
+            let button = PointerEventButton::Left;
+            let window = ui.window();
+            window.dispatch_event(WindowEvent::PointerMoved { position });
+            window.dispatch_event(WindowEvent::PointerPressed { position, button });
+            window.dispatch_event(WindowEvent::PointerReleased { position, button });
+        };
+        let closed_at = (40..200).find(|y| {
+            click(*y as f32);
+            ui.get_banner_message().is_empty()
+        });
+        println!("closed at y={closed_at:?}");
+        assert!(closed_at.is_some());
     }
 
     /// Renders the Diagnostics page to `target/diagnostics-*.png` for a look.
