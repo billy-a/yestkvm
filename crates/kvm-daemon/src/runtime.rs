@@ -6341,6 +6341,7 @@ async fn run_active_session(
     video_streams
         .wait_until_closed(Duration::from_secs(2))
         .await;
+    step("the end");
     if !is_main {
         let mut guard = app.lock();
         guard.others.retain(|state| !Arc::ptr_eq(state, &own_state));
@@ -6348,6 +6349,7 @@ async fn run_active_session(
     }
     let resume_later = !shutdown_flag.load(Ordering::Acquire) && vdd_marker_set();
     release_virtual_display().await;
+    step("the end");
 
     let mut guard = app.lock();
     guard.resume_extend_peer = (resume_later && may_return).then_some(remote_peer_id);
