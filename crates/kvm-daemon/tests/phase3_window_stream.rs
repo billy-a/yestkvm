@@ -19,6 +19,7 @@ use kvm_stream::{
 use kvm_window_mgr::mock::MockWindowManager;
 use kvm_window_mgr::{FocusResult, IconBitmap, WindowManager, WindowMgrError};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
@@ -1053,10 +1054,12 @@ async fn the_pc_that_shows_an_app_sets_its_size() {
     );
 }
 
-/// An app that hangs: bringing it to the front takes a while, and it does not count as in front.
+/// An app that hangs: bringing it to the front takes as long as `hangs` is set, and it does
+/// not count as in front afterwards.
 #[derive(Clone, Default)]
 struct HangingApp {
     tries: Arc<Mutex<usize>>,
+    hangs: Arc<AtomicBool>,
 }
 
 impl WindowManager for HangingApp {
@@ -1069,7 +1072,9 @@ impl WindowManager for HangingApp {
     }
 
     fn focus_window(&self, _: WindowId) -> Result<FocusResult, WindowMgrError> {
-        std::thread::sleep(Duration::from_millis(400));
+        while self.hangs.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
         *self.tries.lock().unwrap() += 1;
         Ok(FocusResult::Focused)
     }
@@ -1120,26 +1125,27 @@ async fn a_streamed_app_that_hangs_does_not_hold_up_the_mouse() {
         sess_b.send_control(input).unwrap();
     };
     let sent = |count: usize| emitted.lock().unwrap().len() >= count;
-    for event in [wheel, wheel, key] {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    app.hangs.store(true, Ordering::Release);
+    // The scale is applied at once, so the loop got past the others when it is there.
+    for event in [wheel, wheel, key, StreamInputEvent::Scale { percent: 150 }] {
         send(event);
     }
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    // Each takes a moment of the loop that also moves the mouse.
-    let start = Instant::now();
-    for _ in 0..20 {
-        let _ = tokio::time::timeout(Duration::from_millis(1), coord.step()).await;
+    while coord.app_scale().is_none() {
+        assert!(Instant::now() < deadline, "the loop waits for the app");
+        let _ = tokio::time::timeout(Duration::from_millis(10), coord.step()).await;
     }
     assert!(!sent(1), "the app is still being brought to the front");
-    assert!(start.elapsed() < Duration::from_millis(390));
+    app.hangs.store(false, Ordering::Release);
     while !sent(3) {
-        assert!(start.elapsed() < Duration::from_secs(5));
+        assert!(Instant::now() < deadline);
         let _ = tokio::time::timeout(Duration::from_millis(10), coord.step()).await;
     }
     assert_eq!(*app.tries.lock().unwrap(), 1, "not once for every key");
 
     send(click);
     while !sent(4) {
-        assert!(start.elapsed() < Duration::from_secs(5));
+        assert!(Instant::now() < deadline);
         let _ = tokio::time::timeout(Duration::from_millis(10), coord.step()).await;
     }
     assert_eq!(*app.tries.lock().unwrap(), 2, "a click tries again");

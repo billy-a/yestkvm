@@ -157,6 +157,52 @@ mod tests {
         );
     }
 
+    /// The pump and the session both send movement, and the other PC drops what is older than
+    /// the last it got.
+    #[test]
+    fn movement_sent_from_two_threads_all_counts() {
+        #[derive(Default)]
+        struct OtherPc(Mutex<(ReplayGuard, i32, i32)>);
+        impl TransportSession for OtherPc {
+            fn peer_id(&self) -> kvm_core::PeerId {
+                kvm_core::PeerId::from_bytes([1u8; 32])
+            }
+            fn send_fast_datagram(&self, sent: FastDatagram) -> Result<(), TransportError> {
+                let mut other = self.0.lock().unwrap();
+                if other.0.accept(sent.seq) {
+                    other.1 += sent.dx;
+                    other.2 += sent.dy;
+                }
+                Ok(())
+            }
+            fn send_control(&self, _: ControlMessage) -> Result<(), TransportError> {
+                Ok(())
+            }
+        }
+
+        const MOVES: i32 = 100_000;
+        let coalescer = Arc::new(kvm_core::LockFreeDeltaCoalescer::new());
+        let other_pc = Arc::new(OtherPc::default());
+        let pump = CoalescerPump::new(Arc::clone(&coalescer), other_pc.clone());
+        let moving = std::sync::atomic::AtomicBool::new(true);
+        std::thread::scope(|scope| {
+            for _ in 0..2 {
+                scope.spawn(|| {
+                    while moving.load(std::sync::atomic::Ordering::Relaxed) {
+                        pump.flush_now().unwrap();
+                    }
+                });
+            }
+            for _ in 0..MOVES {
+                coalescer.push_delta(-1, 2);
+            }
+            moving.store(false, std::sync::atomic::Ordering::Relaxed);
+        });
+        pump.flush_now().unwrap();
+        let other = other_pc.0.lock().unwrap();
+        assert_eq!((other.1, other.2), (-MOVES, 2 * MOVES));
+    }
+
     #[test]
     fn icon_cache_deduplicates_and_evicts_bounded() {
         let mut cache = IconCache::new(2);

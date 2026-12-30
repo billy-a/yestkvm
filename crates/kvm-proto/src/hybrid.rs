@@ -1154,7 +1154,9 @@ impl TransportSession for HybridSession {
 pub struct CoalescerPump {
     coalescer: Arc<LockFreeDeltaCoalescer>,
     session: Arc<dyn TransportSession>,
-    next_seq: AtomicU64,
+    /// Number of the next packet. Held until it is sent: the other PC drops one that arrives after
+    /// a higher number, and the movement in it.
+    next_seq: Mutex<u64>,
     paused: AtomicBool,
 }
 
@@ -1163,7 +1165,7 @@ impl CoalescerPump {
         Self {
             coalescer,
             session,
-            next_seq: AtomicU64::new(1),
+            next_seq: Mutex::new(1),
             paused: AtomicBool::new(false),
         }
     }
@@ -1181,11 +1183,13 @@ impl CoalescerPump {
         if self.paused.load(Ordering::Acquire) {
             return Ok(false);
         }
+        let mut next_seq = self.next_seq.lock().unwrap_or_else(|e| e.into_inner());
         let drained = self.coalescer.drain();
         if drained.dx == 0 && drained.dy == 0 {
             return Ok(false);
         }
-        let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
+        let seq = *next_seq;
+        *next_seq += 1;
         self.session.send_fast_datagram(FastDatagram {
             seq,
             dx: drained.dx,

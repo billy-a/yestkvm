@@ -89,6 +89,7 @@ What it does:
   used to stay where it waited, at the right. The same could happen when the mouse came back by itself while your hand
   was still moving.
 - Locking your PC with Win+L while the mouse is on the other PC no longer leaves the Windows key held there.
+- A bit of mouse movement could get lost when you clicked or typed at the same moment.
 - The first part of a fast movement over the edge counts. On a slow network it was lost, or the cursor moved and then
   jumped back to the edge.
 - Apps were blown up on a PC with a 2560x1600 screen, or any other size the virtual monitor doesn't have. That monitor

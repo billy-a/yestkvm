@@ -171,23 +171,28 @@ mod tests {
     use super::*;
     use std::sync::Mutex;
 
-    /// Writes down what it gets, and takes `slow` for each key and `slow_click` for each click.
+    /// Writes down what it gets. Keys and clicks wait while the test holds `busy`.
     #[derive(Clone, Default)]
     struct Recorder {
         got: Arc<Mutex<Vec<String>>>,
-        slow: Duration,
-        slow_click: Duration,
+        busy: Arc<Mutex<()>>,
+    }
+
+    impl Recorder {
+        fn got(&self) -> Vec<String> {
+            self.got.lock().unwrap().clone()
+        }
     }
 
     impl InputEmulation for Recorder {
         fn emit(&mut self, event: EmulatedInputEvent) -> Result<(), EmulationError> {
             let name = match event {
                 EmulatedInputEvent::Key { virtual_key, .. } => {
-                    std::thread::sleep(self.slow);
+                    drop(self.busy.lock().unwrap());
                     format!("key {virtual_key}")
                 }
                 EmulatedInputEvent::MouseButton { button, .. } => {
-                    std::thread::sleep(self.slow_click);
+                    drop(self.busy.lock().unwrap());
                     format!("click {button}")
                 }
                 EmulatedInputEvent::MouseMoveDelta { dx, .. } => format!("move {dx}"),
@@ -229,25 +234,19 @@ mod tests {
 
     #[test]
     fn a_slow_key_does_not_hold_up_the_mouse() {
-        let recorder = Recorder {
-            slow: Duration::from_millis(100),
-            ..Recorder::default()
-        };
+        let recorder = Recorder::default();
         let mut emulation = queued(&recorder);
-        let start = Instant::now();
+        let busy = recorder.busy.lock().unwrap();
         emulation.emit(key(1)).unwrap();
         emulation
             .release_modifiers(&[ModifierKey::LeftCtrl])
             .unwrap();
         emulation.emit(moved(1)).unwrap();
-        assert!(start.elapsed() < Duration::from_millis(80));
-        assert_eq!(*recorder.got.lock().unwrap(), ["move 1"]);
+        assert_eq!(recorder.got(), ["move 1"]);
+        drop(busy);
         // The end of the session waits until every key is let go.
         drop(emulation);
-        assert_eq!(
-            *recorder.got.lock().unwrap(),
-            ["move 1", "key 1", "release 1"]
-        );
+        assert_eq!(recorder.got(), ["move 1", "key 1", "release 1"]);
     }
 
     #[test]
@@ -266,11 +265,9 @@ mod tests {
 
     #[test]
     fn a_click_stays_where_it_was_made() {
-        let recorder = Recorder {
-            slow_click: Duration::from_millis(50),
-            ..Recorder::default()
-        };
+        let recorder = Recorder::default();
         let mut emulation = queued(&recorder);
+        let busy = recorder.busy.lock().unwrap();
         let looked = Arc::clone(&recorder.got);
         emulation.before_next(Box::new(move || {
             looked.lock().unwrap().push("focus".into())
@@ -278,11 +275,15 @@ mod tests {
         for event in [CLICK, moved(1), moved(2), key(3)] {
             emulation.emit(event).unwrap();
         }
-        std::thread::sleep(Duration::from_millis(150));
+        assert!(!recorder.got().contains(&"move 1".into()));
+        drop(busy);
+        while emulation.mouse_jobs.load(Ordering::Acquire) > 0 || recorder.got().len() < 5 {
+            std::thread::sleep(Duration::from_millis(1));
+        }
         // Nothing is waiting any more, so this one goes out at once again.
         emulation.emit(moved(4)).unwrap();
         assert_eq!(
-            *recorder.got.lock().unwrap(),
+            recorder.got(),
             ["focus", "click 1", "move 1", "move 2", "key 3", "move 4"]
         );
     }
