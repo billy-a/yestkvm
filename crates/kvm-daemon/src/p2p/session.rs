@@ -119,10 +119,18 @@ impl LinkSession {
         lead.is_some_and(|lead| !lead.is_finished())
     }
 
-    /// Handles a message about the direct link from the other PC.
-    pub fn on_message(&mut self, message: ControlMessage) {
+    /// Handles a message about the direct link from the other PC. Only the main session can have
+    /// one, because there is one Wi-Fi for all.
+    pub fn on_message(&mut self, message: ControlMessage, is_main: bool) {
         match message {
             ControlMessage::DirectLinkResult { id, answer } => self.remote.answered(id, answer),
+            ControlMessage::DirectLinkStep { id, .. } if self.linked || !is_main => {
+                let why = "its Wi-Fi already has a direct link or belongs to another PC.";
+                let answer = LinkAnswer::Failed(why.into());
+                let _ = self
+                    .session
+                    .send_control(ControlMessage::DirectLinkResult { id, answer });
+            }
             ControlMessage::DirectLinkStep { id, step } => self.follow(id, step),
             // How versions before 1.1 asked for a link.
             ControlMessage::DirectLinkOffer { .. } => {
@@ -151,10 +159,6 @@ impl LinkSession {
             let _ = session.send_control(ControlMessage::DirectLinkResult { id, answer });
         };
         match &step {
-            _ if self.linked => {
-                let why = "it already uses a direct link.".into();
-                return answer(&*self.session, LinkAnswer::Failed(why));
-            }
             LinkStep::Look => {
                 self.declined.send_replace(false);
                 let _ = self.tell.send(LinkEvent::Started);

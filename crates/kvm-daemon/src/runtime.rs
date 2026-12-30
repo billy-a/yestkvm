@@ -5821,7 +5821,7 @@ async fn run_active_session(
                     }
                     message @ (ControlMessage::DirectLinkStep { .. }
                     | ControlMessage::DirectLinkResult { .. }
-                    | ControlMessage::DirectLinkOffer { .. }) => direct_link.on_message(message),
+                    | ControlMessage::DirectLinkOffer { .. }) => direct_link.on_message(message, is_main),
                     ControlMessage::SessionEnd => {
                         coordinator.close_session();
                         break;

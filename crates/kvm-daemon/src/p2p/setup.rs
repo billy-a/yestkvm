@@ -197,11 +197,20 @@ pub async fn link_up(
     there: &dyn Radio,
     tell: impl Fn(String),
 ) -> Result<Link, Trouble> {
-    let (here, there) = tokio::join!(
+    let looks = tokio::join!(
         Side::look(here, "This PC"),
         Side::look(there, "The other PC")
     );
-    let (here, there) = (here?, there?);
+    let (here, there) = match looks {
+        (Ok(here), Ok(there)) => (here, there),
+        (Err(trouble), _) | (_, Err(trouble)) => {
+            // An older version never started.
+            if trouble != Trouble::Failed(OLD_VERSION.into()) {
+                let _ = there.run(LinkStep::Stop { finished: true }).await;
+            }
+            return Err(trouble);
+        }
+    };
     let ways = ways(here.free, there.free);
     let mut first_trouble = None;
     for (n, way) in ways.iter().enumerate() {
@@ -484,6 +493,22 @@ mod tests {
         b.cancelled_at = |step| matches!(step, LinkStep::JoinNetwork { .. });
         assert_eq!(link_up(&a, &b, |_| ()).await, Err(Trouble::Cancelled));
         assert_eq!(seen(&log), "A open, B join, A finish, B finish");
+    }
+
+    #[tokio::test]
+    async fn the_other_pc_hears_when_it_can_not_even_start() {
+        for off_here in [true, false] {
+            let log = Arc::default();
+            let (mut a, mut b) = pcs(&log);
+            let off = if off_here { &mut a } else { &mut b };
+            off.fails = |step| *step == LinkStep::Look;
+            let Err(Trouble::Failed(why)) = link_up(&a, &b, |_| ()).await else {
+                panic!("the Wi-Fi is off");
+            };
+            let pc = if off_here { "This PC" } else { "The other PC" };
+            assert_eq!(why, format!("{pc}: no luck"));
+            assert_eq!(seen(&log), "B finish");
+        }
     }
 
     #[test]
