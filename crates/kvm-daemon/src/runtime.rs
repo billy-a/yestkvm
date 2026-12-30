@@ -3590,6 +3590,11 @@ enum StreamAsyncEvent {
         offer: Box<InboundOfferMeta>,
         result: Result<TcpStream, String>,
     },
+    ViewerOpened {
+        stream_id: u64,
+        offer_drag_seq: u64,
+        result: Result<Box<WindowStreamReceiverHandle>, String>,
+    },
 }
 
 /// Present while Yest KVM is the one that extended onto the virtual monitor, so a crash or a
@@ -3870,6 +3875,8 @@ struct ActiveVideoStreams {
     /// When a taskbar click on an app shown on the peer was last passed on.
     last_taskbar_toggle: Option<Instant>,
     receivers: HashMap<u64, WindowStreamReceiverHandle>,
+    /// Streams whose viewer is being opened. One that is taken out meanwhile is closed again.
+    opening: HashSet<u64>,
     /// Windows we asked the peer to stream here, and who waits for the answer.
     asked_for: HashMap<WindowId, oneshot::Sender<Result<(), String>>>,
     closing: Vec<std::thread::JoinHandle<()>>,
@@ -3928,6 +3935,7 @@ impl ActiveVideoStreams {
             active_parked: None,
             last_taskbar_toggle: None,
             receivers: HashMap::new(),
+            opening: HashSet::new(),
             asked_for: HashMap::new(),
             closing: Vec::new(),
             viewer_icons: HashMap::new(),
@@ -4440,7 +4448,7 @@ impl ActiveVideoStreams {
             .any(|s| !s.is_display && s.window_id == window_id)
         {
             Some("That app is already open on this PC.".into())
-        } else if self.receivers.len() >= 4 {
+        } else if self.receivers.len() + self.opening.len() >= 4 {
             Some("At most 4 apps can be open here at once. Close one first.".into())
         } else {
             coordinator
@@ -4747,7 +4755,7 @@ impl ActiveVideoStreams {
                     });
                     return;
                 }
-                if self.receivers.len() >= 4 {
+                if self.receivers.len() + self.opening.len() >= 4 {
                     let _ = coordinator.send_control_message(ControlMessage::WindowStreamAnswer {
                         stream_id,
                         accepted: false,
@@ -4902,6 +4910,7 @@ impl ActiveVideoStreams {
                     self.display_paths.remove(&stream_id);
                     coordinator.unregister_outbound_stream(stream_id);
                 }
+                self.opening.remove(&stream_id);
                 if let Some(r) = self.receivers.remove(&stream_id) {
                     self.close_in_background(r);
                 }
@@ -4999,60 +5008,39 @@ impl ActiveVideoStreams {
             StreamAsyncEvent::InboundSocketReady { offer, result } => match result {
                 Ok(sock) => {
                     let sid = offer.stream_id;
-                    let missed_drag_release = self.drag_released_seq > offer.offer_drag_seq;
                     if offer.is_display
                         && matches!(offer.spawn_mode, StreamSpawnMode::BorderlessFullscreen)
                     {
                         self.inbound_extended_ids.insert(sid);
                     }
-                    match WindowStreamReceiverHandle::start(
-                        sid,
-                        offer.window_id,
-                        offer.is_display,
-                        offer.spawn_mode,
-                        offer.title,
-                        offer.app_name,
-                        offer.width,
-                        offer.height,
-                        offer.bitrate_kbps,
-                        offer.stream_key,
-                        sock,
-                        Some(self.request_tx.clone()),
-                        Some(self.ended_tx.clone()),
-                    ) {
-                        Ok(receiver) => {
-                            if missed_drag_release || !coordinator.is_drag_held() {
-                                receiver.finish_drag_follow();
-                            }
-                            if let Some(rx) = receiver.take_input_receiver() {
-                                let input_tx = self.input_tx.clone();
-                                std::thread::Builder::new()
-                                    .name(format!("yestkvm-stream-inp-{sid}"))
-                                    .spawn(move || {
-                                        while let Ok(ev) = rx.recv() {
-                                            if input_tx.send((sid, ev)).is_err() {
-                                                break;
-                                            }
-                                        }
-                                    })
-                                    .ok();
-                            }
-                            self.receivers.insert(sid, receiver);
-                            coordinator.set_extended_display_active(self.has_extended_display());
-                        }
-                        Err(err) => {
-                            tracing::error!(sid, %err, "failed starting inbound DXGI stream viewer");
-                            let _ = coordinator.send_control_message(
-                                ControlMessage::WindowStreamStop {
-                                    stream_id: sid,
-                                    reason: Some(err.clone()),
-                                },
-                            );
-                            if let Ok(mut guard) = ipc_state.lock() {
-                                guard.last_error = Some(err);
-                            }
-                        }
-                    }
+                    self.opening.insert(sid);
+                    let requests = self.request_tx.clone();
+                    let ended = self.ended_tx.clone();
+                    let async_tx = self.async_tx.clone();
+                    // Opening a window and a decoder takes a fifth of a second.
+                    tokio::task::spawn_blocking(move || {
+                        let offer_drag_seq = offer.offer_drag_seq;
+                        let result = WindowStreamReceiverHandle::start(
+                            sid,
+                            offer.window_id,
+                            offer.is_display,
+                            offer.spawn_mode,
+                            offer.title,
+                            offer.app_name,
+                            offer.width,
+                            offer.height,
+                            offer.bitrate_kbps,
+                            offer.stream_key,
+                            sock,
+                            Some(requests),
+                            Some(ended),
+                        );
+                        let _ = async_tx.blocking_send(StreamAsyncEvent::ViewerOpened {
+                            stream_id: sid,
+                            offer_drag_seq,
+                            result: result.map(Box::new),
+                        });
+                    });
                 }
                 Err(err) => {
                     tracing::warn!(stream_id = offer.stream_id, %err, "inbound video socket failed");
@@ -5065,6 +5053,49 @@ impl ActiveVideoStreams {
                     }
                 }
             },
+            StreamAsyncEvent::ViewerOpened {
+                stream_id: sid,
+                offer_drag_seq,
+                result,
+            } => {
+                let wanted = self.opening.remove(&sid);
+                match result {
+                    Ok(receiver) if !wanted => self.close_in_background(receiver),
+                    Ok(receiver) => {
+                        let missed_drag_release = self.drag_released_seq > offer_drag_seq;
+                        if missed_drag_release || !coordinator.is_drag_held() {
+                            receiver.finish_drag_follow();
+                        }
+                        if let Some(rx) = receiver.take_input_receiver() {
+                            let input_tx = self.input_tx.clone();
+                            std::thread::Builder::new()
+                                .name(format!("yestkvm-stream-inp-{sid}"))
+                                .spawn(move || {
+                                    while let Ok(ev) = rx.recv() {
+                                        if input_tx.send((sid, ev)).is_err() {
+                                            break;
+                                        }
+                                    }
+                                })
+                                .ok();
+                        }
+                        self.receivers.insert(sid, *receiver);
+                        coordinator.set_extended_display_active(self.has_extended_display());
+                    }
+                    Err(_) if !wanted => {}
+                    Err(err) => {
+                        tracing::error!(sid, %err, "failed starting inbound DXGI stream viewer");
+                        let _ =
+                            coordinator.send_control_message(ControlMessage::WindowStreamStop {
+                                stream_id: sid,
+                                reason: Some(err.clone()),
+                            });
+                        if let Ok(mut guard) = ipc_state.lock() {
+                            guard.last_error = Some(err);
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -5093,6 +5124,7 @@ impl ActiveVideoStreams {
             self.close_in_background(r);
             stopped_any = true;
         }
+        stopped_any |= self.opening.remove(&stream_id);
         if stopped_any {
             coordinator.set_extended_display_active(self.has_extended_display());
             tracing::info!(stream_id, %reason, "window stream ended; notifying peer");
@@ -5156,12 +5188,14 @@ impl ActiveVideoStreams {
         let receiver_ids: Vec<u64> = self
             .receivers
             .keys()
+            .chain(&self.opening)
             .copied()
             .filter(|id| target.is_none_or(|t| t == *id))
             .collect();
         for id in receiver_ids {
-            if let Some(r) = self.receivers.remove(&id) {
-                self.close_in_background(r);
+            let receiver = self.receivers.remove(&id);
+            if self.opening.remove(&id) || receiver.is_some() {
+                self.close_in_background(receiver);
                 if notify_peer {
                     let _ = coordinator.send_control_message(ControlMessage::WindowStreamStop {
                         stream_id: id,
@@ -6670,6 +6704,76 @@ mod tests {
 
         streams.wait_until_closed(Duration::from_secs(5)).await;
         assert!(start.elapsed() >= Duration::from_millis(400));
+        assert!(streams.closing.is_empty());
+    }
+
+    #[tokio::test]
+    #[ignore = "opens real windows; run alone: cargo test -p kvm-daemon --lib -- --ignored a_viewer_opens"]
+    async fn a_viewer_opens_without_holding_up_the_session() {
+        let [(mut coordinator, mut streams), _peer] = two_pcs(Vec::new()).await;
+        let state = quiet_state();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        // What happens to the stream while its viewer is being opened.
+        for (sid, meanwhile) in ["nothing", "stopped by the peer", "stopped here", "ended"]
+            .into_iter()
+            .enumerate()
+        {
+            let sid = sid as u64;
+            let (socket, peer) = tokio::join!(TcpStream::connect(addr), listener.accept());
+            let _peer = peer.unwrap();
+            let offer = Box::new(InboundOfferMeta {
+                stream_id: sid,
+                window_id: WindowId(1),
+                is_display: false,
+                spawn_mode: StreamSpawnMode::NormalWindow,
+                offer_drag_seq: 0,
+                title: "Yest KVM test".into(),
+                app_name: "test".into(),
+                width: 640,
+                height: 360,
+                bitrate_kbps: 8_000,
+                stream_key: [7; 32],
+            });
+            let start = Instant::now();
+            streams.handle_async(
+                StreamAsyncEvent::InboundSocketReady {
+                    offer,
+                    result: Ok(socket.unwrap()),
+                },
+                &mut coordinator,
+                &state,
+            );
+            assert!(start.elapsed() < Duration::from_millis(20));
+            assert!(streams.opening.contains(&sid));
+            match meanwhile {
+                "stopped by the peer" => streams.handle_control(
+                    ControlMessage::WindowStreamStop {
+                        stream_id: sid,
+                        reason: None,
+                    },
+                    &mut coordinator,
+                    &state,
+                ),
+                "stopped here" => {
+                    assert_eq!(streams.stop_matching(Some(sid), &mut coordinator, true), 1);
+                }
+                "ended" => streams.handle_ended(sid, "gone".into(), &mut coordinator, &state),
+                _ => {}
+            }
+            let opened = streams.async_rx.recv().await.unwrap();
+            println!("{meanwhile}: opened after {:?}", start.elapsed());
+            streams.handle_async(opened, &mut coordinator, &state);
+            assert!(streams.opening.is_empty());
+            assert_eq!(
+                streams.receivers.contains_key(&sid),
+                meanwhile == "nothing",
+                "{meanwhile}"
+            );
+            assert_eq!(state.lock().unwrap().last_error, None);
+        }
+        assert_eq!(streams.stop_matching(None, &mut coordinator, true), 1);
+        streams.wait_until_closed(Duration::from_secs(5)).await;
         assert!(streams.closing.is_empty());
     }
 
