@@ -31,6 +31,15 @@ pub enum Source {
     Folder(PathBuf),
 }
 
+impl std::fmt::Display for Source {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::GitHub => write!(f, "{HOST}{PROJECT}"),
+            Self::Folder(folder) => folder.display().fmt(f),
+        }
+    }
+}
+
 impl Source {
     /// The folder in `YESTKVM_UPDATE_FOLDER`, or GitHub if there is none.
     pub fn from_environment() -> Self {

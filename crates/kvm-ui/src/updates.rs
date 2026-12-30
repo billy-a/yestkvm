@@ -143,6 +143,9 @@ impl Worker {
                 return AFTER_A_FAILURE;
             }
         };
+        if release.is_none() {
+            tracing::info!(from = %self.source, "no newer version");
+        }
         if release.is_none() && by_hand {
             self.say(format!("Yest KVM {VERSION} is the latest version."), false);
         }
