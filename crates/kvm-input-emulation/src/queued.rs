@@ -8,10 +8,42 @@ use kvm_core::ModifierKey;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// How long the end of a session waits for keys that still have to be released.
 const LAST_KEYS: Duration = Duration::from_secs(2);
+
+/// Input that takes this long was held up by another program.
+const HELD_UP: Duration = Duration::from_millis(80);
+/// How often the log gets a line about that.
+const TELL_EVERY: Duration = Duration::from_secs(10);
+
+/// Collects input that was held up into a line for the log now and then.
+#[derive(Default)]
+struct HeldUp {
+    count: u32,
+    longest: Duration,
+    told: Option<Instant>,
+}
+
+impl HeldUp {
+    /// How many were held up since the last line and the longest time, when it is time for a line.
+    fn note(&mut self, took: Duration, now: Instant) -> Option<(u32, Duration)> {
+        if took < HELD_UP {
+            return None;
+        }
+        self.count += 1;
+        self.longest = self.longest.max(took);
+        if self.told.is_some_and(|told| now - told < TELL_EVERY) {
+            return None;
+        }
+        self.told = Some(now);
+        Some((
+            std::mem::take(&mut self.count),
+            std::mem::take(&mut self.longest),
+        ))
+    }
+}
 
 enum Job {
     Event(EmulatedInputEvent),
@@ -39,18 +71,30 @@ impl QueuedEmulation {
         let spawned = std::thread::Builder::new()
             .name("yestkvm-input".into())
             .spawn(move || {
+                let (mut keys, mut clicks) = (HeldUp::default(), HeldUp::default());
                 for job in next {
                     match job {
                         Job::Event(event) => {
+                            let start = Instant::now();
                             let sent = queued.emit(event);
-                            let what = match event {
+                            let (what, held_up) = match event {
                                 // Not which key: it may be part of a password.
-                                EmulatedInputEvent::Key { .. } => "key",
+                                EmulatedInputEvent::Key { .. } => ("keys", &mut keys),
                                 _ => {
                                     waiting.fetch_sub(1, Ordering::Release);
-                                    "mouse"
+                                    ("clicks", &mut clicks)
                                 }
                             };
+                            if let Some((count, longest)) =
+                                held_up.note(start.elapsed(), Instant::now())
+                            {
+                                tracing::warn!(
+                                    what,
+                                    count,
+                                    ?longest,
+                                    "Windows or a program that watches the input held it up"
+                                );
+                            }
                             if let Err(err) = sent {
                                 tracing::warn!(%err, what, "input skipped (UIPI or desktop state)");
                             }
@@ -126,7 +170,6 @@ impl Drop for QueuedEmulation {
 mod tests {
     use super::*;
     use std::sync::Mutex;
-    use std::time::Instant;
 
     /// Writes down what it gets, and takes `slow` for each key and `slow_click` for each click.
     #[derive(Clone, Default)]
@@ -205,6 +248,20 @@ mod tests {
             *recorder.got.lock().unwrap(),
             ["move 1", "key 1", "release 1"]
         );
+    }
+
+    #[test]
+    fn slow_keys_get_a_line_now_and_then() {
+        let ms = Duration::from_millis;
+        let mut held_up = HeldUp::default();
+        let start = Instant::now();
+        assert_eq!(held_up.note(ms(2), start), None);
+        assert_eq!(held_up.note(ms(300), start), Some((1, ms(300))));
+        assert_eq!(held_up.note(ms(310), start + ms(500)), None);
+        assert_eq!(held_up.note(ms(90), start + ms(900)), None);
+        let later = start + TELL_EVERY;
+        assert_eq!(held_up.note(ms(2), later), None);
+        assert_eq!(held_up.note(ms(300), later), Some((3, ms(310))));
     }
 
     #[test]
